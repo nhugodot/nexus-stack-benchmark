@@ -1,0 +1,149 @@
+name: Benchmark Stacks & Agents IA
+
+on:
+  workflow_dispatch:
+    inputs:
+      wave:
+        description: "Which bundles to run"
+        type: choice
+        options: [wave1, wave2, custom]
+        default: wave1
+      custom_bundles:
+        description: "wave=custom only: comma-separated bundle ids (e.g. go-templ-htmx-sqlc,clojure-biff)"
+        type: string
+        default: ""
+      harness:
+        description: "Agent harness (same for every bundle)"
+        type: choice
+        options: [opencode, muse]
+        default: opencode
+      provider:
+        description: "LLM provider behind the harness (opencode harness only)"
+        type: choice
+        options: [meta, openrouter]
+        default: meta
+      model:
+        description: "Frozen model (meta: muse-spark-1.3-contributor; openrouter: e.g. deepseek/deepseek-v4.1-flash or anthropic/claude-sonnet-5.5)"
+        type: string
+        default: muse-spark-1.3-contributor
+      step_timeout_min:
+        description: "Agent time budget per step, minutes"
+        type: string
+        default: "15"
+      steps:
+        description: "Steps to run, e.g. 1-8 or 1-3"
+        type: string
+        default: "1-8"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        env:
+          WAVE: ${{ inputs.wave }}
+          CUSTOM: ${{ inputs.custom_bundles }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib
+          wave, custom = os.environ["WAVE"], [x.strip() for x in os.environ["CUSTOM"].split(",") if x.strip()]
+          ids = []
+          for p in sorted(pathlib.Path("bundles").glob("*/bundle.json")):
+              m = json.loads(p.read_text())
+              if wave == "custom":
+                  if m["id"] in custom:
+                      ids.append(m["id"])
+              elif m.get("wave") == (1 if wave == "wave1" else 2):
+                  ids.append(m["id"])
+          if not ids:
+              raise SystemExit("no bundle selected")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(ids) + "\n")
+          print("bundles:", ids)
+          EOF
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        bundle: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the black-box test suite
+        run: cd tests && npm ci
+      - name: Install the agent harness
+        run: |
+          if [ "${{ inputs.harness }}" = "muse" ]; then
+            curl -fsSL https://dev.meta.ai/install.sh | bash
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            npm install -g opencode-ai
+          fi
+      - name: Run the benchmark for one bundle
+        env:
+          META_API_KEY: ${{ secrets.META_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          NEXUS_WORK_DIR: ${{ runner.temp }}/nexus-work
+        run: |
+          python3 orchestrator/run_benchmark.py "${{ matrix.bundle }}" \
+            --harness "${{ inputs.harness }}" --provider "${{ inputs.provider }}" --model "${{ inputs.model }}" \
+            --step-timeout "$(( ${{ inputs.step_timeout_min }} * 60 ))" --steps "${{ inputs.steps }}"
+      - name: Upload metrics and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.bundle }}
+          path: results/${{ matrix.bundle }}
+          retention-days: 30
+      - name: Upload the generated project (full git history, one commit per step)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-${{ matrix.bundle }}
+          path: |
+            ${{ runner.temp }}/nexus-work/${{ matrix.bundle }}/workspace
+            !**/node_modules/**
+            !**/_build/**
+            !**/deps/**
+            !**/vendor/**
+            !**/target/**
+          retention-days: 14
+          include-hidden-files: true
+
+  aggregate:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results-dl
+      - name: Merge and aggregate
+        run: |
+          mkdir -p results
+          for d in results-dl/results-*; do cp -r "$d" "results/${d#results-dl/results-}"; done
+          python3 orchestrator/aggregate_results.py
+          cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results
+          retention-days: 90
