@@ -27,12 +27,14 @@ tests `MIGRATION` en échec, `verify_iterations`, `llm_requests`, `tokens_input 
 
 - **Contrat boîte noire** : l'agent ne reçoit que `CONTRACT.md` et les étapes déjà atteintes (jamais les suivantes ni les tests).
   Les tests vivent hors du workspace.
-- **Données « legacy »** : l'étape 3 crée un jeu de données sur la version 3 de l'appli ; les étapes 4 à 8 vérifient qu'il a survécu
-  à chaque migration (tests `MIGRATION`).
+- **Données « legacy »** : chaque étape 3 à 7 crée un jeu de données *uniquement quand l'appli est à la version de cette étape*
+  (`LEGACY_WRITE_STEP`) ; toutes les étapes suivantes vérifient qu'il a survécu (tests `MIGRATION`) : factures regroupées, mouvements de stock,
+  rôles et historique d'audit, webhook et relances. Si le jeu de données d'une étape n'a pas pu être créé, ses tests `MIGRATION` échouent.
 - **Proxy de mesure** (`orchestrator/usage_proxy.py`) : l'agent n'a jamais la vraie clé API (il reçoit une clé factice, le proxy local
   ajoute la vraie) et les tokens sont comptés de la même façon quel que soit le harnais ou le modèle.
 - **Validation des tests eux-mêmes** : `reference/server.js` est une implémentation de référence en mémoire des 8 étapes. La suite passe
-  à 100 % dessus, et elle détecte 13 bugs injectés sur 13 (voir « Valider la suite » plus bas).
+  à 100 % dessus, et elle détecte les bugs injectés (arrondi, isolation, rôles, audit, webhook synchrone…). Une relecture indépendante
+  (Opus) a corrigé des ambiguïtés de spec et des tests trop stricts avant toute exécution réelle.
 
 ## Lancer sur GitHub (3 gestes)
 
@@ -70,19 +72,24 @@ bundles/<id>/                bundle.json, Dockerfile, docker-compose.yml, verify
 
 ### Contrat d'un bundle
 
-- `bundle.json` : `{"id","name","family","wave"}` (`wave` 1 ou 2 ; `0` = auto-test).
+- `bundle.json` : `{"id","name","family","wave"}` (`wave` 1 ou 2 ; `0` = auto-test), optionnel `step_timeout_min` (budget agent par étape, utile
+  pour les compilateurs lents ; le build Docker de l'agent compte dans ce budget).
 - `docker-compose.yml` : services `app` (publie `3000:3000`, `DATABASE_URL`, `extra_hosts: host.docker.internal:host-gateway`) et `db`
   (volume persistant).
 - `verify.sh` : build + typecheck + lint strict, code retour `0` si tout est propre, et en première ligne
   `trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT` (compte les itérations de l'agent).
-- `AGENTS.md` : conventions idiomatiques de la stack, commandes, pièges connus. Le workspace de l'agent = `starter/` + ces 4 fichiers.
+- `AGENTS.md` : conventions idiomatiques de la stack, commandes, pièges connus. Il doit rappeler que les nombres JSON restent des nombres
+  (les colonnes `DECIMAL`/`numeric` sortent en chaînes dans Rails, Elixir/Decimal, PHP PDO, node-pg : convertir). Le workspace de l'agent =
+  `starter/` + ces 4 fichiers.
+- Webhook (étape 7) : un worker en arrière-plan est nécessaire avec seulement `app` + `db` (thread, tâche asynchrone, file en base, etc.).
+  Si `host.docker.internal` ne fonctionne pas (Docker rootless, podman), fixez `WEBHOOK_URL_FOR_APP`.
 
 ## Valider la suite et la plomberie (sans Docker ni agent)
 
 ```bash
 cd tests && npm ci && cd ..
 PORT=3000 node reference/server.js &                      # serveur de référence
-(cd tests && WEBHOOK_URL_FOR_APP=http://127.0.0.1:4010/hook npx playwright test)   # 64 tests verts
+(cd tests && WEBHOOK_URL_FOR_APP=http://127.0.0.1:4010/hook npx playwright test)   # 78 tests verts
 WEBHOOK_URL_FOR_APP=http://127.0.0.1:4010/hook python3 orchestrator/run_benchmark.py _selftest --no-agent \
   --app-cmd "PORT=3000 node reference/server.js" && python3 orchestrator/aggregate_results.py
 ```
@@ -95,3 +102,7 @@ WEBHOOK_URL_FOR_APP=http://127.0.0.1:4010/hook python3 orchestrator/run_benchmar
   hermétique contre un agent qui chercherait à tricher.
 - Les tests couvrent l'API JSON ; l'UI n'est vérifiée que sur `/login` et `/register` (présence des `data-testid`).
 - Les tests de migration supposent un redémarrage de l'appli entre les étapes avec la même base (volume Docker conservé).
+- Ne lancez pas un run qui chevauche le 31 décembre à minuit UTC (numérotation `INV-<année>-…`).
+- Le serveur de référence est mono-thread et en mémoire : il ne prouve pas que la numérotation sans trou sous concurrence est réalisable
+  avec une vraie base ; cela se vérifiera sur les starters réels (étape C).
+- Le test PDF vérifie un vrai fichier `%PDF-` mais pas son contenu texte (les flux compressés l'empêchent de façon fiable).

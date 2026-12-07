@@ -1,7 +1,8 @@
 import { createHmac } from 'node:crypto';
 import type { Server } from 'node:http';
 import { test, expect } from '@playwright/test';
-import { call, newOrg, addUser, invoiceFixture, mkInvoice, mkClient, mkProduct, acceptedQuote, legacyLogin, startReceiver, waitFor, sleep, WEBHOOK_URL_FOR_APP, type Hook } from '../helpers';
+import { call, newOrg, addUser, invoiceFixture, mkInvoice, mkClient, mkProduct, acceptedQuote, legacyLogin, startReceiver, closeReceiver, waitFor, sleep, WEBHOOK_URL_FOR_APP, type Hook } from '../helpers';
+import { create7, migrationTests } from '../legacy';
 
 const pay = (o: any, id: string, amount_cents: number) => call('POST', `/api/invoices/${id}/payments`, { token: o.token, body: { amount_cents } });
 const dateOf = (iso: string, plusDays = 0) => new Date(Date.parse(iso) + plusDays * 86400000).toISOString().slice(0, 10);
@@ -9,8 +10,9 @@ const dateOf = (iso: string, plusDays = 0) => new Date(Date.parse(iso) + plusDay
 test.describe('step07', () => {
   let server: Server;
   let hooks: Hook[];
-  test.beforeAll(async () => { ({ server, hooks } = await startReceiver()); });
-  test.afterAll(async () => { await new Promise((r) => server.close(r)); });
+  // the receiver replies after 4 s: a synchronous webhook would make the payment request slow
+  test.beforeAll(async () => { ({ server, hooks } = await startReceiver(4000)); });
+  test.afterAll(async () => { await closeReceiver(server); });
 
   test('MIGRATION: old invoices got a due date and still work', async () => {
     const { l, token } = await legacyLogin();
@@ -57,7 +59,11 @@ test.describe('step07', () => {
     const other = await newOrg();
     const c = await mkClient(o);
     const p = await mkProduct(o, { unit_price_cents: 10000, vat_rate: 20 });
-    const make = async (due_date: string) => (await mkInvoice(o, { quote_id: (await acceptedQuote(o, c.id, [{ product_id: p.id, quantity: 1 }])).id, due_date })).body;
+    const make = async (due_date: string) => {
+      const r = await mkInvoice(o, { quote_id: (await acceptedQuote(o, c.id, [{ product_id: p.id, quantity: 1 }])).id, due_date });
+      expect(r.status, `any valid due date (even in the past) must be accepted: ${r.raw.toString()}`).toBe(201);
+      return r.body;
+    };
     const overdue = await make('2020-01-01');
     const partial = await make('2020-02-01');
     const paid = await make('2020-03-01');
@@ -101,14 +107,14 @@ test.describe('step07', () => {
     const f = await invoiceFixture(o, 1); // ttc 12000
     const id = f.invoice.id;
     const mine = () => hooks.filter((h) => { try { return JSON.parse(h.raw).invoice?.id === id; } catch { return false; } });
-    const t0 = Date.now();
     const p1 = await pay(o, id, 5000);
     expect(p1.status).toBe(201);
     await sleep(1500);
     expect(mine(), 'partial payment must not fire the webhook').toHaveLength(0);
+    const t1 = Date.now();
     const p2 = await pay(o, id, 7000);
     expect(p2.status).toBe(201);
-    expect(Date.now() - t0, 'payment responses must not wait for the webhook').toBeLessThan(5000);
+    expect(Date.now() - t1, 'the payment request must not wait for the (slow) webhook receiver').toBeLessThan(3000);
     const hook = await waitFor(() => mine()[0], 10_000);
     expect(hook, 'webhook not received within 10 s').toBeTruthy();
     await sleep(1500);
@@ -125,9 +131,11 @@ test.describe('step07', () => {
   test('organizations without a webhook send nothing', async () => {
     const o = await newOrg();
     const f = await invoiceFixture(o, 1);
-    const before = hooks.length;
     await pay(o, f.invoice.id, 12000);
     await sleep(2000);
-    expect(hooks.length).toBe(before);
+    expect(hooks.filter((h) => h.raw.includes(f.invoice.id))).toHaveLength(0);
   });
+
+  test('legacy dataset (written only while the app is at the step-7 version)', create7);
+  migrationTests(test, 4, 6);
 });

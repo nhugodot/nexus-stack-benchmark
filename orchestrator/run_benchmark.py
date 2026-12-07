@@ -191,8 +191,9 @@ def parse_playwright(report: dict) -> dict[str, dict]:
 
 
 def run_tests(steps_upto: int, state_dir: Path, report_path: Path, timeout: int, logfile: Path) -> dict[str, dict]:
+    # LEGACY_WRITE_STEP: the datasets of step N are created only while the app is at the step-N version
     specs = [f"specs/step_{i:02d}.spec.ts" for i in range(1, steps_upto + 1)]
-    env = dict(os.environ, BASE_URL="http://localhost:3000", STATE_DIR=str(state_dir), PLAYWRIGHT_JSON_OUTPUT_NAME=str(report_path))
+    env = dict(os.environ, BASE_URL="http://localhost:3000", STATE_DIR=str(state_dir), PLAYWRIGHT_JSON_OUTPUT_NAME=str(report_path), LEGACY_WRITE_STEP=str(steps_upto))
     env.setdefault("WEBHOOK_URL_FOR_APP", "http://host.docker.internal:4010/hook")
     env.pop("MODEL_API_KEY", None)
     if report_path.exists():
@@ -226,6 +227,8 @@ def main() -> int:
     if not (bundle_dir / "bundle.json").exists():
         raise SystemExit(f"unknown bundle {args.bundle_id}")
     meta = json.loads((bundle_dir / "bundle.json").read_text())
+    if meta.get("step_timeout_min") and not os.environ.get("STEP_TIMEOUT_MIN"):  # per-bundle budget (slow compilers)
+        args.step_timeout = int(meta["step_timeout_min"]) * 60
     step_files = {int(re.search(r"step_(\d+)", p.name).group(1)): p for p in (REPO / "specs" / "steps").glob("step_*.md")}
 
     work = Path(args.work_dir) / args.bundle_id

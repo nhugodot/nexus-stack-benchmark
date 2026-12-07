@@ -8,7 +8,7 @@ Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
   Registration creates the organization (tenant) and its first user, who is its `owner`.
   Emails are unique across the whole system.
 - A user logs in with email and password and receives a bearer token.
-- Each organization manages its **clients** (companies): `name` (required, non-empty), `email`,
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
   `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
 - Two organizations are strictly isolated: one can never see, update or delete the other's clients.
 

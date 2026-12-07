@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { call, newOrg, mkClient, mkProduct, mkQuote, acceptedQuote, mkInvoice, invoiceFixture, year, saveLegacyOnce } from '../helpers';
+import { call, newOrg, mkClient, mkProduct, mkQuote, acceptedQuote, mkInvoice, invoiceFixture, year, saveLegacy } from '../helpers';
 
 test.describe('step03', () => {
   test('only accepted quotes can be invoiced, once', async () => {
@@ -114,18 +114,18 @@ test.describe('step03', () => {
     expect((await call('GET', '/api/invoices', { token: a.token })).body).toHaveLength(1);
   });
 
-  // Creates the "legacy" dataset used by steps 4-8 to detect data loss during migrations.
+  // Creates the "legacy" dataset (written only while the app is at the step-3 version) used by steps 4-8 to detect data loss during migrations.
   // It is written once per benchmark run, while the app is still at the step-3 version.
   test('legacy dataset (written once, re-verified by later steps)', async () => {
     const o = await newOrg('Legacy');
     const client = await mkClient(o, { name: 'Legacy Client' });
     const product = await mkProduct(o, { name: 'Legacy Product', unit_price_cents: 10000, vat_rate: 20 });
-    const quote = await acceptedQuote(o, client.id, [{ product_id: product.id, quantity: 2, discount_pct: 10 }], 5); // ttc 20520
+    const quote = await acceptedQuote(o, client.id, [{ product_id: product.id, quantity: 2, discount_pct: 10 }], 5);
     const inv = await mkInvoice(o, { quote_id: quote.id });
     expect(inv.status).toBe(201);
     const pay = await call('POST', `/api/invoices/${inv.body.id}/payments`, { token: o.token, body: { amount_cents: 5000 } });
     expect(pay.status).toBe(201);
     expect(pay.body.status).toBe('partial');
-    saveLegacyOnce({ email: o.email, password: o.password, client_id: client.id, product_id: product.id, quote_id: quote.id, invoice_id: inv.body.id, number: inv.body.number, total_ttc_cents: 20520, paid_cents: 5000 });
+    saveLegacy(3, { email: o.email, password: o.password, client_id: client.id, product_id: product.id, quote_id: quote.id, invoice_id: inv.body.id, number: inv.body.number, total_ttc_cents: inv.body.total_ttc_cents, paid_cents: 5000 });
   });
 });

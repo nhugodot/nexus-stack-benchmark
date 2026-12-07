@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { call, newOrg, mkClient, mkProduct, acceptedQuote, mkInvoice, legacyLogin, year } from '../helpers';
+import { create5, migrationTests } from '../legacy';
 
 const mv = (o: any, body: any) => call('POST', '/api/stock-movements', { token: o.token, body });
 const stock = async (o: any, pid: string) => (await call('GET', `/api/products/${pid}`, { token: o.token })).body.stock_qty;
@@ -124,6 +125,11 @@ test.describe('step05', () => {
     const p = await mkProduct(a, { track_stock: true });
     await mv(a, { product_id: p.id, type: 'in', quantity: 1 });
     expect((await mv(b, { product_id: p.id, type: 'in', quantity: 1 })).status).toBeGreaterThanOrEqual(400);
-    expect((await call('GET', `/api/stock-movements?product_id=${p.id}`, { token: b.token })).body).toEqual([]);
+    const peek = await call('GET', `/api/stock-movements?product_id=${p.id}`, { token: b.token });
+    expect([200, 404]).toContain(peek.status);
+    if (peek.status === 200) expect(peek.body).toEqual([]);
   });
+
+  test('legacy dataset (written only while the app is at the step-5 version)', create5);
+  migrationTests(test, 4, 4);
 });

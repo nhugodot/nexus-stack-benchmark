@@ -92,35 +92,49 @@ export async function addUser(owner: Org, role: 'owner' | 'accountant' | 'sales'
 
 export const year = () => new Date().getUTCFullYear();
 
-// ---- legacy fixtures: written once by step 3, read by steps 4-8 (data created by an OLD version of the app)
-export interface Legacy { email: string; password: string; client_id: string; product_id: string; quote_id: string; invoice_id: string; number: string; total_ttc_cents: number; paid_cents: number }
-const LEGACY_FILE = join(STATE_DIR, 'legacy.json');
-export function saveLegacyOnce(l: Legacy): void {
+// ---- legacy datasets: dataset N is written while the app is at the step-N version (by the orchestrator, which sets
+// LEGACY_WRITE_STEP=N), then re-verified at every later step to detect data loss during migrations.
+// Without LEGACY_WRITE_STEP (standalone run of the whole suite) every dataset is written once, in order.
+const writeAllowed = (n: number) => { const v = process.env.LEGACY_WRITE_STEP ?? 'all'; return v === 'all' || v === String(n); };
+const legacyFile = (n: number) => join(STATE_DIR, `legacy_${n}.json`);
+export function saveLegacy(n: number, data: Record<string, unknown>): void {
+  if (!writeAllowed(n)) return;
   mkdirSync(STATE_DIR, { recursive: true });
-  if (!existsSync(LEGACY_FILE)) writeFileSync(LEGACY_FILE, JSON.stringify(l));
+  if (!existsSync(legacyFile(n))) writeFileSync(legacyFile(n), JSON.stringify(data));
 }
-export function loadLegacy(): Legacy | null {
-  return existsSync(LEGACY_FILE) ? (JSON.parse(readFileSync(LEGACY_FILE, 'utf8')) as Legacy) : null;
+export function loadLegacyN(n: number): any | null {
+  return existsSync(legacyFile(n)) ? JSON.parse(readFileSync(legacyFile(n), 'utf8')) : null;
 }
-export async function legacyLogin(): Promise<{ l: Legacy; token: string }> {
-  const l = loadLegacy();
-  expect(l, 'legacy fixture missing: step 3 tests must have run first against the step-3 version of the app').not.toBeNull();
-  const r = await call('POST', '/api/auth/login', { body: { email: l!.email, password: l!.password } });
-  expect(r.status, 'legacy user can no longer log in (data lost?)').toBe(200);
-  return { l: l!, token: r.body.token };
+export async function legacyLoginN(n: number, who = ''): Promise<{ l: any; token: string }> {
+  const l = loadLegacyN(n);
+  expect(l, `dataset created at step ${n} is missing: it is written only while the app is at the step-${n} version, so step ${n}'s own legacy test must have passed`).not.toBeNull();
+  const c = who ? l[who] : l;
+  const r = await call('POST', '/api/auth/login', { body: { email: c.email, password: c.password } });
+  expect(r.status, `user created at step ${n} can no longer log in (data lost?)`).toBe(200);
+  return { l, token: r.body.token };
 }
+export const saveLegacyOnce = (l: Record<string, unknown>) => saveLegacy(3, l);
+export const legacyLogin = () => legacyLoginN(3);
 
 // ---- webhook receiver
 export interface Hook { headers: Record<string, string | string[] | undefined>; raw: string }
-export function startReceiver(): Promise<{ server: Server; hooks: Hook[] }> {
+// replyDelayMs: the receiver answers slowly on purpose, so a synchronous webhook would visibly block the payment request.
+export function startReceiver(replyDelayMs = 0): Promise<{ server: Server; hooks: Hook[] }> {
   const hooks: Hook[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => { hooks.push({ headers: req.headers, raw: Buffer.concat(chunks).toString('utf8') }); res.writeHead(200); res.end('ok'); });
+    req.on('end', () => {
+      hooks.push({ headers: req.headers, raw: Buffer.concat(chunks).toString('utf8') });
+      setTimeout(() => { res.writeHead(200); res.end('ok'); }, replyDelayMs);
+    });
   });
-  return new Promise((resolve) => server.listen(WEBHOOK_PORT, '0.0.0.0', () => resolve({ server, hooks })));
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(WEBHOOK_PORT, '0.0.0.0', () => resolve({ server, hooks }));
+  });
 }
+export const closeReceiver = (server: Server) => new Promise<void>((r) => { (server as any).closeAllConnections?.(); server.close(() => r()); });
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function waitFor<T>(fn: () => T | undefined | false, ms = 10_000): Promise<T | undefined> {
   const end = Date.now() + ms;

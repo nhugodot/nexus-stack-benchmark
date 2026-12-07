@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { call, newOrg, mkClient, mkProduct, acceptedQuote, mkQuote, mkInvoice, legacyLogin, year } from '../helpers';
+import { create4 } from '../legacy';
 
 test.describe('step04', () => {
   test('one invoice can group several accepted quotes of the same client', async () => {
@@ -97,7 +98,8 @@ test.describe('step04', () => {
     const { l, token } = await legacyLogin();
     const client = l.client_id;
     const before = (await call('GET', '/api/invoices', { token })).body as any[];
-    const max = Math.max(...before.map((i) => Number(i.number.split('-')[2])));
+    const sameYear = before.filter((i) => i.number.startsWith(`INV-${year()}-`));
+    const max = sameYear.length ? Math.max(...sameYear.map((i) => Number(i.number.split('-')[2]))) : 0;
     const prod = l.product_id;
     const mk = await call('POST', '/api/quotes', { token, body: { client_id: client, lines: [{ product_id: prod, quantity: 1 }] } });
     expect(mk.status).toBe(201);
@@ -107,4 +109,6 @@ test.describe('step04', () => {
     expect(inv.status).toBe(201);
     expect(Number(inv.body.number.split('-')[2])).toBe(max + 1);
   });
+
+  test('legacy dataset (written only while the app is at the step-4 version)', create4);
 });

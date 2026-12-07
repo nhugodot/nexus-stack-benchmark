@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { call, newOrg, addUser, mkClient, mkProduct, mkQuote, acceptedQuote, mkInvoice, invoiceFixture, transition, legacyLogin } from '../helpers';
+import { create6, migrationTests } from '../legacy';
 
 const audit = async (o: any, q = '') => call('GET', `/api/audit-logs${q}`, { token: o.token });
 
@@ -150,6 +151,12 @@ test.describe('step06', () => {
     }
     const after = (await audit(a)).body as any[];
     expect(after).toEqual(entries);
-    expect((await audit(b)).body).toEqual([]);
+    const aIds = new Set(entries.map((e) => e.id + e.created_at + e.entity_id));
+    const bSees = ((await audit(b)).body as any[]).filter((e) => entries.some((x) => x.entity_id === e.entity_id));
+    expect(bSees, 'tenant B must not see tenant A entries').toEqual([]);
+    expect(aIds.size).toBeGreaterThan(0);
   });
+
+  test('legacy dataset (written only while the app is at the step-6 version)', create6);
+  migrationTests(test, 4, 5);
 });

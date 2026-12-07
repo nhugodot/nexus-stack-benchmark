@@ -5,7 +5,7 @@ Everything from earlier steps keeps working, including invoices created long bef
 ## Due date
 
 Invoices get `due_date` (`YYYY-MM-DD`). `POST /api/invoices` accepts an optional `due_date`
-(invalid format -> `422` `validation_error`); the default is the issue date + 30 days.
+(invalid format -> `422` `validation_error`); any valid date is accepted, **including dates in the past**; the default is the issue date + 30 days.
 Existing invoices get `due_date` = their issue date + 30 days.
 
 ## PDF
@@ -16,7 +16,7 @@ showing at least the invoice number, client name, lines and totals. Another tena
 ## Overdue reminders
 
 `POST /api/jobs/overdue-reminders` (owner or accountant, otherwise `403`) -> `200` `{"reminded": ["<invoice id>", ...]}`.
-It selects invoices whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
+It only considers invoices **of the caller's organization**, selecting those whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
 For each: `reminder_count` += 1 and `last_reminded_at` is set (both fields exposed on the invoice, `0` / `null` initially).
 Paid invoices and invoices not yet due are never reminded. (No email is actually sent in this benchmark.)
 
@@ -32,4 +32,5 @@ When an invoice of that organization becomes `paid`, the app sends exactly one H
 - JSON body `{"event": "invoice.paid", "invoice": { ...the invoice representation... }}`
 
 Partial payments send nothing. Organizations without a configured webhook send nothing.
-The target may be a host-side service reachable as `host.docker.internal`.
+The target may be a host-side service reachable as `host.docker.internal`: keep `extra_hosts: ["host.docker.internal:host-gateway"]` on the `app` service of `docker-compose.yml`.
+A slow or unreachable receiver must never block or fail the payment request.

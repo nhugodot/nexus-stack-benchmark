@@ -11,7 +11,6 @@ Each step file adds the endpoints and rules of that step; this file holds the ru
   It must be ready within 120 s of `docker compose up`.
 - Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
   location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
-- The `app` service must keep `extra_hosts: ["host.docker.internal:host-gateway"]` (webhook tests need it).
 
 ## 2. Persistence and migrations (critical)
 
@@ -29,9 +28,11 @@ Each step file adds the endpoints and rules of that step; this file holds the ru
   with at most one decimal digit (e.g. `5.5`, `10`, `20`).
 - Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
 - Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
-  `400` malformed JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
-  `404` unknown resource **or a resource owned by another organization**, `405` method not allowed,
-  `409` state conflict, `422` validation failure. Each step file gives the exact `error` codes to use.
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
 - Unknown extra fields in requests are ignored.
 
 ## 4. Authentication and tenancy
@@ -44,13 +45,13 @@ Each step file adds the endpoints and rules of that step; this file holds the ru
 ## 5. Web UI conventions
 
 - Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
-  `/clients`, `/quotes`, `/invoices`, `/products`, `/audit-logs` (each one appears with the step that introduces it).
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
 - Stable test hooks use `data-testid`:
-  - `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
   - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
     `register-organization-name`, `register-submit`
-  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`,
-    `audit-logs-table`), create buttons `<entity>-create-button`, row status cells `status-cell`.
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
 - In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
   `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
   product would, but the API is what is scored.
@@ -62,4 +63,4 @@ Each step file adds the endpoints and rules of that step; this file holds the ru
 - Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
   exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
 - Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
-  future steps will modify it further, and earlier steps' behaviour must keep working (regressions are measured).
+  future steps will modify it further, and earlier steps' behaviour must keep working.

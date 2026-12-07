@@ -6,6 +6,7 @@ Extend the application. Everything from steps 1–2 must keep working.
 
 `POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
 
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
 - Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
   Unknown quote (or another tenant's) -> `404`.
 - The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:

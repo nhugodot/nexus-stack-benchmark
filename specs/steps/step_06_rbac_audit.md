@@ -26,9 +26,10 @@ A forbidden action returns `403` `forbidden` (check the role **before** validati
 
 ## Audit log
 
-Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user creation,
-appends an audit entry. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **chronological order**
-(array); optional filters `?entity_type=` and `?entity_id=`.
+Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user created through
+`POST /api/users` (not self-registration), appends **one** audit entry for that action. Only these actions produce entries:
+side effects (for example marking a quote as invoiced, stock movements caused by an invoice) are not audited separately. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **creation order**
+(array; entries created in the same second keep their insertion order); optional filters `?entity_type=` and `?entity_id=`.
 
 Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, before, after`.
 - `action`: `create`, `update`, `delete`, `transition` (quotes), `payment` (invoices).
@@ -36,7 +37,7 @@ Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, be
 - `before` / `after`: the JSON representation of the entity before and after the change
   (`before` is `null` on create, `after` is `null` on delete). For a payment, `before` and `after` are the invoice before/after.
   For a transition, `before.status` and `after.status` differ.
-- The log is **append-only**: `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
+- The log is **append-only**: `POST`, `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
   A failed (rejected) action must not write an entry.
 
 Page `/audit-logs` lists the entries (see `CONTRACT.md`).

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { call, newOrg, addUser, mkClient, mkProduct, mkQuote, acceptedQuote, mkInvoice, invoiceFixture, legacyLogin, year } from '../helpers';
+import { migrationTests } from '../legacy';
 
 const credit = (o: any, invoice_id: string, amount_cents: number, reason = 'test') => call('POST', '/api/credit-notes', { token: o.token, body: { invoice_id, amount_cents, reason } });
 
@@ -132,4 +133,6 @@ test.describe('step08', () => {
     expect(upd.body.total_ttc_cents).toBe(10000); // draft update applies the new rule
     expect(upd.body.vat_exempt).toBe(true);
   });
+
+  migrationTests(test, 4, 7);
 });

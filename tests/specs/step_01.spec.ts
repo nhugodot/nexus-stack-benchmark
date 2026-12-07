@@ -92,7 +92,7 @@ test.describe('step01', () => {
     const b = await newOrg('B');
     const ca = await mkClient(a, { name: 'Only A' });
     expect((await call('GET', `/api/clients/${ca.id}`, { token: b.token })).status).toBe(404);
-    expect((await call('PUT', `/api/clients/${ca.id}`, { token: b.token, body: { name: 'hijack' } })).status).toBe(404);
+    expect((await call('PUT', `/api/clients/${ca.id}`, { token: b.token, body: { name: 'hijack', email: 'h@example.test', country: 'FR', vat_number: null } })).status).toBe(404);
     expect((await call('DELETE', `/api/clients/${ca.id}`, { token: b.token })).status).toBe(404);
     const listB = await call('GET', '/api/clients', { token: b.token });
     expect(listB.body).toEqual([]);
