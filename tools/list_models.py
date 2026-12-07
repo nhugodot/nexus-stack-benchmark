@@ -8,3 +8,7 @@ try:
     print("models:", [m.get("id") for m in d.get("data", [])] or d)
 except Exception as e:  # noqa: BLE001
     print("request failed:", type(e).__name__, getattr(e, "code", ""), getattr(e, "reason", ""))
+
+
+if __name__ == "__main__":
+    pass
