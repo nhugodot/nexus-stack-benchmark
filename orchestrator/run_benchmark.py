@@ -292,7 +292,8 @@ def main() -> int:
                 if args.agent_user and isinstance(cmd, list):
                     keep = ("PATH", "LANG", "OPENCODE_CONFIG", "NEXUS_VERIFY_LOG", "META_API_KEY", "MODEL_API_KEY", "PROMPT", "MODEL_NAME")
                     envs = [f"{k}={v}" for k, v in env.items() if k in keep or k.startswith("OPENAI_")]
-                    envs += [f"PWD={ws}", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"]
+                    import pwd
+                    envs += [f"HOME={pwd.getpwnam(args.agent_user).pw_dir}", f"USER={args.agent_user}", f"PWD={ws}", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"]
                     cmd = ["sudo", "-n", "-u", args.agent_user, "-H", "env", *envs, *cmd]
                     verify_log.touch(); os.chmod(verify_log, 0o666)
                     subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
