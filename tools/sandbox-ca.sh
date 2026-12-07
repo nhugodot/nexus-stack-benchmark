@@ -10,7 +10,7 @@ for img in "$@"; do
 FROM $img
 USER root
 COPY sandbox-ca.crt /usr/local/share/ca-certificates/sandbox-ca.crt
-RUN (update-ca-certificates >/dev/null 2>&1 || true) && cat /usr/local/share/ca-certificates/sandbox-ca.crt >> /etc/ssl/certs/ca-certificates.crt
+RUN mkdir -p /etc/ssl/certs; (update-ca-certificates >/dev/null 2>&1 || true); cat /usr/local/share/ca-certificates/sandbox-ca.crt >> /etc/ssl/certs/ca-certificates.crt
 DOCKER
   docker build -q -t "$img" "$d" >/dev/null && echo "CA injected into $img"
   rm -rf "$d"
