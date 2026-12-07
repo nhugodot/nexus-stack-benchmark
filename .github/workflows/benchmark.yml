@@ -1,6 +1,8 @@
 name: Benchmark Stacks & Agents IA
 
 on:
+  push:
+    paths: ["triggers/benchmark.json"]
   workflow_dispatch:
     inputs:
       wave:
@@ -36,23 +38,41 @@ on:
         default: "1-8"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
+      harness: ${{ steps.m.outputs.harness }}
+      provider: ${{ steps.m.outputs.provider }}
+      model: ${{ steps.m.outputs.model }}
+      step_timeout_min: ${{ steps.m.outputs.step_timeout_min }}
+      steps: ${{ steps.m.outputs.steps }}
     steps:
       - uses: actions/checkout@v4
       - id: m
         env:
-          WAVE: ${{ inputs.wave }}
-          CUSTOM: ${{ inputs.custom_bundles }}
+          EVENT: ${{ github.event_name }}
+          I_WAVE: ${{ inputs.wave }}
+          I_CUSTOM: ${{ inputs.custom_bundles }}
+          I_HARNESS: ${{ inputs.harness }}
+          I_PROVIDER: ${{ inputs.provider }}
+          I_MODEL: ${{ inputs.model }}
+          I_TIMEOUT: ${{ inputs.step_timeout_min }}
+          I_STEPS: ${{ inputs.steps }}
         run: |
           python3 - <<'EOF'
           import json, os, pathlib
-          wave, custom = os.environ["WAVE"], [x.strip() for x in os.environ["CUSTOM"].split(",") if x.strip()]
+          if os.environ["EVENT"] == "push":   # launched by committing triggers/benchmark.json
+              c = json.loads(pathlib.Path("triggers/benchmark.json").read_text())
+          else:
+              c = {"wave": os.environ["I_WAVE"], "custom_bundles": os.environ["I_CUSTOM"], "harness": os.environ["I_HARNESS"],
+                   "provider": os.environ["I_PROVIDER"], "model": os.environ["I_MODEL"],
+                   "step_timeout_min": os.environ["I_TIMEOUT"], "steps": os.environ["I_STEPS"]}
+          wave = c.get("wave", "wave1")
+          custom = [x.strip() for x in str(c.get("custom_bundles", "")).split(",") if x.strip()]
           ids = []
           for p in sorted(pathlib.Path("bundles").glob("*/bundle.json")):
               m = json.loads(p.read_text())
@@ -63,9 +83,13 @@ jobs:
                   ids.append(m["id"])
           if not ids:
               raise SystemExit("no bundle selected")
+          out = {"matrix": json.dumps(ids), "harness": c.get("harness", "opencode"), "provider": c.get("provider", "meta"),
+                 "model": c.get("model", "muse-spark-1.3-contributor"), "step_timeout_min": str(c.get("step_timeout_min", "15")),
+                 "steps": str(c.get("steps", "1-8"))}
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("matrix=" + json.dumps(ids) + "\n")
-          print("bundles:", ids)
+              for k, v in out.items():
+                  f.write(f"{k}={v}\n")
+          print("config:", out)
           EOF
 
   run:
@@ -89,7 +113,7 @@ jobs:
         run: cd tests && npm ci
       - name: Install the agent harness
         run: |
-          if [ "${{ inputs.harness }}" = "muse" ]; then
+          if [ "${{ needs.plan.outputs.harness }}" = "muse" ]; then
             curl -fsSL https://dev.meta.ai/install.sh | bash
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           else
@@ -108,8 +132,11 @@ jobs:
           NEXUS_WORK_DIR: ${{ runner.temp }}/nexus-work
         run: |
           python3 orchestrator/run_benchmark.py "${{ matrix.bundle }}" \
-            --harness "${{ inputs.harness }}" --provider "${{ inputs.provider }}" --model "${{ inputs.model }}" \
-            --step-timeout "$(( ${{ inputs.step_timeout_min }} * 60 ))" --steps "${{ inputs.steps }}"
+            --harness "${{ needs.plan.outputs.harness }}" --provider "${{ needs.plan.outputs.provider }}" --model "${{ needs.plan.outputs.model }}" \
+            --step-timeout "$(( ${{ needs.plan.outputs.step_timeout_min }} * 60 ))" --steps "${{ needs.plan.outputs.steps }}"
+      - name: Publish logs to branch results-log (readable without a browser)
+        if: always()
+        run: tools/publish_logs.sh results/${{ matrix.bundle }} bench-${{ github.run_number }}-${{ matrix.bundle }}
       - name: Upload metrics and logs
         if: always()
         uses: actions/upload-artifact@v4
