@@ -9,6 +9,7 @@ for img in "$@"; do
   cat > "$d/Dockerfile" <<DOCKER
 FROM $img
 USER root
+ENV HEX_CACERTS_PATH=/etc/ssl/certs/ca-certificates.crt SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 COPY sandbox-ca.crt /usr/local/share/ca-certificates/sandbox-ca.crt
 RUN mkdir -p /etc/ssl/certs; (update-ca-certificates >/dev/null 2>&1 || true); cat /usr/local/share/ca-certificates/sandbox-ca.crt >> /etc/ssl/certs/ca-certificates.crt
 DOCKER
