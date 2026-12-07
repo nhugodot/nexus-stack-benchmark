@@ -294,7 +294,7 @@ def main() -> int:
                     envs = [f"{k}={v}" for k, v in env.items() if k in keep or k.startswith("OPENAI_")]
                     import pwd
                     envs += [f"HOME={pwd.getpwnam(args.agent_user).pw_dir}", f"USER={args.agent_user}", f"PWD={ws}", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"]
-                    cmd = ["sudo", "-n", "-u", args.agent_user, "-H", "env", *envs, *cmd]
+                    cmd = ["sudo", "-n", "-u", args.agent_user, "env", "-i", *envs, "TERM=dumb", *cmd]  # env -i: nothing of the runner's environment leaks
                     verify_log.touch(); os.chmod(verify_log, 0o666)
                     subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
                     subprocess.run(["chmod", "-R", "a+rX", str(work / "agent_cfg")], check=False)
