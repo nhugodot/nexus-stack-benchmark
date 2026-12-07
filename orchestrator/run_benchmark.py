@@ -53,6 +53,8 @@ def log(msg: str) -> None:
 def run(cmd, cwd, env=None, timeout=None, logfile: Path | None = None, shell=False) -> tuple[int, bool]:
     """Run a command in its own process group. Returns (returncode, timed_out)."""
     out = open(logfile, "ab") if logfile else subprocess.DEVNULL
+    env = dict(env if env is not None else os.environ)
+    env["PWD"] = str(cwd)  # Popen(cwd=...) does not update $PWD, and some agents (opencode) trust $PWD over getcwd()
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, shell=shell)
     try:
         p.wait(timeout=timeout)
@@ -139,7 +141,7 @@ def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | 
                                    "options": {"baseURL": f"http://127.0.0.1:{proxy_port}/v1", "apiKey": "dummy-key-held-by-proxy"},
                                    "models": {args.model: {"name": args.model}}}},
             "model": f"bench/{args.model}",
-            "permission": {"edit": "allow", "bash": "allow", "webfetch": "deny"},
+            "permission": {"edit": "allow", "bash": "allow", "webfetch": "deny", "external_directory": "deny"},
             "autoupdate": False, "share": "disabled",
         }
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +210,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bundle_id")
     ap.add_argument("--steps", default="1-8", help="e.g. 1-8 or 1-3")
+    ap.add_argument("--agent-user", default=os.environ.get("AGENT_USER", ""),
+                    help="run the agent as this unix user (CI isolation: it cannot read tests/reference/other bundles); needs passwordless sudo")
     ap.add_argument("--harness", default=os.environ.get("HARNESS", "opencode"), choices=["opencode", "muse", "custom"])
     ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS))
     ap.add_argument("--model", default=os.environ.get("MODEL_NAME", "muse-spark-1.3-contributor"))
@@ -220,6 +224,8 @@ def main() -> int:
     ap.add_argument("--app-cmd", help="plumbing test: run this command (in the repo root) as the app instead of docker compose")
     ap.add_argument("--keep", action="store_true", help="keep containers up at the end")
     args = ap.parse_args()
+    if args.agent_user:  # files created by the agent belong to another user: let git (run by us) accept them
+        os.environ.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"})
 
     lo, _, hi = args.steps.partition("-")
     steps = list(range(int(lo), int(hi or lo) + 1))
@@ -283,8 +289,18 @@ def main() -> int:
                 prompt = PROMPT.format(n=i, step_file=sf.name)
                 cmd, env = agent_command(args, prompt, ws, work / "agent_cfg", proxy_port)
                 env["NEXUS_VERIFY_LOG"] = str(verify_log)
+                if args.agent_user and isinstance(cmd, list):
+                    keep = ("PATH", "LANG", "OPENCODE_CONFIG", "NEXUS_VERIFY_LOG", "META_API_KEY", "MODEL_API_KEY", "PROMPT", "MODEL_NAME")
+                    envs = [f"{k}={v}" for k, v in env.items() if k in keep or k.startswith("OPENAI_")]
+                    envs += [f"PWD={ws}", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"]
+                    cmd = ["sudo", "-n", "-u", args.agent_user, "-H", "env", *envs, *cmd]
+                    verify_log.touch(); os.chmod(verify_log, 0o666)
+                    subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
+                    subprocess.run(["chmod", "-R", "a+rX", str(work / "agent_cfg")], check=False)
                 a0 = time.time()
                 agent_rc, agent_timeout = run(cmd, cwd=ws, env=env, timeout=args.step_timeout, logfile=results / f"step_{i:02d}_agent.log", shell=isinstance(cmd, str))
+                if args.agent_user:
+                    subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)  # let the orchestrator commit/build
                 rec["agent_seconds"] = round(time.time() - a0, 1)
                 log(f"agent exit={agent_rc} timeout={agent_timeout} in {rec['agent_seconds']}s")
             rec["agent_exit_code"] = agent_rc
