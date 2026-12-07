@@ -30,6 +30,8 @@ tests `MIGRATION` en échec, `verify_iterations`, `llm_requests`, `tokens_input 
 - **Données « legacy »** : chaque étape 3 à 7 crée un jeu de données *uniquement quand l'appli est à la version de cette étape*
   (`LEGACY_WRITE_STEP`) ; toutes les étapes suivantes vérifient qu'il a survécu (tests `MIGRATION`) : factures regroupées, mouvements de stock,
   rôles et historique d'audit, webhook et relances. Si le jeu de données d'une étape n'a pas pu être créé, ses tests `MIGRATION` échouent.
+- **Isolation de l'agent** : en CI, l'agent tourne sous un utilisateur Unix dédié (`nexusagent`, environnement vide : ni clé, ni jeton GitHub) et le
+  dépôt (tests, référence, autres bundles) est en `chmod 700`, donc illisible pour lui ; il ne voit que son workspace. Hors CI, utilisez `--agent-user`.
 - **Proxy de mesure** (`orchestrator/usage_proxy.py`) : l'agent n'a jamais la vraie clé API (il reçoit une clé factice, le proxy local
   ajoute la vraie) et les tokens sont comptés de la même façon quel que soit le harnais ou le modèle.
 - **Validation des tests eux-mêmes** : `reference/server.js` est une implémentation de référence en mémoire des 8 étapes. La suite passe
@@ -42,7 +44,7 @@ tests `MIGRATION` en échec, `verify_iterations`, `llm_requests`, `tokens_input 
 2. *Settings → Secrets and variables → Actions → New repository secret* : `META_API_KEY` (clé Meta Model API, avec moyen de paiement
    enregistré, même en palier contributor). Optionnel : `OPENROUTER_API_KEY` pour la contre-vérification d'autres modèles.
    **Utilisez une clé dédiée avec plafond de dépense.**
-3. *Actions → Benchmark Stacks & Agents IA → Run workflow* : `wave1`, harnais `opencode`, fournisseur `meta`, modèle
+3. *Actions → Benchmark Stacks & Agents IA → Run workflow* (ou, sans navigateur, commitez `triggers/benchmark.json`, voir `triggers/benchmark.json.example`) : `wave1`, harnais `opencode`, fournisseur `meta`, modèle
    `muse-spark-1.3-contributor`. Récupérez l'artefact `benchmark-results` (`summary.md`, `summary.csv`, logs) ; les projets générés sont
    dans les artefacts `workspace-<bundle>`.
 
@@ -50,6 +52,14 @@ Contre-vérification des finalistes : relancez avec `wave=custom`, `custom_bundl
 (même harnais, même suite de tests, rien d'autre ne change).
 
 > Palier contributor : Meta s'entraîne sur les entrées/sorties. Rien de sensible ne doit entrer dans ce dépôt.
+
+## Bundles de la vague 1 (7, validés par le workflow `smoke`)
+
+`go-templ-htmx-sqlc`, `php-laravel-filament` (Laravel 13 + Filament 5), `ruby-rails8-hotwire`, `elixir-phoenix-ash` (Phoenix 1.8 + Ash 3),
+`gleam-wisp-lustre`, `clojure-biff` (starter officiel Biff 2, SQLite : pas de service Postgres), `ts-nextjs-makerkit-drizzle` (Next.js 15 +
+Drizzle ; Makerkit est payant : même organisation SaaS, version libre). `ts-wasp-opensaas` est un squelette de vague 2 (voir son README).
+Workflows : `smoke` (gratuit, sans clé : build + démarrage + `/health` de chaque bundle, à chaque push), `probe` (1 bundle, étape 1, agent réel),
+`benchmark` (campagne). Les journaux des runs sont publiés sur la branche `results-log` (lisibles avec git, sans navigateur).
 
 ## Harnais
 
