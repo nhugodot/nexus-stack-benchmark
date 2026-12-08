@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,8 +119,15 @@ def make_handler(upstream: str, api_key: str, meter: Meter):
             if self.headers.get("accept"):
                 headers["Accept"] = self.headers["accept"]
             try:
-                conn.request(self.command, base_path + path, body=body or None, headers=headers)
-                resp = conn.getresponse()
+                for attempt in range(8):  # transient upstream failures (404 "model not found" flaps, 429, 5xx): retry with backoff
+                    conn.request(self.command, base_path + path, body=body or None, headers=headers)
+                    resp = conn.getresponse()
+                    if resp.status not in (404, 408, 429, 500, 502, 503, 504) or attempt == 7:
+                        break
+                    resp.read()
+                    conn.close()
+                    time.sleep(min(60, 5 * (2 ** attempt)))
+                    conn = conn_cls(up.hostname, up.port or (443 if https else 80), timeout=600)
             except Exception as exc:  # upstream unreachable
                 meter.add(None, 599)
                 self.send_response(502)
