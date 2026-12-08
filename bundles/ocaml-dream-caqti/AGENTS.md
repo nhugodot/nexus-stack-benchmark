@@ -15,7 +15,7 @@ Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Drea
 ## Commandes
 - `./verify.sh` : `dune build` dans le build Docker (profil dev : avertissements = erreurs). Code 0 = propre.
 - `docker compose up -d --build` puis `curl localhost:3000/health`.
-- Dépendances : ajoute-les à `bin/dune` (`libraries`) **et** à la ligne `opam install` du `Dockerfile` (sinon le build échoue).
+- Dépendances : ajoute-les à `bin/dune` (`libraries`) **et** à la ligne `opam install --no-depexts` du `Dockerfile` (sinon le build échoue). Les paquets système (client Postgres, openssl…) sont déjà installés via `apk`.
 
 ## Pièges
 - Pas d'OCaml en local : tout passe par le build Docker (long la première fois : compilation des dépendances opam, puis en cache).

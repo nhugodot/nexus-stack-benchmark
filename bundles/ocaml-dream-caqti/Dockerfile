@@ -4,7 +4,7 @@ RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev g
 USER opam
 WORKDIR /home/opam/app
 # dependency layer: the usual web/DB libraries, cached across steps
-RUN opam update -y && opam install -y dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_deriving_yojson ppx_yojson_conv lwt_ppx
+RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_deriving_yojson ppx_yojson_conv lwt_ppx
 COPY --chown=opam:opam . .
 # static checks in the build (verify): dune build, dev profile = strict warnings
 RUN opam exec -- dune build 2>&1
