@@ -1,6 +1,6 @@
 FROM ocaml/opam:alpine-ocaml-5.2
 USER root
-RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers
+RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
 USER opam
 WORKDIR /home/opam/app
 # dependency layer: the usual web/DB libraries, cached across steps
