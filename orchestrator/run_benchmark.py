@@ -312,6 +312,8 @@ def main() -> int:
             vrc, _ = run(["./verify.sh"], cwd=ws, env=venv, timeout=900, logfile=results / f"step_{i:02d}_verify.log") if (ws / "verify.sh").exists() else (0, False)
             rec["verify_passed"] = vrc == 0
             if not args.app_cmd:
+                # the agent/verify.sh may leave containers bound to :3000; start from a clean slate
+                run(["bash", "-c", "docker ps -aq | xargs -r docker rm -f"], cwd=ws, env=compose_env, timeout=120, logfile=results / f"step_{i:02d}_cleanup.log")
                 brc, _ = run(["docker", "compose", "up", "-d", "--build"], cwd=ws, env=compose_env, timeout=1200, logfile=results / f"step_{i:02d}_boot.log")
                 healthy = brc == 0 and wait_health(240)
             else:
