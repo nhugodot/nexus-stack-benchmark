@@ -3,7 +3,7 @@ import json, os, sys, time, urllib.request
 
 model = sys.argv[1]
 ids = []
-for attempt in range(1, 7):
+for attempt in range(1, 41):
     req = urllib.request.Request("https://api.meta.ai/v1/models", headers={"Authorization": "Bearer " + os.environ.get("META_API_KEY", "")})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -13,5 +13,5 @@ for attempt in range(1, 7):
     print(f"attempt {attempt}: models visible to the key: {ids}")
     if model in ids:
         sys.exit(0)
-    time.sleep(20)
+    time.sleep(30)
 sys.exit(f"The key cannot see model {model!r}: check the key's model access / payment method / contributor enrollment on dev.meta.ai")

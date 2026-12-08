@@ -119,10 +119,10 @@ def make_handler(upstream: str, api_key: str, meter: Meter):
             if self.headers.get("accept"):
                 headers["Accept"] = self.headers["accept"]
             try:
-                for attempt in range(8):  # transient upstream failures (404 "model not found" flaps, 429, 5xx): retry with backoff
+                for attempt in range(14):  # transient upstream failures (404 "model not found" flaps, 429, 5xx): retry with backoff
                     conn.request(self.command, base_path + path, body=body or None, headers=headers)
                     resp = conn.getresponse()
-                    if resp.status not in (404, 408, 429, 500, 502, 503, 504) or attempt == 7:
+                    if resp.status not in (404, 408, 429, 500, 502, 503, 504) or attempt == 13:
                         break
                     resp.read()
                     conn.close()
