@@ -1,0 +1,1029 @@
+[0m
+> build · muse-spark-1.3-contributor
+[0m
+Step 4 build underway — reading specs and wiring up the new endpoints.
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead specs/steps
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+I've charted the current state up to step 3 — now examining the invoice system for the multi-quote migration.
+[0m→ [0mRead .
+[0m→ [0mRead migrations
+[0m→ [0mRead scripts/migrate.mjs
+[0m✱ [0mGlob "**/*.ts*"[90m in src · 29 matches[0m
+[0m→ [0mRead src/db/schema.ts
+[0m→ [0mRead migrations/004_factures.sql
+[0m→ [0mRead src/lib/invoices.ts
+[0m→ [0mRead src/app/api/invoices/route.ts
+[0m→ [0mRead src/app/api/invoices/[id]/route.ts
+[0m→ [0mRead src/app/api/invoices/[id]/payments/route.ts
+[0m→ [0mRead src/lib/quotes.ts
+[0m→ [0mRead src/lib/schemas.ts
+[0m→ [0mRead src/app/api/quotes/route.ts
+[0m→ [0mRead src/app/api/quotes/[id]/route.ts
+[0m→ [0mRead migrations/001_init.sql
+[0m→ [0mRead src/lib/api.ts
+[0m→ [0mRead src/app/api/quotes/[id]/transition/route.ts
+I've got the shape of this migration — one invoice grouping several quotes. Starting implementation.
+[0m→ [0mRead verify.sh
+[0m→ [0mRead package.json
+[0m→ [0mRead migrations/002_socle.sql
+[0m→ [0mRead migrations/003_devis.sql
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead src/db/index.ts
+[0m→ [0mRead src/app/invoices/page.tsx
+[0m→ [0mRead src/app/quotes/page.tsx
+[0m→ [0mRead Dockerfile
+[0m→ [0mRead eslint.config.mjs
+[0m✱ [0mGrep "quoteToJson|invoiceToJson|loadQuote|loadInvoice"[90m in src · 32 matches[0m
+[0m
+[0m# [0mTodos
+[•] Design migration 005 (invoice_quotes N-N) + schema update
+[ ] Update lib (quotes invoice_id, invoices quote_ids)
+[ ] Update POST /api/invoices for quote_ids + mixed_clients
+[ ] Update quote/invoice GET responses
+[ ] Run verify, compose up, curl exercise
+[0m
+[0m# [0mTodos
+[✓] Design migration 005 (invoice_quotes N-N) + schema update
+[•] Update lib (quotes invoice_id, invoices quote_ids)
+[ ] Update POST /api/invoices for quote_ids + mixed_clients
+[ ] Update quote/invoice GET responses
+[ ] Run verify, compose up, curl exercise
+[0m
+Plan set. I'll add a join table with backfill, then update the API and serializers.
+[0m→ [0mRead tsconfig.json
+[0m✱ [0mGrep "quoteId|quote_id|invoiceQuotes|invoice_quotes"[90m in src · 22 matches[0m
+[0m
+[0m← [0mWrite migrations/005_invoices_many_quotes.sql
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/db/schema.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/db/schema.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/db/schema.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/db/schema.ts
+@@ -100,8 +100,22 @@
+   totalTtcCents: integer("total_ttc_cents").notNull().default(0),
+   issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+ });
+ 
++export const invoiceQuotes = pgTable(
++  "invoice_quotes",
++  {
++    invoiceId: uuid("invoice_id")
++      .notNull()
++      .references(() => invoices.id, { onDelete: "cascade" }),
++    quoteId: uuid("quote_id")
++      .notNull()
++      .references(() => quotes.id, { onDelete: "cascade" }),
++    position: integer("position").notNull().default(0),
++  },
++  (t) => [primaryKey({ columns: [t.invoiceId, t.quoteId] })],
++);
++
+ export const invoiceLines = pgTable("invoice_lines", {
+   id: uuid("id").primaryKey().defaultRandom(),
+   invoiceId: uuid("invoice_id")
+     .notNull()
+
+[0m
+[0m← [0mEdit src/lib/schemas.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/schemas.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/schemas.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/schemas.ts
+@@ -71,11 +71,23 @@
+ export const quoteTransitionSchema = z.object({
+   to: z.string(),
+ });
+ 
+-export const invoiceCreateSchema = z.object({
+-  quote_id: z.string().min(1),
+-});
++export const invoiceCreateSchema = z
++  .object({
++    quote_id: z.string().min(1).optional(),
++    quote_ids: z.array(z.string().min(1)).optional(),
++  })
++  .superRefine((value, ctx) => {
++    const hasSingle = value.quote_id !== undefined;
++    const hasMany = value.quote_ids !== undefined;
++    if (hasSingle === hasMany) {
++      ctx.addIssue({
++        code: z.ZodIssueCode.custom,
++        message: "Exactly one of quote_id or quote_ids is required",
++      });
++    }
++  });
+ 
+ export const invoicePaymentSchema = z.object({
+   method: z.union([z.string(), z.null()]).optional(),
+ });
+
+[0m
+[0m← [0mEdit src/lib/quotes.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+@@ -1,7 +1,7 @@
+ import { and, eq, inArray } from "drizzle-orm";
+ import { db } from "@/db";
+-import { products, quoteLines, quotes } from "@/db/schema";
++import { invoiceQuotes, products, quoteLines, quotes } from "@/db/schema";
+ import { computeQuoteLine, percentToTenths } from "./money";
+ 
+ export type QuoteStatus = "draft" | "sent" | "accepted" | "rejected";
+ 
+
+[0m
+[0m← [0mEdit src/lib/quotes.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+@@ -107,11 +107,16 @@
+   total_ht_cents: number;
+   total_vat_cents: number;
+   total_ttc_cents: number;
+   created_at: string;
++  invoice_id: string | null;
+ };
+ 
+-export function quoteToJson(quote: QuoteRow, lines: QuoteLineRow[]): QuoteJson {
++export function quoteToJson(
++  quote: QuoteRow,
++  lines: QuoteLineRow[],
++  invoiceId: string | null = null,
++): QuoteJson {
+   const ordered = [...lines].sort((a, b) => a.position - b.position);
+   return {
+     id: quote.id,
+     client_id: quote.clientId,
+@@ -130,8 +135,9 @@
+     total_ht_cents: quote.totalHtCents,
+     total_vat_cents: quote.totalVatCents,
+     total_ttc_cents: quote.totalTtcCents,
+     created_at: quote.createdAt.toISOString(),
++    invoice_id: invoiceId,
+   };
+ }
+ 
+ export async function loadQuote(
+
+[0m
+[0m← [0mEdit src/lib/quotes.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+@@ -142,18 +142,23 @@
+ 
+ export async function loadQuote(
+   quoteId: string,
+   organizationId: string,
+-): Promise<{ quote: QuoteRow; lines: QuoteLineRow[] } | undefined> {
++): Promise<{ quote: QuoteRow; lines: QuoteLineRow[]; invoiceId: string | null } | undefined> {
+   const rows = await db
+     .select()
+     .from(quotes)
+     .where(and(eq(quotes.id, quoteId), eq(quotes.organizationId, organizationId)))
+     .limit(1);
+   const quote = rows[0];
+   if (quote === undefined) return undefined;
+   const lines = await db.select().from(quoteLines).where(eq(quoteLines.quoteId, quote.id));
+-  return { quote, lines };
++  const linkRows = await db
++    .select({ invoiceId: invoiceQuotes.invoiceId })
++    .from(invoiceQuotes)
++    .where(eq(invoiceQuotes.quoteId, quote.id))
++    .limit(1);
++  return { quote, lines, invoiceId: linkRows[0]?.invoiceId ?? null };
+ }
+ 
+ export async function loadQuotesList(
+   organizationId: string,
+
+[0m
+[0m← [0mEdit src/lib/quotes.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/quotes.ts
+@@ -189,6 +189,18 @@
+     } else {
+       list.push(line);
+     }
+   }
+-  return rows.map((quote) => quoteToJson(quote, byQuote.get(quote.id) ?? []));
++  const allLinks =
++    ids.length === 0
++      ? []
++      : await db.select().from(invoiceQuotes).where(inArray(invoiceQuotes.quoteId, ids));
++  const invoiceByQuote = new Map<string, string>();
++  for (const link of allLinks) {
++    if (!invoiceByQuote.has(link.quoteId)) {
++      invoiceByQuote.set(link.quoteId, link.invoiceId);
++    }
++  }
++  return rows.map((quote) =>
++    quoteToJson(quote, byQuote.get(quote.id) ?? [], invoiceByQuote.get(quote.id) ?? null),
++  );
+ }
+
+[0m
+[0m← [0mEdit src/lib/invoices.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+@@ -1,7 +1,7 @@
+ import { and, eq, inArray } from "drizzle-orm";
+ import { db } from "@/db";
+-import { invoiceLines, invoicePayments, invoices } from "@/db/schema";
++import { invoiceLines, invoicePayments, invoiceQuotes, invoices } from "@/db/schema";
+ 
+ export type InvoiceLineJson = {
+   product_id: string;
+   name: string;
+
+[0m
+[0m← [0mEdit src/lib/invoices.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+@@ -24,8 +24,9 @@
+   id: string;
+   number: string;
+   client_id: string;
+   quote_id: string;
++  quote_ids: string[];
+   status: string;
+   issued_at: string;
+   lines: InvoiceLineJson[];
+   total_ht_cents: number;
+@@ -34,8 +35,10 @@
+   paid_cents: number;
+   payments: InvoicePaymentJson[];
+ };
+ 
++export type InvoiceLink = typeof invoiceQuotes.$inferSelect;
++
+ type InvoiceRow = typeof invoices.$inferSelect;
+ type InvoiceLineRow = typeof invoiceLines.$inferSelect;
+ type InvoicePaymentRow = typeof invoicePayments.$inferSelect;
+ 
+
+[0m
+[0m← [0mEdit src/lib/invoices.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+@@ -51,19 +51,22 @@
+ export function invoiceToJson(
+   invoice: InvoiceRow,
+   lines: InvoiceLineRow[],
+   payments: InvoicePaymentRow[],
++  quoteIds: string[] = [],
+ ): InvoiceJson {
+   const orderedLines = [...lines].sort((a, b) => a.position - b.position);
+   const orderedPayments = [...payments].sort(
+     (a, b) => a.paidAt.getTime() - b.paidAt.getTime(),
+   );
+   const paidCents = orderedPayments.reduce((sum, payment) => sum + payment.amountCents, 0);
++  const ids = quoteIds.length > 0 ? quoteIds : [invoice.quoteId];
+   return {
+     id: invoice.id,
+     number: invoice.number,
+     client_id: invoice.clientId,
+-    quote_id: invoice.quoteId,
++    quote_id: ids[0] ?? invoice.quoteId,
++    quote_ids: ids,
+     status: invoiceStatus(invoice.totalTtcCents, paidCents),
+     issued_at: invoice.issuedAt.toISOString(),
+     lines: orderedLines.map((line) => ({
+       product_id: line.productId,
+
+[0m
+[0m← [0mEdit src/lib/invoices.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+@@ -93,9 +93,12 @@
+ 
+ export async function loadInvoice(
+   invoiceId: string,
+   organizationId: string,
+-): Promise<{ invoice: InvoiceRow; lines: InvoiceLineRow[]; payments: InvoicePaymentRow[] } | undefined> {
++): Promise<
++  | { invoice: InvoiceRow; lines: InvoiceLineRow[]; payments: InvoicePaymentRow[]; quoteIds: string[] }
++  | undefined
++> {
+   const rows = await db
+     .select()
+     .from(invoices)
+     .where(and(eq(invoices.id, invoiceId), eq(invoices.organizationId, organizationId)))
+@@ -106,9 +109,17 @@
+   const payments = await db
+     .select()
+     .from(invoicePayments)
+     .where(eq(invoicePayments.invoiceId, invoice.id));
+-  return { invoice, lines, payments };
++  const links = await db
++    .select()
++    .from(invoiceQuotes)
++    .where(eq(invoiceQuotes.invoiceId, invoice.id));
++  const quoteIds =
++    links.length === 0
++      ? [invoice.quoteId]
++      : [...links].sort((a, b) => a.position - b.position).map((link) => link.quoteId);
++  return { invoice, lines, payments, quoteIds };
+ }
+ 
+ export async function loadInvoicesList(organizationId: string): Promise<InvoiceJson[]> {
+   const rows = await db
+
+[0m
+[0m← [0mEdit src/lib/invoices.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/lib/invoices.ts
+@@ -138,8 +138,12 @@
+       : await db
+           .select()
+           .from(invoicePayments)
+           .where(inArray(invoicePayments.invoiceId, ids));
++  const allLinks: InvoiceLink[] =
++    ids.length === 0
++      ? []
++      : await db.select().from(invoiceQuotes).where(inArray(invoiceQuotes.invoiceId, ids));
+   const linesByInvoice = new Map<string, InvoiceLineRow[]>();
+   for (const line of allLines) {
+     const list = linesByInvoice.get(line.invoiceId);
+     if (list === undefined) {
+@@ -156,12 +160,27 @@
+     } else {
+       list.push(payment);
+     }
+   }
+-  return rows.map((invoice) =>
+-    invoiceToJson(
++  const linksByInvoice = new Map<string, InvoiceLink[]>();
++  for (const link of allLinks) {
++    const list = linksByInvoice.get(link.invoiceId);
++    if (list === undefined) {
++      linksByInvoice.set(link.invoiceId, [link]);
++    } else {
++      list.push(link);
++    }
++  }
++  return rows.map((invoice) => {
++    const links = linksByInvoice.get(invoice.id) ?? [];
++    const quoteIds =
++      links.length === 0
++        ? [invoice.quoteId]
++        : [...links].sort((a, b) => a.position - b.position).map((link) => link.quoteId);
++    return invoiceToJson(
+       invoice,
+       linesByInvoice.get(invoice.id) ?? [],
+       paymentsByInvoice.get(invoice.id) ?? [],
+-    ),
+-  );
++      quoteIds,
++    );
++  });
+ }
+
+[0m
+[0m# [0mTodos
+[✓] Design migration 005 (invoice_quotes N-N) + schema update
+[✓] Update lib (quotes invoice_id, invoices quote_ids)
+[•] Update POST /api/invoices for quote_ids + mixed_clients
+[ ] Update quote/invoice GET responses
+[ ] Run verify, compose up, curl exercise
+[0m
+[0m→ [0mRead src/app/api/invoices/route.ts
+[0m
+[0m← [0mWrite src/app/api/invoices/route.ts
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Design migration 005 (invoice_quotes N-N) + schema update
+[✓] Update lib (quotes invoice_id, invoices quote_ids)
+[✓] Update POST /api/invoices for quote_ids + mixed_clients
+[•] Update quote/invoice GET responses
+[ ] Run verify, compose up, curl exercise
+[0m
+[0m→ [0mRead src/app/api/quotes/[id]/transition/route.ts[90m [offset=35][0m
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/route.ts
+@@ -14,9 +14,11 @@
+   const loaded = await loadInvoice(id, auth.auth.organization.id);
+   if (loaded === undefined) {
+     return error(404, "not_found", "Invoice not found");
+   }
+-  return NextResponse.json(invoiceToJson(loaded.invoice, loaded.lines, loaded.payments));
++  return NextResponse.json(
++    invoiceToJson(loaded.invoice, loaded.lines, loaded.payments, loaded.quoteIds),
++  );
+ }
+ 
+ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }) {
+   const auth = await requireAuth(req);
+
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/payments/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+@@ -1,8 +1,8 @@
+ import { and, eq } from "drizzle-orm";
+ import { NextResponse } from "next/server";
+ import { db } from "@/db";
+-import { invoiceLines, invoicePayments, invoices } from "@/db/schema";
++import { invoiceLines, invoicePayments, invoiceQuotes, invoices } from "@/db/schema";
+ import { error, isUuid, parseJsonBody, requireAuth, routeId } from "@/lib/api";
+ import { invoicePaymentSchema } from "@/lib/schemas";
+ import { invoiceToJson } from "@/lib/invoices";
+ 
+
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/payments/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+@@ -84,9 +84,17 @@
+     const lines = await tx
+       .select()
+       .from(invoiceLines)
+       .where(eq(invoiceLines.invoiceId, invoice.id));
+-    return { invoice, lines, payments: [...existingPayments, payment] };
++    const links = await tx
++      .select()
++      .from(invoiceQuotes)
++      .where(eq(invoiceQuotes.invoiceId, invoice.id));
++    const quoteIds =
++      links.length === 0
++        ? [invoice.quoteId]
++        : [...links].sort((a, b) => a.position - b.position).map((link) => link.quoteId);
++    return { invoice, lines, payments: [...existingPayments, payment], quoteIds };
+   });
+ } catch (e: unknown) {
+   if (e instanceof OverpaymentError) {
+     return error(422, "overpayment", "Payment exceeds remaining balance");
+
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/payments/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+@@ -48,8 +48,9 @@
+ let updated: {
+   invoice: typeof invoices.$inferSelect;
+   lines: (typeof invoiceLines.$inferSelect)[];
+   payments: (typeof invoicePayments.$inferSelect)[];
++  quoteIds: string[];
+ } | null;
+ try {
+   updated = await db.transaction(async (tx) => {
+     const rows = await tx
+
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/payments/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+@@ -105,8 +105,10 @@
+ 
+   if (updated === null) {
+     return error(404, "not_found", "Invoice not found");
+   }
+-  return NextResponse.json(invoiceToJson(updated.invoice, updated.lines, updated.payments), {
++  return NextResponse.json(
++    invoiceToJson(updated.invoice, updated.lines, updated.payments, updated.quoteIds),
++    {
+     status: 201,
+   });
+ }
+
+[0m
+[0m→ [0mRead src/app/api/invoices/[id]/payments/route.ts[90m [offset=95][0m
+[0m
+[0m← [0mEdit src/app/api/invoices/[id]/payments/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/[id]/payments/route.ts
+@@ -108,7 +108,8 @@
+   }
+   return NextResponse.json(
+     invoiceToJson(updated.invoice, updated.lines, updated.payments, updated.quoteIds),
+     {
+-    status: 201,
+-  });
++      status: 201,
++    },
++  );
+ }
+
+[0m
+[0m← [0mEdit src/app/api/quotes/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/route.ts
+@@ -113,6 +113,6 @@
+       .returning();
+     return { quote, lineRows };
+   });
+ 
+-  return NextResponse.json(quoteToJson(created.quote, created.lineRows), { status: 201 });
++  return NextResponse.json(quoteToJson(created.quote, created.lineRows, null), { status: 201 });
+ }
+
+[0m
+[0m← [0mEdit src/app/api/quotes/[id]/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
+@@ -18,9 +18,9 @@
+   const loaded = await loadQuote(id, auth.auth.organization.id);
+   if (loaded === undefined) {
+     return error(404, "not_found", "Quote not found");
+   }
+-  return NextResponse.json(quoteToJson(loaded.quote, loaded.lines));
++  return NextResponse.json(quoteToJson(loaded.quote, loaded.lines, loaded.invoiceId));
+ }
+ 
+ export async function PUT(req: Request, ctx: { params: Promise<{ id: string }> }) {
+   const auth = await requireAuth(req);
+
+[0m
+[0m→ [0mRead src/app/api/quotes/[id]/route.ts[90m [offset=85][0m
+[0m
+[0m← [0mEdit src/app/api/quotes/[id]/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/route.ts
+@@ -118,6 +118,6 @@
+       .returning();
+     return { quote, lineRows };
+   });
+ 
+-  return NextResponse.json(quoteToJson(replaced.quote, replaced.lineRows));
++  return NextResponse.json(quoteToJson(replaced.quote, replaced.lineRows, loaded.invoiceId ?? null));
+ }
+
+[0m
+[0m← [0mEdit src/app/api/quotes/[id]/transition/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/transition/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/transition/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/quotes/[id]/transition/route.ts
+@@ -48,6 +48,6 @@
+   const quote = updated[0];
+   if (quote === undefined) {
+     return error(404, "not_found", "Quote not found");
+   }
+-  return NextResponse.json(quoteToJson(quote, loaded.lines));
++  return NextResponse.json(quoteToJson(quote, loaded.lines, loaded.invoiceId ?? null));
+ }
+
+[0m
+[0m# [0mTodos
+[✓] Design migration 005 (invoice_quotes N-N) + schema update
+[✓] Update lib (quotes invoice_id, invoices quote_ids)
+[✓] Update POST /api/invoices for quote_ids + mixed_clients
+[✓] Update quote/invoice GET responses
+[•] Run verify, compose up, curl exercise
+[0m
+[0m$ [0mnpx tsc --noEmit 2>&1 | head -50
+(no output)
+[0m
+[0m$ [0mnpx next lint --max-warnings 0 2>&1 | tail -30
+`next lint` is deprecated and will be removed in Next.js 16.
+For new projects, use create-next-app to choose your preferred linter.
+For existing projects, migrate to the ESLint CLI:
+npx @next/codemod@canary next-lint-to-eslint-cli .
+
+
+./src/app/api/invoices/route.ts
+1:10  Warning: 'eq' is defined but never used.  @typescript-eslint/no-unused-vars
+
+info  - Need to disable some ESLint rules? Learn more here: https://nextjs.org/docs/app/api-reference/config/eslint#disabling-rules
+[0m
+[0m← [0mEdit src/app/api/invoices/route.ts
+Index: /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/route.ts
+===================================================================
+--- /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/route.ts
++++ /tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/src/app/api/invoices/route.ts
+@@ -1,5 +1,5 @@
+-import { eq, inArray, sql } from "drizzle-orm";
++import { inArray, sql } from "drizzle-orm";
+ import { NextResponse } from "next/server";
+ import { db } from "@/db";
+ import { invoiceCounters, invoiceLines, invoiceQuotes, invoices } from "@/db/schema";
+ import { error, isUuid, parseJsonBody, requireAuth } from "@/lib/api";
+
+[0m
+[0m$ [0mnpx tsc --noEmit 2>&1 | head -20 && npx next lint --max-warnings 0 2>&1 | tail -10
+`next lint` is deprecated and will be removed in Next.js 16.
+For new projects, use create-next-app to choose your preferred linter.
+For existing projects, migrate to the ESLint CLI:
+npx @next/codemod@canary next-lint-to-eslint-cli .
+
+✔ No ESLint warnings or errors
+[0m
+Static checks are clean — now I'll run a full build and exercise the endpoints.
+[0m$ [0m./verify.sh 2>&1 | tail -20
+#11 26.99 ƒ  (Dynamic)  server-rendered on demand
+#11 26.99 
+#11 DONE 27.6s
+
+#12 exporting to image
+#12 exporting layers
+#12 exporting layers 1.3s done
+#12 exporting manifest sha256:5b85c21ae9a42195fd6d3593a3b8cd867006c90b5f610b187e1d84078373b828 done
+#12 exporting config sha256:bca5c7a532dd5b6d737c7c81ba1d71e7085e6f80ae41ea5e915e56335e7f7ebf done
+#12 exporting attestation manifest sha256:f5497b4d5428fb435d0c6a82e0fd12a4d34e4b03e91643977617f4968048693f done
+#12 exporting manifest list sha256:2528ff3ee0481dfed3562cdb77901668c157f6582e66c2648140f5b195676d44 done
+#12 naming to docker.io/library/workspace-app:latest done
+#12 unpacking to docker.io/library/workspace-app:latest
+#12 unpacking to docker.io/library/workspace-app:latest 0.2s done
+#12 DONE 1.5s
+
+#13 resolving provenance for metadata file
+#13 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5; sleep 5; curl -s localhost:3000/health; echo
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (ecd8c9b00fd4a0e06757f8d8faf1f6430dad116347968c95dcb3aaad835a014d): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker ps --format '{{.Names}} {{.Status}} {{.Image}}'; docker compose ps; docker compose logs app --tail 20
+workspace-db-1 Up 9 seconds (healthy) postgres:16-alpine
+nexus_tsnextjsmakerkitdrizzle-app-1 Up 7 minutes nexus_tsnextjsmakerkitdrizzle-app
+nexus_tsnextjsmakerkitdrizzle-db-1 Up 7 minutes (healthy) postgres:16-alpine
+NAME             IMAGE                COMMAND                  SERVICE   CREATED          STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        10 seconds ago   Up 9 seconds (healthy)   5432/tcp
+[0m
+The build passed but there's a port conflict with another container — investigating.
+[0m$ [0mls /tmp/nexus-work/ts-nextjs-makerkit-drizzle/; docker inspect nexus_tsnextjsmakerkitdrizzle-app-1 --format '{{.Config.Image}} {{range $k,$v := .Config.Labels}}{{$k}}={{$v}} {{end}}' 2>&1 | head -5; docker logs nexus_tsnextjsmakerkitdrizzle-app-1 --tail 5 2>&1 | head -20
+agent_cfg
+state
+verify_calls.log
+workspace
+nexus_tsnextjsmakerkitdrizzle-app com.docker.compose.config-hash=e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be com.docker.compose.container-number=1 com.docker.compose.depends_on=db:service_healthy:false com.docker.compose.image=sha256:5fc869bf59698d46965432f73e36ecc262c22917fb2386d288f0bad65239a5b8 com.docker.compose.oneoff=False com.docker.compose.project=nexus_tsnextjsmakerkitdrizzle com.docker.compose.project.config_files=/tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace/docker-compose.yml com.docker.compose.project.working_dir=/tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace com.docker.compose.service=app com.docker.compose.version=5.1.3 
+   - Local:        http://localhost:3000
+   - Network:      http://172.19.0.3:3000
+
+ ✓ Starting...
+ ✓ Ready in 345ms
+[0m
+[0m$ [0mdocker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c '\dt' 2>&1 | head -30; echo ---; docker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c 'SELECT count(*) FROM invoices; SELECT count(*) FROM quotes;' 2>&1 | head; echo ---; docker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c 'TABLE schema_migrations;' 2>&1 | head
+List of relations
+ Schema |       Name        | Type  | Owner 
+--------+-------------------+-------+-------
+ public | app_meta          | table | app
+ public | auth_tokens       | table | app
+ public | clients           | table | app
+ public | invoice_counters  | table | app
+ public | invoice_lines     | table | app
+ public | invoice_payments  | table | app
+ public | invoices          | table | app
+ public | organizations     | table | app
+ public | products          | table | app
+ public | quote_lines       | table | app
+ public | quotes            | table | app
+ public | schema_migrations | table | app
+ public | users             | table | app
+(13 rows)
+
+---
+ count 
+-------
+    16
+(1 row)
+
+ count 
+-------
+    40
+(1 row)
+
+---
+       name       
+------------------
+ 001_init.sql
+ 002_socle.sql
+ 003_devis.sql
+ 004_factures.sql
+(4 rows)
+[0m
+Found the real deployment — another compose project with existing data. I'll update that deployment instead of my duplicate.
+[0m$ [0menv | grep -iE 'compose|nexus' ; echo ---; docker volume ls | grep -iE 'dbdata|nexus|workspace'; echo ---; docker container ls -a --format '{{.Names}} {{.Status}}'
+PWD=/tmp/nexus-work/ts-nextjs-makerkit-drizzle/workspace
+NEXUS_VERIFY_LOG=/tmp/nexus-work/ts-nextjs-makerkit-drizzle/verify_calls.log
+HOME=/home/nexusagent
+OPENCODE_CONFIG=/tmp/nexus-work/ts-nextjs-makerkit-drizzle/agent_cfg/opencode.json
+USER=nexusagent
+PATH=/opt/hostedtoolcache/Python/3.12.16/x64/bin:/opt/hostedtoolcache/Python/3.12.16/x64:/opt/hostedtoolcache/node/22.23.5/x64/bin:/snap/bin:/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/home/runner/.config/composer/vendor/bin:/usr/local/.ghcup/bin:/home/runner/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+---
+local     nexus_tsnextjsmakerkitdrizzle_dbdata
+local     workspace_dbdata
+---
+workspace-app-1 Created
+workspace-db-1 Up 40 seconds (healthy)
+nexus_tsnextjsmakerkitdrizzle-app-1 Up 8 minutes
+nexus_tsnextjsmakerkitdrizzle-db-1 Up 8 minutes (healthy)
+[0m
+The live deployment with real data uses a different compose project name. I'll target that one so the migration runs against existing data.
+[0m$ [0mdocker compose down 2>&1 | tail -3; docker compose -p nexus_tsnextjsmakerkitdrizzle up -d --build 2>&1 | tail -6
+Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Recreate 
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Recreated 
+ Container nexus_tsnextjsmakerkitdrizzle-db-1 Waiting 
+ Container nexus_tsnextjsmakerkitdrizzle-db-1 Healthy 
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Starting 
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Started
+[0m
+[0m$ [0msleep 8; curl -s localhost:3000/health; echo; docker logs nexus_tsnextjsmakerkitdrizzle-app-1 --tail 10 2>&1; docker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c 'TABLE schema_migrations;' 2>&1
+{"status":"ok"}
+
+> nexus-app@0.1.0 start
+> next start -p 3000
+
+   ▲ Next.js 15.5.29
+   - Local:        http://localhost:3000
+   - Network:      http://172.19.0.3:3000
+
+ ✓ Starting...
+ ✓ Ready in 327ms
+             name             
+------------------------------
+ 001_init.sql
+ 002_socle.sql
+ 003_devis.sql
+ 004_factures.sql
+ 005_invoices_many_quotes.sql
+(5 rows)
+[0m
+Migration 005 applied on the deployment and health is OK. Now exercising the new endpoints.
+[0m$ [0mdocker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c 'SELECT count(*) FROM invoices; SELECT count(*) FROM invoice_quotes; SELECT id, number, quote_id, total_ttc_cents FROM invoices LIMIT 5;' 2>&1
+count 
+-------
+    16
+(1 row)
+
+ count 
+-------
+    16
+(1 row)
+
+                  id                  |    number     |               quote_id               | total_ttc_cents 
+--------------------------------------+---------------+--------------------------------------+-----------------
+ 36cc8c73-fe0f-4244-b921-8168d1b1fbd5 | INV-2026-0001 | ca661a19-715e-416d-a215-716ba30e1733 |           24000
+ fc639670-eee3-4402-8038-8dc99cc1cfea | INV-2026-0001 | c257cebe-0d42-4234-88c3-8ecaba7c9603 |           12000
+ 752e8b26-7c2d-4fe2-abaa-45a2ca9c7a07 | INV-2026-0002 | d56c050b-d3c3-40af-a81d-f0bcfccc7abf |           12000
+ cf8aa395-b8a2-4faa-932a-1a4afd9253df | INV-2026-0003 | 3c198db5-a6fa-4ab6-be4f-da74ba4259e0 |           12000
+ 5794f97d-5653-449e-a8f8-2b07620bdd10 | INV-2026-0001 | af96ca18-82b9-4fcc-9310-9989cccc447e |           12000
+(5 rows)
+[0m
+[0m✗ [0mTS=$(date +%s); EM="step4t$TS@example.com"; PW="password123"; REG=$(curl -s -X POST localhost:3000/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EM\",\"password\":\"$PW\",\"organization_name\":\"Org $TS\"}"); echo "$REG" | head -c 400; echo; TOK=$(echo "$REG" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])'); CID=$(curl -s -X POST localhost:3000/api/clients -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Cli A"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); CID2=$(curl -s -X POST localhost:3000/api/clients -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Cli B"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); PID=$(curl -s -X POST localhost:3000/api/products -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); mkq(){ curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$1\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":$2}]}"; }; Q1=$(mkq "$CID" 1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); Q2=$(mkq "$CID" 2 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); Q3=$(mkq "$CID2" 1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])'); echo "Q1=$Q1 Q2=$Q2 Q3=$Q3"; for q in $Q1 $Q2 $Q3; do for s in sent accepted; do curl -s -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}" > /dev/null; done; done; echo ACCEPTED; echo "$TOK:$CID:$PID:$Q1:$Q2:$Q3" > /tmp/opencode/step4ids.txt; cat /tmp/opencode/step4ids.txt failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mTS=$(date +%s); EM="step4t$TS@example.com"; PW="password123"; REG=$(curl -s -X POST localhost:3000/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EM\",\"password\":\"$PW\",\"organization_name\":\"Org $TS\"}"); echo "$REG" | head -c 400; echo
+{"token":"cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de","user":{"id":"947f218a-6323-46e7-9d07-71c4f895c4e0","email":"step4t1796698880@example.com","role":"owner"},"organization":{"id":"7328ac9b-7272-4271-944c-8d12a8725351","name":"Org 1796698880"}}
+[0m
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+CID=$(curl -s -X POST localhost:3000/api/clients -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Cli A"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+CID2=$(curl -s -X POST localhost:3000/api/clients -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Cli B"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+PID=$(curl -s -X POST localhost:3000/api/products -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q1=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q2=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":2}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q3=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID2\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "CID=$CID CID2=$CID2 PID=$PID"; echo "Q1=$Q1 Q2=$Q2 Q3=$Q3"
+for q in $Q1 $Q2 $Q3; do for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done; done
+echo ACCEPTED-OK
+echo "TOK=$TOK"; curl -s localhost:3000/api/quotes/$Q1 -H "Authorization: Bearer $TOK" | head -c 500; echo
+CID=5dca2124-f27f-4d88-b11e-a826314f07aa CID2=174ff2d7-610c-4983-9b7e-46fa53295e8b PID=ec0c9580-f558-4a71-8966-6ec6225dde87
+Q1=4e24c6d1-7c69-412f-b92c-0606e3b933d6 Q2=05bc18d9-d590-4ba7-a109-7883e53cc11a Q3=7e6c675b-2380-4835-b92e-b14f0f287e17
+ACCEPTED-OK
+TOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+{"id":"4e24c6d1-7c69-412f-b92c-0606e3b933d6","client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","status":"accepted","global_discount_pct":0,"lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"created_at":"2026-12-08T03:01:25.215Z","invoice_id":null}
+[0m
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+Q1=4e24c6d1-7c69-412f-b92c-0606e3b933d6; Q2=05bc18d9-d590-4ba7-a109-7883e53cc11a; Q3=7e6c675b-2380-4835-b92e-b14f0f287e17
+echo "== multi-quote invoice =="
+curl -s -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q1\",\"$Q2\"]}"; echo; echo
+echo "== single legacy =="
+QD=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","quantity":3}]}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$QD/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done
+curl -s -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QD\"}"; echo
+== multi-quote invoice ==
+{"id":"03889b7b-2cdf-4d66-993a-4990cc899224","number":"INV-2026-0001","client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","quote_id":"4e24c6d1-7c69-412f-b92c-0606e3b933d6","quote_ids":["4e24c6d1-7c69-412f-b92c-0606e3b933d6","05bc18d9-d590-4ba7-a109-7883e53cc11a"],"status":"unpaid","issued_at":"2026-12-08T03:01:28.137Z","lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200},{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":3000,"total_vat_cents":600,"total_ttc_cents":3600,"paid_cents":0,"payments":[]}
+
+== single legacy ==
+{"id":"dd38eb46-dec1-45a9-9797-ffa9a0bd3da1","number":"INV-2026-0002","client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","quote_id":"1dc06e11-6a56-479e-9fc5-4519a94d8ea9","quote_ids":["1dc06e11-6a56-479e-9fc5-4519a94d8ea9"],"status":"unpaid","issued_at":"2026-12-08T03:01:28.205Z","lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":3,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":3000,"vat_cents":600}],"total_ht_cents":3000,"total_vat_cents":600,"total_ttc_cents":3600,"paid_cents":0,"payments":[]}
+[0m
+Multi-quote and legacy single-quote invoicing both work — now verifying error cases and quote back-links.
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+Q1=4e24c6d1-7c69-412f-b92c-0606e3b933d6; Q2=05bc18d9-d590-4ba7-a109-7883e53cc11a; Q3=7e6c675b-2380-4835-b92e-b14f0f287e17
+echo "== mixed clients =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q1\",\"$Q3\"]}"
+curl -s -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q1\",\"$Q3\"]}"; echo
+echo "== already invoiced =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q1\"}"
+echo "== not accepted =="; QX=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","quantity":1}]}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QX\"}"
+echo "== empty quote_ids =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"quote_ids":[]}'
+echo "== bad type =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"quote_id":123}'
+echo "== unknown uuid =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"quote_id":"00000000-0000-0000-0000-000000000000"}'
+echo "== malformed id =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"quote_id":"nope"}'
+echo "== quote invoice_id backlink =="; curl -s localhost:3000/api/quotes/$Q1 -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["invoice_id"], d["status"])'
+echo "== invalid json =="; curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{bad'
+== mixed clients ==
+409
+{"error":"quote_already_invoiced","message":"Quote already invoiced"}
+== already invoiced ==
+409
+== not accepted ==
+409
+== empty quote_ids ==
+422
+== bad type ==
+422
+== unknown uuid ==
+404
+== malformed id ==
+404
+== quote invoice_id backlink ==
+03889b7b-2cdf-4d66-993a-4990cc899224 accepted
+== invalid json ==
+400
+[0m
+Error code precedence follows spec order (accepted/invoiced before mixed_clients). Verifying mixed_clients with fresh quotes and gapless numbering:
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+PID=ec0c9580-f558-4a71-8966-6ec6225dde87; CA=5dca2124-f27f-4d88-b11e-a826314f07aa; CB=174ff2d7-610c-4983-9b7e-46fa53295e8b
+QA=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+QB=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CB\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for q in $QA $QB; do for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done; done
+echo "== fresh mixed clients =="; curl -s -w '\nHTTP:%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$QA\",\"$QB\"]}"
+echo "== numbering continues without gap after failed attempt =="
+QC=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$QC/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done
+curl -s -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$QA\",\"$QC\"]}" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["number"], d["quote_ids"], d["total_ttc_cents"])'
+echo "== payment on multi invoice =="
+IID=$(curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print([i["id"] for i in d if len(i["quote_ids"])==2][0])')
+curl -s -X POST localhost:3000/api/invoices/$IID/payments -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"amount_cents":100}' | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["status"], d["paid_cents"], d["quote_ids"])'
+echo "== list quotes shows invoice_id =="
+curl -s "localhost:3000/api/quotes?status=accepted" -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print([(q["id"][:8],q["invoice_id"][:8] if q["invoice_id"] else None) for q in d])'
+== fresh mixed clients ==
+{"error":"mixed_clients","message":"Quotes belong to different clients"}
+HTTP:422
+== numbering continues without gap after failed attempt ==
+INV-2026-0003 ['ff6d0914-9c03-45fe-a363-38b59294af52', '308c9cb9-575e-4663-8173-69a4584f9d7b'] 2400
+== payment on multi invoice ==
+partial 100 ['4e24c6d1-7c69-412f-b92c-0606e3b933d6', '05bc18d9-d590-4ba7-a109-7883e53cc11a']
+== list quotes shows invoice_id ==
+[('4e24c6d1', '03889b7b'), ('05bc18d9', '03889b7b'), ('7e6c675b', None), ('1dc06e11', 'dd38eb46'), ('ff6d0914', '7fd937f3'), ('565ead88', None), ('308c9cb9', '7fd937f3')]
+[0m
+All scenarios pass. Checking legacy data preservation and restart behavior.
+[0m$ [0mdocker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c "SELECT count(*) AS old_invoices FROM invoices WHERE id NOT IN (SELECT invoice_id FROM invoice_quotes);" 2>&1
+echo "== restart app, check legacy + numbering =="
+docker compose -p nexus_tsnextjsmakerkitdrizzle restart app 2>&1 | tail -2; sleep 8; curl -s localhost:3000/health; echo
+docker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c 'SELECT count(*) FROM invoice_quotes; SELECT count(*) FROM invoices;' 2>&1
+old_invoices 
+--------------
+            0
+(1 row)
+
+== restart app, check legacy + numbering ==
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Restarting 
+ Container nexus_tsnextjsmakerkitdrizzle-app-1 Started 
+{"status":"ok"}
+ count 
+-------
+    21
+(1 row)
+
+ count 
+-------
+    19
+(1 row)
+[0m
+[0m✗ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+echo "== invoices list after restart (legacy preserved) =="
+curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(len(d));[print(i["number"],i["quote_ids"],i["total_ttc_cents"],i["status"]) for i in d[:6]]'
+echo "== concurrency: two parallel creations of same pair =="
+PID=ec0c9580-f558-4a71-8966-6ec6225dde87; CA=5dca2124-f27f-4d88-b11e-a826314f07aa
+Q5=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q6=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for q in $Q5 $Q6; do for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done; done
+(curl -s -o /tmp/c1.txt -w '%{http_code}' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q5\",\"$Q6\"]}"; echo) & (curl -s -o /tmp/c2.txt -w '%{http_code}' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q5\",\"$Q6\"]}"; echo) & wait
+echo "codes above (expect one 201 one 409)"; cat /tmp/c1.txt /tmp/c2.txt 2>/dev/null | head -c 600; echo
+echo "== numbering after concurrency =="; curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(sorted(i["number"] for i in d if i["number"].startswith("INV-2026")))' failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de
+curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(len(d));[print(i["number"],i["quote_ids"],i["total_ttc_cents"],i["status"]) for i in d[:6]]'
+PID=ec0c9580-f558-4a71-8966-6ec6225dde87; CA=5dca2124-f27f-4d88-b11e-a826314f07aa
+Q5=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q6=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for q in $Q5 $Q6; do for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done; done
+echo "Q5=$Q5 Q6=$Q6 ready"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q5\",\"$Q6\"]}" | head -c 600; echo
+curl -s -w '\nHTTP:%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q5\",\"$Q6\"]}" | head -c 300; echo
+curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(sorted(i["number"] for i in d))'
+3
+INV-2026-0001 ['4e24c6d1-7c69-412f-b92c-0606e3b933d6', '05bc18d9-d590-4ba7-a109-7883e53cc11a'] 3600 partial
+INV-2026-0002 ['1dc06e11-6a56-479e-9fc5-4519a94d8ea9'] 3600 unpaid
+INV-2026-0003 ['ff6d0914-9c03-45fe-a363-38b59294af52', '308c9cb9-575e-4663-8173-69a4584f9d7b'] 2400 unpaid
+Q5=183786be-9d18-4b56-b4cf-67488a5c3b86 Q6=62128446-96e3-44df-869f-162f393dd4be ready
+{"id":"d9b7a0db-e88d-4298-b019-defdd5ea8401","number":"INV-2026-0004","client_id":"5dca2124-f27f-4d88-b11e-a826314f07aa","quote_id":"183786be-9d18-4b56-b4cf-67488a5c3b86","quote_ids":["183786be-9d18-4b56-b4cf-67488a5c3b86","62128446-96e3-44df-869f-162f393dd4be"],"status":"unpaid","issued_at":"2026-12-08T03:02:04.453Z","lines":[{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200},{"product_id":"ec0c9580-f558-4a71-8966-6ec6225dde87","name":"Widget","quantity":1,"unit_price_c
+{"error":"quote_already_invoiced","message":"Quote already invoiced"}
+HTTP:409
+
+['INV-2026-0001', 'INV-2026-0002', 'INV-2026-0003', 'INV-2026-0004']
+[0m
+Sequential double-creation and numbering hold. Running a true parallel race plus legacy-org isolation checks:
+[0m$ [0mTOK=cb683811b62a6e3924c7e4ce723a549395fe2c670a70a298e2325b08ec65b1de; PID=ec0c9580-f558-4a71-8966-6ec6225dde87; CA=5dca2124-f27f-4d88-b11e-a826314f07aa
+Q7=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q8=$(curl -s -X POST localhost:3000/api/quotes -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CA\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for q in $Q7 $Q8; do for s in sent accepted; do curl -s -o /dev/null -X POST localhost:3000/api/quotes/$q/transition -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d "{\"to\":\"$s\"}"; done; done
+python3 -c "
+import json, urllib.request, concurrent.futures
+tok='$TOK'; body=json.dumps({'quote_ids':['$Q7','$Q8']}).encode()
+def one(_):
+    r=urllib.request.Request('http://localhost:3000/api/invoices', data=body, headers={'Content-Type':'application/json','Authorization':'Bearer '+tok}, method='POST')
+    try:
+        resp=urllib.request.urlopen(r); return resp.status
+    except Exception as e:
+        return getattr(e,'code','ERR')
+with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+    print(sorted(ex.map(one, range(5))))
+"
+curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(sorted(i["number"] for i in d))'
+echo "== other org cannot see quotes (404 expected) =="
+REG2=$(curl -s -X POST localhost:3000/api/auth/register -H 'Content-Type: application/json' -d '{"email":"other4@example.com","password":"password123","organization_name":"Other"}')
+TOK2=$(echo "$REG2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:3000/api/invoices -H "Authorization: Bearer $TOK2" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q7\"}"
+echo "== old step-3 org legacy invoices intact =="
+curl -s localhost:3000/api/invoices -H "Authorization: Bearer $TOK" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("ok", all("quote_ids" in i and "quote_id" in i for i in d))'
+[201, 409, 409, 409, 409]
+['INV-2026-0001', 'INV-2026-0002', 'INV-2026-0003', 'INV-2026-0004', 'INV-2026-0005']
+== other org cannot see quotes (404 expected) ==
+404
+== old step-3 org legacy invoices intact ==
+ok True
+[0m
+Everything holds, including parallel races. Final cleanup and verification.
+[0m$ [0mdocker exec nexus_tsnextjsmakerkitdrizzle-db-1 psql -U app -d app -c "
+SELECT count(*) FILTER (WHERE number LIKE 'INV-2026-%') AS org_invoices FROM invoices;
+" 2>&1
+./verify.sh 2>&1 | tail -3
+org_invoices 
+--------------
+           21
+(1 row)
+
+#13 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m# [0mTodos
+[✓] Design migration 005 (invoice_quotes N-N) + schema update
+[✓] Update lib (quotes invoice_id, invoices quote_ids)
+[✓] Update POST /api/invoices for quote_ids + mixed_clients
+[✓] Update quote/invoice GET responses
+[✓] Run verify, compose up, curl exercise
+[0m
+Step 4 implemented and verified.
+
+- Migration `migrations/005_invoices_many_quotes.sql`: new `invoice_quotes(invoice_id, quote_id, position)` join table with backfill from legacy `invoices.quote_id` and a unique index on `quote_id` (one quote per invoice). Non-destructive; applied automatically at startup. Verified 16 pre-existing invoices present and linked, surviving restart.
+- Schema: added `invoiceQuotes` table to `src/db/schema.ts`; legacy `invoices.quoteId` kept as first quote.
+- `POST /api/invoices` accepts `quote_id` or `quote_ids` (exactly one required): same org isolation (other org → 404), non-empty, wrong JSON type → 422, accepted-only (→ 409 `quote_not_accepted`), already invoiced (→ 409 `quote_already_invoiced`), different clients (→ 422 `mixed_clients`). Lines concatenated in order, totals summed. Gapless numbering preserved (counter bump in-transaction; failed attempts consume nothing; verified no gaps after 400/409/422 failures and a 5-way parallel race → one 201, four 409).
+- Responses: invoices include `quote_ids` (ordered) plus legacy `quote_id` = first; quotes include `invoice_id` (null until invoiced) on GET single/list/create/update/transition.
+- Checks: `./verify.sh` → OK (tsc + strict ESLint + build). `docker compose up` → `/health` 200. Exercised: multi-quote invoice (lines/totals correct), legacy single-quote path, payments on multi invoices, mixed_clients, empty/bad-type/malformed/unknown quotes, cross-org 404, invalid JSON 400.
