@@ -249,6 +249,7 @@ def main() -> int:
     api_key = os.environ.get("MODEL_API_KEY") or os.environ.get("META_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or ""
     if args.provider == "openrouter":
         api_key = os.environ.get("OPENROUTER_API_KEY") or api_key
+    api_key = api_key.strip()
     price_env = os.environ.get("PRICE_IN"), os.environ.get("PRICE_CACHE"), os.environ.get("PRICE_OUT")
     prices = tuple(float(x) for x in price_env) if all(price_env) else DEFAULT_PRICES.get(args.model, (0.0, 0.0, 0.0))
 
