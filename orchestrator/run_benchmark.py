@@ -29,7 +29,7 @@ from usage_proxy import start_proxy  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 PROVIDERS = {"meta": "https://api.meta.ai/v1", "openrouter": "https://openrouter.ai/api/v1"}
-DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark-1.2-contributor": (0.10, 0.002, 0.20)}
+DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark-1.2-contributor": (0.10, 0.002, 0.20), "deepseek/deepseek-v4-flash": (0.09, 0.09, 0.18)}
 LOC_SKIP_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Gemfile.lock", "mix.lock", "go.sum",
                   "Cargo.lock", "gleam.lock", "manifest.toml", "bun.lockb", "deps.edn.lock", "poetry.lock", "uv.lock"}
 LOC_SKIP_DIRS = {"node_modules", "vendor", "deps", "_build", ".next", "priv/static", "specs", "target", "dist", "build", ".git"}
