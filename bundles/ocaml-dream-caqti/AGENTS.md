@@ -6,7 +6,7 @@ Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Drea
 - Point d'entrée `bin/main.ml` (`Dream.run`, `Dream.router`). `/health` existe déjà. Découpe en modules (`bin/*.ml`) dès que le fichier grossit.
 - Base de données : Caqti (`caqti-lwt`, driver `caqti-driver-postgresql`) ; pool partagé via `Dream.sql_pool` ou un pool Caqti créé au démarrage. Requêtes typées avec `Caqti_request` / `Caqti_type` (API Caqti 2.x).
 - Migrations : fichiers `priv/migrations/NNN_nom.sql` appliqués dans l'ordre, une fois, au démarrage, enregistrés dans une table `schema_migrations`. Jamais destructives. Copie `priv/` dans l'image si le Dockerfile ne le fait pas déjà (le `COPY . .` le fait).
-- JSON : `yojson` (+ `ppx_yojson_conv` ou `ppx_deriving_yojson` déjà installés). Les erreurs respectent le contrat (400/401/403/404/409/422).
+- JSON : `yojson` (+ `ppx_yojson_conv` déjà installé ; ne pas combiner avec `ppx_deriving_yojson`, conflit). Les erreurs respectent le contrat (400/401/403/404/409/422).
 - Authentification Bearer : en-tête `Authorization`, table de jetons en base. Hachage de mot de passe : ajoute une bibliothèque (ex. `opam install` via le Dockerfile) ou implémente un hachage salé avec `digestif`/`mirage-crypto`.
 - Pages /login et /register avec les `data-testid` du contrat : HTML rendu côté serveur (Dream fournit `Dream.html`, `Dream_html` n'est pas installé).
 - Montants en centimes (entiers). Numérotation sans trou : transaction + `SELECT ... FOR UPDATE` sur un compteur par organisation.
