@@ -13,7 +13,7 @@ Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Mist
 - Tâches asynchrones (étape 7) : processus Erlang (`gleam/otp`, `process.spawn`) + file en base ; reprise après redémarrage à ta charge.
 
 ## Commandes
-- `./verify.sh` : `gleam format --check src` puis `gleam build --warnings-as-errors` dans le build Docker. Code 0 = propre. Formate toujours ton code comme `gleam format` (2 espaces, pipes sur lignes séparées). Un avertissement du projet (import ou variable inutilisés) fait échouer le build ; ceux des dépendances sont ignorés.
+- `./verify.sh` : `gleam format --check src` puis `gleam build` (tout avertissement venant de `src/` fait échouer le build) dans le build Docker. Code 0 = propre. Formate toujours ton code comme `gleam format` (2 espaces, pipes sur lignes séparées). Un avertissement du projet (import ou variable inutilisés) fait échouer le build ; ceux des dépendances sont ignorés.
 - `docker compose up -d --build` puis `curl localhost:3000/health`.
 - Dépendances : ajouter dans `gleam.toml` (`[dependencies]`) ; `manifest.toml` est résolu au build.
 
