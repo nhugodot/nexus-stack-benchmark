@@ -29,7 +29,7 @@ from usage_proxy import start_proxy  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 PROVIDERS = {"meta": "https://api.meta.ai/v1", "openrouter": "https://openrouter.ai/api/v1"}
-DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark-1.2-contributor": (0.10, 0.002, 0.20), "deepseek/deepseek-v4-flash": (0.09, 0.0018, 0.18), "meta/muse-spark-1.3-contributor": (0.10, 0.002, 0.20)}
+DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark-1.2-contributor": (0.10, 0.002, 0.20), "deepseek/deepseek-v4-flash": (0.09, 0.0018, 0.18), "meta/muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "meta/muse-ember": (0.10, 0.004, 0.50), "deepseek/deepseek-v4.1-flash-1017": (0.15, 0.003, 0.60), "anthropic/claude-haiku-5.5": (0.10, 0.01, 0.50), "openai/gpt-6.1-terra": (0.50, 0.025, 2.50)}
 LOC_SKIP_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Gemfile.lock", "mix.lock", "go.sum",
                   "Cargo.lock", "gleam.lock", "manifest.toml", "bun.lockb", "deps.edn.lock", "poetry.lock", "uv.lock"}
 LOC_SKIP_DIRS = {"node_modules", "vendor", "deps", "_build", ".next", "priv/static", "specs", "target", "dist", "build", ".git"}
