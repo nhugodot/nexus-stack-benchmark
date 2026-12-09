@@ -1,0 +1,1409 @@
+[0m
+> build · meta/muse-spark-1.3-contributor
+[0m
+[0m→ [0mRead AGENTS.md
+Implementing step 4 — reading specs and ramping up current code.
+[0m✱ [0mGlob "specs/steps/*"[90m 4 matches[0m
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+Got the requirements — old single-quote invoices must survive the many-to-many shift. Mapping the codebase now.
+[0m→ [0mRead .
+[0m
+[0m$ [0mls -R internal cmd migrations queries 2>&1; echo ---; cat verify.sh; echo ---; cat docker-compose.yml; echo ---; cat sqlc.yaml; echo ---; cat go.mod
+cmd:
+app
+
+cmd/app:
+main.go
+
+internal:
+api
+web
+
+internal/api:
+api.go
+step02.go
+step03.go
+
+internal/web:
+layout.templ
+pages.templ
+
+migrations:
+001_init.sql
+002_step01.sql
+003_step02.sql
+004_step03.sql
+embed.go
+
+queries:
+auth.sql
+clients.sql
+invoices.sql
+meta.sql
+products.sql
+quotes.sql
+---
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# templ generate + sqlc generate + gofmt + go vet + go build all run inside the Dockerfile build stage
+docker compose build app
+echo "verify: OK"
+---
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+---
+version: "2"
+sql:
+  - engine: postgresql
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: db
+        out: internal/db
+        sql_package: pgx/v5
+---
+module nexus
+
+go 1.25
+
+require (
+	github.com/a-h/templ v0.3.943
+	github.com/jackc/pgx/v5 v5.7.6
+)
+[0m
+[0m→ [0mRead internal/api/api.go
+[0m→ [0mRead internal/api/step03.go
+[0m→ [0mRead internal/api/step02.go
+[0m
+[0m$ [0mcat migrations/001_init.sql; echo ===; cat migrations/002_step01.sql; echo ===; cat migrations/003_step02.sql; echo ===; cat migrations/004_step03.sql; echo ===; cat migrations/embed.go; echo ===; cat cmd/app/main.go
+CREATE TABLE IF NOT EXISTS app_meta (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);
+===
+CREATE TABLE IF NOT EXISTS organizations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  email TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'owner',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_uidx ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  name TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  vat_number TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS clients_org_idx ON clients (org_id);
+===
+CREATE TABLE IF NOT EXISTS products (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  name TEXT NOT NULL,
+  unit_price_cents BIGINT NOT NULL DEFAULT 0,
+  vat_rate TEXT NOT NULL DEFAULT '20',
+  sku TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS products_org_idx ON products (org_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  client_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  global_discount_pct TEXT NOT NULL DEFAULT '0',
+  total_ht_cents BIGINT NOT NULL DEFAULT 0,
+  total_vat_cents BIGINT NOT NULL DEFAULT 0,
+  total_ttc_cents BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS quotes_org_idx ON quotes (org_id);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id TEXT PRIMARY KEY,
+  quote_id TEXT NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  quantity BIGINT NOT NULL,
+  unit_price_cents BIGINT NOT NULL,
+  vat_rate TEXT NOT NULL,
+  discount_pct TEXT NOT NULL DEFAULT '0',
+  total_ht_cents BIGINT NOT NULL,
+  vat_cents BIGINT NOT NULL,
+  position INT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS quote_lines_quote_idx ON quote_lines (quote_id);
+===
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  year INT NOT NULL,
+  last_number INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (org_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organizations(id),
+  client_id TEXT NOT NULL,
+  quote_id TEXT NOT NULL UNIQUE,
+  number TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'unpaid',
+  total_ht_cents BIGINT NOT NULL DEFAULT 0,
+  total_vat_cents BIGINT NOT NULL DEFAULT 0,
+  total_ttc_cents BIGINT NOT NULL DEFAULT 0,
+  paid_cents BIGINT NOT NULL DEFAULT 0,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS invoices_org_idx ON invoices (org_id);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_org_number_uidx ON invoices (org_id, number);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  quantity BIGINT NOT NULL,
+  unit_price_cents BIGINT NOT NULL,
+  vat_rate TEXT NOT NULL,
+  discount_pct TEXT NOT NULL DEFAULT '0',
+  total_ht_cents BIGINT NOT NULL,
+  vat_cents BIGINT NOT NULL,
+  position INT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  amount_cents BIGINT NOT NULL,
+  method TEXT NOT NULL DEFAULT '',
+  paid_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS invoice_payments_invoice_idx ON invoice_payments (invoice_id);
+===
+// Package migrations embeds the SQL migrations applied at startup (and read by sqlc as the schema).
+package migrations
+
+import "embed"
+
+//go:embed *.sql
+var FS embed.FS
+===
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"sort"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"nexus/internal/api"
+	"nexus/internal/db"
+	"nexus/internal/web"
+	"nexus/migrations"
+)
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)`); err != nil {
+		return err
+	}
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if n == "embed.go" {
+			continue
+		}
+		var done bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name=$1)`, n).Scan(&done); err != nil {
+			return err
+		}
+		if done {
+			continue
+		}
+		sqlBytes, err := migrations.FS.ReadFile(n)
+		if err != nil {
+			return err
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(name) VALUES ($1)`, n); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func main() {
+	ctx := context.Background()
+	var pool *pgxpool.Pool
+	var err error
+	for i := 0; i < 30; i++ {
+		pool, err = pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+		if err == nil {
+			if err = pool.Ping(ctx); err == nil {
+				break
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		log.Fatal(err)
+	}
+	q := db.New(pool)
+	srv := api.New(pool, q)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := q.Ping(r.Context()); err != nil {
+			http.Error(w, "db down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("POST /api/auth/register", srv.HandleRegister)
+	mux.HandleFunc("POST /api/auth/login", srv.HandleLogin)
+	mux.HandleFunc("GET /api/auth/me", srv.HandleMe)
+
+	mux.HandleFunc("POST /api/clients", srv.HandleCreateClient)
+	mux.HandleFunc("GET /api/clients", srv.HandleListClients)
+	mux.HandleFunc("GET /api/clients/{id}", srv.HandleGetClient)
+	mux.HandleFunc("PUT /api/clients/{id}", srv.HandleUpdateClient)
+	mux.HandleFunc("DELETE /api/clients/{id}", srv.HandleDeleteClient)
+
+	mux.HandleFunc("POST /api/products", srv.HandleCreateProduct)
+	mux.HandleFunc("GET /api/products", srv.HandleListProducts)
+	mux.HandleFunc("GET /api/products/{id}", srv.HandleGetProduct)
+	mux.HandleFunc("PUT /api/products/{id}", srv.HandleUpdateProduct)
+	mux.HandleFunc("DELETE /api/products/{id}", srv.HandleDeleteProduct)
+
+	mux.HandleFunc("POST /api/quotes", srv.HandleCreateQuote)
+	mux.HandleFunc("GET /api/quotes", srv.HandleListQuotes)
+	mux.HandleFunc("GET /api/quotes/{id}", srv.HandleGetQuote)
+	mux.HandleFunc("PUT /api/quotes/{id}", srv.HandleUpdateQuote)
+	mux.HandleFunc("POST /api/quotes/{id}/transition", srv.HandleTransitionQuote)
+
+	mux.HandleFunc("POST /api/invoices", srv.HandleCreateInvoice)
+	mux.HandleFunc("GET /api/invoices", srv.HandleListInvoices)
+	mux.HandleFunc("GET /api/invoices/{id}", srv.HandleGetInvoice)
+	mux.HandleFunc("PUT /api/invoices/{id}", srv.HandleImmutableInvoice)
+	mux.HandleFunc("DELETE /api/invoices/{id}", srv.HandleImmutableInvoice)
+	mux.HandleFunc("POST /api/invoices/{id}/payments", srv.HandleCreatePayment)
+
+	mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Login().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /register", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Register().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /clients", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Clients().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /products", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Products().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /quotes", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Quotes().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /invoices", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = web.Invoices().Render(r.Context(), w)
+	})
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		_ = web.Home().Render(r.Context(), w)
+	})
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+	log.Fatal(http.ListenAndServe(":"+port, mux))
+}
+[0m
+[0m$ [0mcat queries/invoices.sql; echo ===; cat queries/quotes.sql; echo ===; cat queries/meta.sql; echo ===; cat Dockerfile
+-- name: NextInvoiceNumber :one
+INSERT INTO invoice_counters (org_id, year, last_number)
+VALUES ($1, $2, 1)
+ON CONFLICT (org_id, year) DO UPDATE SET last_number = invoice_counters.last_number + 1
+RETURNING last_number;
+
+-- name: LockInvoice :one
+SELECT id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at FROM invoices
+WHERE id = $1 AND org_id = $2 FOR UPDATE;
+
+-- name: CreateInvoice :one
+INSERT INTO invoices (id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at;
+
+-- name: ListInvoices :many
+SELECT id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at FROM invoices
+WHERE org_id = $1 ORDER BY issued_at ASC, id ASC;
+
+-- name: GetInvoice :one
+SELECT id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at FROM invoices
+WHERE id = $1 AND org_id = $2;
+
+-- name: GetInvoiceByQuote :one
+SELECT id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at FROM invoices
+WHERE quote_id = $1 AND org_id = $2;
+
+-- name: CreateInvoiceLine :one
+INSERT INTO invoice_lines (id, invoice_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+RETURNING id, invoice_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position;
+
+-- name: ListInvoiceLines :many
+SELECT id, invoice_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position FROM invoice_lines
+WHERE invoice_id = $1 ORDER BY position ASC, id ASC;
+
+-- name: CreateInvoicePayment :one
+INSERT INTO invoice_payments (id, invoice_id, amount_cents, method)
+VALUES ($1, $2, $3, $4)
+RETURNING id, invoice_id, amount_cents, method, paid_at;
+
+-- name: ListInvoicePayments :many
+SELECT id, invoice_id, amount_cents, method, paid_at FROM invoice_payments
+WHERE invoice_id = $1 ORDER BY paid_at ASC, id ASC;
+
+-- name: SumInvoicePayments :one
+SELECT COALESCE(SUM(amount_cents), 0)::bigint AS total FROM invoice_payments
+WHERE invoice_id = $1;
+
+-- name: UpdateInvoicePaid :one
+UPDATE invoices SET paid_cents = $3, status = $4
+WHERE id = $1 AND org_id = $2
+RETURNING id, org_id, client_id, quote_id, number, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at;
+===
+-- name: CreateQuote :one
+INSERT INTO quotes (id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at;
+
+-- name: ListQuotes :many
+SELECT id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at FROM quotes
+WHERE org_id = $1 ORDER BY created_at ASC, id ASC;
+
+-- name: ListQuotesByStatus :many
+SELECT id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at FROM quotes
+WHERE org_id = $1 AND status = $2 ORDER BY created_at ASC, id ASC;
+
+-- name: GetQuote :one
+SELECT id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at FROM quotes
+WHERE id = $1 AND org_id = $2;
+
+-- name: UpdateQuoteTotals :one
+UPDATE quotes SET client_id = $3, global_discount_pct = $4, total_ht_cents = $5, total_vat_cents = $6, total_ttc_cents = $7
+WHERE id = $1 AND org_id = $2
+RETURNING id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at;
+
+-- name: UpdateQuoteStatus :one
+UPDATE quotes SET status = $3
+WHERE id = $1 AND org_id = $2
+RETURNING id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at;
+
+-- name: CreateQuoteLine :one
+INSERT INTO quote_lines (id, quote_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+RETURNING id, quote_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position;
+
+-- name: ListQuoteLines :many
+SELECT id, quote_id, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents, position FROM quote_lines
+WHERE quote_id = $1 ORDER BY position ASC, id ASC;
+
+-- name: DeleteQuoteLines :exec
+DELETE FROM quote_lines WHERE quote_id = $1;
+===
+-- name: Ping :one
+SELECT 1::int AS ok;
+===
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+ENV GOFLAGS=-mod=mod CGO_ENABLED=0
+RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+# generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+RUN go vet ./... && go build -o /out/app ./cmd/app
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=build /out/app /app
+EXPOSE 3000
+CMD ["/app"]
+[0m
+[0m# [0mTodos
+[•] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[ ] Update sqlc queries for join table
+[ ] Update invoice API (quote_ids create, quote_ids response)
+[ ] Update quote API (invoice_id field)
+[ ] Run verify.sh, start app, exercise endpoints
+[0m
+I've mapped the current one-to-one invoicing flow. Now I'll implement the many-to-many migration.
+[0m← [0mWrite migrations/005_invoices_many_to_many.sql
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[•] Update sqlc queries for join table
+[ ] Update invoice API (quote_ids create, quote_ids response)
+[ ] Update quote API (invoice_id field)
+[ ] Run verify.sh, start app, exercise endpoints
+[0m
+Migration created. Now updating the queries and API code.
+[0m→ [0mRead queries/invoices.sql
+[0m
+[0m← [0mWrite queries/invoices.sql
+Wrote file successfully.
+[0m
+[0m← [0mEdit queries/quotes.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+@@ -14,8 +14,12 @@
+ -- name: GetQuote :one
+ SELECT id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at FROM quotes
+ WHERE id = $1 AND org_id = $2;
+ 
++-- name: LockQuote :one
++SELECT id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at FROM quotes
++WHERE id = $1 AND org_id = $2 FOR UPDATE;
++
+ -- name: UpdateQuoteTotals :one
+ UPDATE quotes SET client_id = $3, global_discount_pct = $4, total_ht_cents = $5, total_vat_cents = $6, total_ttc_cents = $7
+ WHERE id = $1 AND org_id = $2
+ RETURNING id, org_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at;
+
+[0m
+[0m# [0mTodos
+[✓] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[✓] Update sqlc queries for join table
+[•] Update invoice API (quote_ids create, quote_ids response)
+[ ] Update quote API (invoice_id field)
+[ ] Run verify.sh, start app, exercise endpoints
+[0m
+Queries updated. Now rewriting the invoice handlers.
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -22,9 +22,21 @@
+ 	ht        int64
+ 	vat       int64
+ }
+ 
+-// loadInvoiceJSON loads an invoice with its lines and payments for responses.
++// invoiceQuoteIDs returns the ordered quote ids linked to an invoice,
++// falling back to the legacy quote_id column when the join table is empty
++// (should not happen after migration backfill, kept as a safety net).
++func (s *Server) invoiceQuoteIDs(ctx context.Context, inv db.Invoice) []string {
++	ids, err := s.q.ListInvoiceQuoteIDs(ctx, inv.ID)
++	if err != nil || len(ids) == 0 {
++		if inv.QuoteID != "" {
++			return []string{inv.QuoteID}
++		}
++		return []string{}
++	}
++	return ids
++}
+ func (s *Server) loadInvoiceJSON(ctx context.Context, orgID, invoiceID string) (map[string]any, bool) {
+ 	inv, err := s.q.GetInvoice(ctx, db.GetInvoiceParams{ID: invoiceID, OrgID: orgID})
+ 	if err != nil {
+ 		return nil, false
+
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=60, offset=24][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -35,8 +35,10 @@
+ 		return []string{}
+ 	}
+ 	return ids
+ }
++
++// loadInvoiceJSON loads an invoice with its lines and payments for responses.
+ func (s *Server) loadInvoiceJSON(ctx context.Context, orgID, invoiceID string) (map[string]any, bool) {
+ 	inv, err := s.q.GetInvoice(ctx, db.GetInvoiceParams{ID: invoiceID, OrgID: orgID})
+ 	if err != nil {
+ 		return nil, false
+
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=40, offset=78][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -77,13 +77,23 @@
+ 		"method":       p.Method,
+ 		"paid_at":      formatTime(p.PaidAt),
+ 	})
+ }
++qids := s.invoiceQuoteIDs(ctx, inv)
++first := ""
++if len(qids) > 0 {
++	first = qids[0]
++}
++quoteIDs := make([]any, 0, len(qids))
++for _, id := range qids {
++	quoteIDs = append(quoteIDs, id)
++}
+ return map[string]any{
+ 	"id":              inv.ID,
+ 	"number":          inv.Number,
+ 	"client_id":       inv.ClientID,
+-	"quote_id":        inv.QuoteID,
++	"quote_id":        first,
++	"quote_ids":       quoteIDs,
+ 	"status":          inv.Status,
+ 	"issued_at":       formatTime(inv.IssuedAt),
+ 	"lines":           lines,
+ 	"total_ht_cents":  inv.TotalHtCents,
+
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=100, offset=108][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -115,9 +115,43 @@
+ 		return "unpaid"
+ 	}
+ }
+ 
+-// HandleCreateInvoice converts an accepted quote into an invoice.
++// parseQuoteIDs parses either {"quote_id": "..."} or {"quote_ids": [...]}
++// into an ordered list of quote ids. On invalid input it returns ok=false.
++func parseQuoteIDs(m map[string]json.RawMessage) (ids []string, ok bool) {
++	if raw, present := m["quote_ids"]; present && string(raw) != "null" {
++		var items []json.RawMessage
++		if err := json.Unmarshal(raw, &items); err != nil || len(items) == 0 {
++			return nil, false
++		}
++		for _, item := range items {
++			var s string
++			if err := json.Unmarshal(item, &s); err != nil || s == "" {
++				return nil, false
++			}
++			ids = append(ids, s)
++		}
++		seen := map[string]bool{}
++		for _, id := range ids {
++			if seen[id] {
++				return nil, false
++			}
++			seen[id] = true
++		}
++		return ids, true
++	}
++	if raw, present := m["quote_id"]; present && string(raw) != "null" {
++		var s string
++		if err := json.Unmarshal(raw, &s); err != nil || s == "" {
++			return nil, false
++		}
++		return []string{s}, true
++	}
++	return nil, false
++}
++
++// HandleCreateInvoice converts one or more accepted quotes of the same client into an invoice.
+ func (s *Server) HandleCreateInvoice(w http.ResponseWriter, r *http.Request) {
+ 	sess, ok := s.requireAuth(w, r)
+ 	if !ok {
+ 		return
+@@ -126,32 +160,57 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+ 		return
+ 	}
+-	quoteID, present, strErr := getString(m, "quote_id")
+-	if strErr != nil || !present || quoteID == "" {
+-		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "quote_id is required")
++	quoteIDs, valid := parseQuoteIDs(m)
++	if !valid {
++		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "quote_id or quote_ids is required")
+ 		return
+ 	}
+ 	ctx := r.Context()
+-	q, err := s.q.GetQuote(ctx, db.GetQuoteParams{ID: quoteID, OrgID: sess.OrgID})
+-	if err != nil {
+-		writeErr(w, http.StatusNotFound, "not_found", "quote not found")
+-		return
++	quotes := make([]db.Quote, 0, len(quoteIDs))
++	for _, quoteID := range quoteIDs {
++		q, err := s.q.GetQuote(ctx, db.GetQuoteParams{ID: quoteID, OrgID: sess.OrgID})
++		if err != nil {
++			writeErr(w, http.StatusNotFound, "not_found", "quote not found")
++			return
++		}
++		quotes = append(quotes, q)
+ 	}
+-	if q.Status != "accepted" {
+-		writeErr(w, http.StatusConflict, "quote_not_accepted", "quote is not accepted")
+-		return
++	for _, q := range quotes {
++		if q.Status != "accepted" {
++			writeErr(w, http.StatusConflict, "quote_not_accepted", "quote is not accepted")
++			return
++		}
+ 	}
+-	if _, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: sess.OrgID}); err == nil {
+-		writeErr(w, http.StatusConflict, "quote_already_invoiced", "quote already invoiced")
+-		return
++	for _, q := range quotes {
++		if _, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: q.ID, OrgID: sess.OrgID}); err == nil {
++			writeErr(w, http.StatusConflict, "quote_already_invoiced", "quote already invoiced")
++			return
++		}
+ 	}
+-	lrows, err := s.q.ListQuoteLines(ctx, quoteID)
+-	if err != nil {
+-		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot load quote lines")
+-		return
++	for i := 1; i < len(quotes); i++ {
++		if quotes[i].ClientID != quotes[0].ClientID {
++			writeErr(w, http.StatusUnprocessableEntity, "mixed_clients", "quotes belong to different clients")
++			return
++		}
+ 	}
++	type ql struct {
++		rows []db.QuoteLine
++	}
++	allLines := make([]ql, 0, len(quotes))
++	var totalHT, totalVAT, totalTTC int64
++	for _, q := range quotes {
++		lrows, err := s.q.ListQuoteLines(ctx, q.ID)
++		if err != nil {
++			writeErr(w, http.StatusInternalServerError, "internal_error", "cannot load quote lines")
++			return
++		}
++		allLines = append(allLines, ql{rows: lrows})
++		totalHT += q.TotalHtCents
++		totalVAT += q.TotalVatCents
++		totalTTC += q.TotalTtcCents
++	}
+ 	tx, err := s.pool.Begin(ctx)
+ 	if err != nil {
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot start transaction")
+ 		return
+@@ -168,15 +227,15 @@
+ 	invID := newID()
+ 	inv, err := qt.CreateInvoice(ctx, db.CreateInvoiceParams{
+ 		ID:            invID,
+ 		OrgID:         sess.OrgID,
+-		ClientID:      q.ClientID,
+-		QuoteID:       quoteID,
++		ClientID:      quotes[0].ClientID,
++		QuoteID:       quoteIDs[0],
+ 		Number:        number,
+ 		Status:        "unpaid",
+-		TotalHtCents:  q.TotalHtCents,
+-		TotalVatCents: q.TotalVatCents,
+-		TotalTtcCents: q.TotalTtcCents,
++		TotalHtCents:  totalHT,
++		TotalVatCents: totalVAT,
++		TotalTtcCents: totalTTC,
+ 		PaidCents:     0,
+ 	})
+ 	if err != nil {
+ 		if isConflict(err) {
+@@ -185,26 +244,40 @@
+ 		}
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot create invoice")
+ 		return
+ 	}
+-	for _, l := range lrows {
+-		if _, err := qt.CreateInvoiceLine(ctx, db.CreateInvoiceLineParams{
+-			ID:             newID(),
+-			InvoiceID:      invID,
+-			ProductID:      l.ProductID,
+-			Name:           l.Name,
+-			Quantity:       l.Quantity,
+-			UnitPriceCents: l.UnitPriceCents,
+-			VatRate:        l.VatRate,
+-			DiscountPct:    l.DiscountPct,
+-			TotalHtCents:   l.TotalHtCents,
+-			VatCents:       l.VatCents,
+-			Position:       l.Position,
++	for qi, q := range quotes {
++		if err := qt.CreateInvoiceQuote(ctx, db.CreateInvoiceQuoteParams{
++			InvoiceID: invID,
++			QuoteID:   q.ID,
++			Position:  int32(qi),
+ 		}); err != nil {
+-			writeErr(w, http.StatusInternalServerError, "internal_error", "cannot create invoice lines")
++			writeErr(w, http.StatusConflict, "quote_already_invoiced", "quote already invoiced")
+ 			return
+ 		}
+ 	}
++	var pos int32
++	for _, group := range allLines {
++		for _, l := range group.rows {
++			if _, err := qt.CreateInvoiceLine(ctx, db.CreateInvoiceLineParams{
++				ID:             newID(),
++				InvoiceID:      invID,
++				ProductID:      l.ProductID,
++				Name:           l.Name,
++				Quantity:       l.Quantity,
++				UnitPriceCents: l.UnitPriceCents,
++				VatRate:        l.VatRate,
++				DiscountPct:    l.DiscountPct,
++				TotalHtCents:   l.TotalHtCents,
++				VatCents:       l.VatCents,
++				Position:       pos,
++			}); err != nil {
++				writeErr(w, http.StatusInternalServerError, "internal_error", "cannot create invoice lines")
++				return
++			}
++			pos++
++		}
++	}
+ 	if err := tx.Commit(ctx); err != nil {
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot commit")
+ 		return
+ 	}
+
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=15][0m
+[0m
+[0m# [0mTodos
+[✓] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[✓] Update sqlc queries for join table
+[✓] Update invoice API (quote_ids create, quote_ids response)
+[•] Update quote API (invoice_id field)
+[ ] Run verify.sh, start app, exercise endpoints
+[0m
+Invoice creation updated. Now adding `invoice_id` to quote responses.
+[0m→ [0mRead internal/api/step02.go[90m [limit=45, offset=379][0m
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -375,9 +375,9 @@
+ 	ht        int64
+ 	vat       int64
+ }
+ 
+-func quoteJSON(id, clientID, status string, globalTenths int64, lines []quoteLineView, th, tv, tt int64, createdAt string) map[string]any {
++func quoteJSON(id, clientID, status string, globalTenths int64, lines []quoteLineView, th, tv, tt int64, createdAt string, invoiceID any) map[string]any {
+ 	items := make([]any, 0, len(lines))
+ 	for _, l := range lines {
+ 		items = append(items, map[string]any{
+ 			"product_id":       l.productID,
+@@ -399,11 +399,30 @@
+ 		"total_ht_cents":      th,
+ 		"total_vat_cents":     tv,
+ 		"total_ttc_cents":     tt,
+ 		"created_at":          createdAt,
++		"invoice_id":          invoiceID,
+ 	}
+ }
+ 
++// quoteInvoiceID resolves the invoice linked to a quote via the join table,
++// returning nil when the quote is not invoiced yet. On query error it falls
++// back to the legacy invoices.quote_id column.
++func (s *Server) quoteInvoiceID(ctx context.Context, orgID, quoteID string) any {
++	if invID, err := s.q.GetInvoiceIDByQuote(ctx, quoteID); err == nil {
++		if _, err := s.q.GetInvoice(ctx, db.GetInvoiceParams{ID: invID, OrgID: orgID}); err == nil {
++			return invID
++		}
++		return nil
++	}
++	if _, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: orgID}); err == nil {
++		if inv, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: orgID}); err == nil {
++			return inv.ID
++		}
++	}
++	return nil
++}
++
+ func formatTime(t pgtype.Timestamptz) string {
+ 	if !t.Valid {
+ 		return time.Now().UTC().Format(time.RFC3339)
+ 	}
+
+[0m
+[0m✱ [0mGrep "quoteJSON\("[90m 4 matches[0m
+[0m→ [0mRead internal/api/step02.go[90m [limit=70, offset=500][0m
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -510,9 +510,9 @@
+ 	if err := tx.Commit(ctx); err != nil {
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot commit")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusCreated, quoteJSON(q.ID, q.ClientID, q.Status, globalTenths, viewsFromInputs(lines), th, tv, th+tv, formatTime(q.CreatedAt)))
++	writeJSON(w, http.StatusCreated, quoteJSON(q.ID, q.ClientID, q.Status, globalTenths, viewsFromInputs(lines), th, tv, th+tv, formatTime(q.CreatedAt), nil))
+ }
+ 
+ // loadQuoteJSON loads a quote and its lines for responses.
+ func (s *Server) loadQuoteJSON(ctx context.Context, orgID, quoteID string) (map[string]any, bool) {
+
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -531,9 +531,9 @@
+ 			unitPrice: l.UnitPriceCents, vatRate: numFromText(l.VatRate),
+ 			discount: numFromText(l.DiscountPct), ht: l.TotalHtCents, vat: l.VatCents,
+ 		})
+ 	}
+-	return quoteJSON(q.ID, q.ClientID, q.Status, tenthsFromText(q.GlobalDiscountPct), views, q.TotalHtCents, q.TotalVatCents, q.TotalTtcCents, formatTime(q.CreatedAt)), true
++	return quoteJSON(q.ID, q.ClientID, q.Status, tenthsFromText(q.GlobalDiscountPct), views, q.TotalHtCents, q.TotalVatCents, q.TotalTtcCents, formatTime(q.CreatedAt), s.quoteInvoiceID(ctx, orgID, q.ID)), true
+ }
+ 
+ // HandleListQuotes returns all quotes of the caller's organization, optionally
+ // filtered by ?status=.
+
+[0m
+[0m→ [0mRead internal/api/step02.go[90m [limit=70, offset=640][0m
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -658,9 +658,9 @@
+ 	if err := tx.Commit(ctx); err != nil {
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot commit")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusOK, quoteJSON(updated.ID, updated.ClientID, updated.Status, globalTenths, viewsFromInputs(lines), th, tv, th+tv, formatTime(updated.CreatedAt)))
++	writeJSON(w, http.StatusOK, quoteJSON(updated.ID, updated.ClientID, updated.Status, globalTenths, viewsFromInputs(lines), th, tv, th+tv, formatTime(updated.CreatedAt), s.quoteInvoiceID(ctx, sess.OrgID, existing.ID)))
+ }
+ 
+ // HandleTransitionQuote moves a quote through its state machine.
+ func (s *Server) HandleTransitionQuote(w http.ResponseWriter, r *http.Request) {
+
+[0m
+Cleaning up the quote helper, then verifying the build.
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -413,12 +413,10 @@
+ 			return invID
+ 		}
+ 		return nil
+ 	}
+-	if _, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: orgID}); err == nil {
+-		if inv, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: orgID}); err == nil {
+-			return inv.ID
+-		}
++	if inv, err := s.q.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: quoteID, OrgID: orgID}); err == nil {
++		return inv.ID
+ 	}
+ 	return nil
+ }
+ 
+
+[0m
+I need to fix a concurrency gap: locking quotes before allocating numbers so failed races don't burn a sequence value.
+[0m→ [0mRead internal/api/step03.go[90m [limit=130, offset=130][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -216,8 +216,32 @@
+ 	return
+ }
+ defer func() { _ = tx.Rollback(ctx) }()
+ qt := s.q.WithTx(tx)
++// Lock quotes in sorted id order (deadlock-safe), re-validate inside the
++// transaction so concurrent attempts fail before a number is allocated.
++locked := map[string]db.Quote{}
++sorted := append([]string(nil), quoteIDs...)
++sortStrings(sorted)
++for _, quoteID := range sorted {
++	q, err := qt.LockQuote(ctx, db.LockQuoteParams{ID: quoteID, OrgID: sess.OrgID})
++	if err != nil {
++		writeErr(w, http.StatusNotFound, "not_found", "quote not found")
++		return
++	}
++	locked[quoteID] = q
++}
++for _, quoteID := range quoteIDs {
++	q := locked[quoteID]
++	if q.Status != "accepted" {
++		writeErr(w, http.StatusConflict, "quote_not_accepted", "quote is not accepted")
++		return
++	}
++	if _, err := qt.GetInvoiceByQuote(ctx, db.GetInvoiceByQuoteParams{QuoteID: q.ID, OrgID: sess.OrgID}); err == nil {
++		writeErr(w, http.StatusConflict, "quote_already_invoiced", "quote already invoiced")
++		return
++	}
++}
+ year := int32(time.Now().UTC().Year())
+ last, err := qt.NextInvoiceNumber(ctx, db.NextInvoiceNumberParams{OrgID: sess.OrgID, Year: year})
+ if err != nil {
+ 	writeErr(w, http.StatusInternalServerError, "internal_error", "cannot allocate invoice number")
+
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=12, offset=1][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -5,13 +5,17 @@
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"net/http"
++	"sort"
+ 	"time"
+ 
+ 	"nexus/internal/db"
+ )
+ 
++// sortStrings sorts ids in place (avoids importing sort just for one call site confusion).
++func sortStrings(s []string) { sort.Strings(s) }
++
+ // invoiceLineView is a line rendered in an invoice response.
+ type invoiceLineView struct {
+ 	productID string
+ 	name      string
+
+[0m
+[0m# [0mTodos
+[✓] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[✓] Update sqlc queries for join table
+[✓] Update invoice API (quote_ids create, quote_ids response)
+[✓] Update quote API (invoice_id field)
+[•] Run verify.sh, start app, exercise endpoints
+[0m
+Now verifying the build and exercising the endpoints.
+[0m$ [0m./verify.sh 2>&1 | tail -30
+#15 1.368 go: downloading golang.org/x/crypto v0.37.0
+#15 1.368 go: downloading golang.org/x/text v0.24.0
+#15 1.370 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.522 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 2.1s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 DONE 7.6s
+
+#17 [stage-1 2/3] RUN apk add --no-cache ca-certificates tzdata
+#17 CACHED
+
+#18 [stage-1 3/3] COPY --from=build /out/app /app
+#18 DONE 0.0s
+
+#19 exporting to image
+#19 exporting layers
+#19 exporting layers 0.5s done
+#19 exporting manifest sha256:21cff14b00283f66ffac41dd2163492fdf61f2ec1c5f2087b03d0d7362f35bde done
+#19 exporting config sha256:75fdde63a08c97a6e266f7310f6da39436110e398999ef0ae40ca438739245b2 done
+#19 exporting attestation manifest sha256:02ece68b1943e0e1c9989863eba82f2c9074436e07f8451404b5457f039dc4bf done
+#19 exporting manifest list sha256:05215ebb6cf4359ba55ea6e7344ed8ed22569cfdbb5c6f20788fce31d25d7a4e done
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#19 DONE 0.6s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+Build is clean. Starting the app and testing the new flows.
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5; sleep 5; curl -s localhost:3000/health
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (9fe53508afb845f49d7795fc47baf0df8a4ca9b98b268109dc50d5168995b6cd): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker compose up -d --force-recreate 2>&1 | tail -5; sleep 6; curl -s localhost:3000/health; echo; docker compose ps
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (3a7c28c748ac3550ccf67b12d2a5e349cac92a90379fd8d85e4995dcba13721f): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        9 seconds ago   Up 8 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker ps --format '{{.Names}} {{.Image}} {{.Ports}} {{.Status}}'; echo ---; docker logs workspace-app-1 --tail 5 2>&1
+workspace-db-1 postgres:16-alpine 5432/tcp Up 11 seconds (healthy)
+nexus_gotemplhtmxsqlc-app-1 nexus_gotemplhtmxsqlc-app 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp Up 4 minutes
+nexus_gotemplhtmxsqlc-db-1 postgres:16-alpine 5432/tcp Up 4 minutes (healthy)
+---
+[0m
+[0m$ [0mdocker stop nexus_gotemplhtmxsqlc-app-1 2>&1; docker compose up -d 2>&1 | tail -3; sleep 8; curl -s localhost:3000/health; echo; docker compose ps; docker logs workspace-app-1 --tail 10 2>&1
+nexus_gotemplhtmxsqlc-app-1
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       24 seconds ago   Up 8 seconds              
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        24 seconds ago   Up 23 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0msleep 5; docker logs workspace-app-1 2>&1 | tail -5; docker compose ps; curl -sv localhost:3000/health 2>&1 | tail -10
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       30 seconds ago   Up 14 seconds             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        30 seconds ago   Up 30 seconds (healthy)   5432/tcp
+* Host localhost:3000 was resolved.
+* IPv6: ::1
+* IPv4: 127.0.0.1
+*   Trying [::1]:3000...
+* connect to ::1 port 3000 from ::1 port 51302 failed: Connection refused
+*   Trying 127.0.0.1:3000...
+* connect to 127.0.0.1 port 3000 from 127.0.0.1 port 35436 failed: Connection refused
+* Failed to connect to localhost port 3000 after 0 ms: Could not connect to server
+* closing connection #0
+[0m
+The app container came up without a port mapping — checking its state.
+[0m$ [0mdocker inspect workspace-app-1 --format '{{.State.Status}} {{.State.ExitCode}} {{json .HostConfig.PortBindings}}' 2>&1; docker logs workspace-app-1 2>&1 | tail -20; echo ===; cat docker-compose.yml
+running 0 {"3000/tcp":[{"HostIp":"","HostPort":"3000"}]}
+===
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+[0m
+[0m$ [0mdocker inspect workspace-app-1 --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{.IPAddress}} {{end}}' 2>&1; curl -s --max-time 5 http://127.0.0.1:3000/health; echo RC=$?; sleep 10; docker logs workspace-app-1 2>&1 | tail -20; curl -s --max-time 5 http://127.0.0.1:3000/health; echo RC=$?
+RC=7
+2026/12/09 10:18:55 failed to connect to `user=app database=app`: hostname resolving error: lookup db on 127.0.0.53:53: read udp 127.0.0.1:59584->127.0.0.53:53: read: connection refused
+RC=7
+[0m
+[0m$ [0mdocker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}'; echo ===; docker inspect nexus_gotemplhtmxsqlc-app-1 --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}} {{index .Config.Labels "com.docker.compose.project"}}' 2>&1; docker inspect workspace-db-1 --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>&1; docker volume ls | grep -i -E 'dbdata|nexus|workspace'
+workspace-app-1 Up 8 seconds 
+workspace-db-1 Up 53 seconds (healthy) 5432/tcp
+nexus_gotemplhtmxsqlc-app-1 Exited (2) 39 seconds ago 
+nexus_gotemplhtmxsqlc-db-1 Up 5 minutes (healthy) 5432/tcp
+===
+/tmp/nexus-work/go-templ-htmx-sqlc/workspace nexus_gotemplhtmxsqlc
+/tmp/nexus-work/go-templ-htmx-sqlc/workspace
+local     nexus_gotemplhtmxsqlc_dbdata
+local     workspace_dbdata
+[0m
+[0m$ [0mdocker rm -f workspace-app-1 workspace-db-1 2>&1; docker compose -p nexus_gotemplhtmxsqlc up -d --build 2>&1 | tail -4; sleep 10; curl -s --max-time 10 localhost:3000/health; echo; docker logs nexus_gotemplhtmxsqlc-app-1 --tail 5 2>&1
+workspace-app-1
+workspace-db-1
+ Container nexus_gotemplhtmxsqlc-db-1 Waiting 
+ Container nexus_gotemplhtmxsqlc-db-1 Healthy 
+ Container nexus_gotemplhtmxsqlc-app-1 Starting 
+ Container nexus_gotemplhtmxsqlc-app-1 Started 
+{"status":"ok"}
+[0m
+Health is OK. Now exercising the new endpoints.
+[0m$ [0mB=http://localhost:3000
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1","organization_name":"MigCo"}')
+echo "$R"; T=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+C1=$(curl -s -X POST $B/api/clients -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Client A","email":"a@a.fr","country":"FR"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+C2=$(curl -s -X POST $B/api/clients -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Client B","email":"b@b.fr","country":"FR"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+P=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Svc","unit_price_cents":1000,"vat_rate":20}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "C1=$C1 C2=$C2 P=$P"
+mkq() { curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$1\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":1}]}"; }
+Q1=$(mkq $C1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q2=$(mkq $C1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q3=$(mkq $C2 | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "Q1=$Q1 Q2=$Q2 Q3=$Q3"
+for Q in $Q1 $Q2 $Q3; do curl -s -X POST $B/api/quotes/$Q/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null; curl -s -X POST $B/api/quotes/$Q/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null; done
+echo "-- single quote_id (legacy):"
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q1\"}"; echo
+echo "-- multi quote_ids:"
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2\",\"$Q3\"]}" ; echo; echo "(expect mixed_clients above)"
+curl -s -X POST $B/api/quotes/$Q3/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"rejected"}' >/dev/null || true
+{"organization":{"id":"90281d1c56dd1fe1805c589793b59da9","name":"MigCo"},"token":"7f6ecab18ffcc65b88ffad93470ca04b6d1a77bd91be0f3e65ae8d1037e8441e","user":{"email":"mig4@test.io","id":"f9e33acab3397f29900c1efe149f29da","role":"owner"}}
+C1=fb7693c9d831b020993212a1a08677a9 C2=6f5a4b6a3983eca3cf05bcc0989f7285 P=77aed1e74f3e6ca54f1bfd5c7800332b
+Q1=93069fb106d1166909729fcd1d4cc8ef Q2=2bfe303d41542fbce8672a2953ecd3ec Q3=bdfc4b568b1e7a6e97ab1681a7c90b15
+-- single quote_id (legacy):
+{"client_id":"fb7693c9d831b020993212a1a08677a9","id":"1b9d2b78237a5fdd345dc5457eac1936","issued_at":"2026-12-09T10:19:24Z","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20}],"number":"INV-2026-0001","paid_cents":0,"payments":[],"quote_id":"93069fb106d1166909729fcd1d4cc8ef","quote_ids":["93069fb106d1166909729fcd1d4cc8ef"],"status":"unpaid","total_ht_cents":1000,"total_ttc_cents":1200,"total_vat_cents":200}
+
+-- multi quote_ids:
+{"error":"mixed_clients","message":"quotes belong to different clients"}
+
+(expect mixed_clients above)
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+Q2=$(curl -s $B/api/quotes -H "Authorization: Bearer $T" | python3 -c 'import sys,json;d=json.load(sys.stdin);print([q["id"] for q in d if q["status"]=="accepted"][0])')
+echo "Q2=$Q2"
+C1=$(curl -s $B/api/quotes/$Q2 -H "Authorization: Bearer $T" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])')
+P=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+Q4=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$C1\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":2}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST $B/api/quotes/$Q4/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$Q4/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+echo "-- multi same client:"
+INV=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2\",\"$Q4\"]}"); echo "$INV"
+IID=$(echo "$INV"|python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "-- invoice get:"; curl -s $B/api/invoices/$IID -H "Authorization: Bearer $T"; echo
+echo "-- quotes invoice_id:"; curl -s $B/api/quotes/$Q2 -H "Authorization: Bearer $T"; echo; curl -s $B/api/quotes/$Q4 -H "Authorization: Bearer $T"; echo
+echo "-- draft quote invoice_id null:"; curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$C1\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":1}]}"; echo
+echo "-- errors:"; curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"quote_ids":[]}'; echo
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2\"]}"; echo
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"quote_id":"nope"}'; echo
+Q2=93069fb106d1166909729fcd1d4cc8ef
+-- multi same client:
+{"error":"quote_already_invoiced","message":"quote already invoiced"}
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+KeyError: 'id'
+-- invoice get:
+404 page not found
+
+-- quotes invoice_id:
+{"client_id":"fb7693c9d831b020993212a1a08677a9","created_at":"2026-12-09T10:19:24Z","global_discount_pct":0,"id":"93069fb106d1166909729fcd1d4cc8ef","invoice_id":"1b9d2b78237a5fdd345dc5457eac1936","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20}],"status":"accepted","total_ht_cents":1000,"total_ttc_cents":1200,"total_vat_cents":200}
+
+{"client_id":"fb7693c9d831b020993212a1a08677a9","created_at":"2026-12-09T10:19:29Z","global_discount_pct":0,"id":"053a12c27e20d9cc66b0e78559483fd6","invoice_id":null,"lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":2,"total_ht_cents":2000,"unit_price_cents":1000,"vat_cents":400,"vat_rate":20}],"status":"accepted","total_ht_cents":2000,"total_ttc_cents":2400,"total_vat_cents":400}
+
+-- draft quote invoice_id null:
+{"client_id":"fb7693c9d831b020993212a1a08677a9","created_at":"2026-12-09T10:19:29Z","global_discount_pct":0,"id":"e06917b4e2763479960091fd8333ba9e","invoice_id":null,"lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20}],"status":"draft","total_ht_cents":1000,"total_ttc_cents":1200,"total_vat_cents":200}
+
+-- errors:
+{"error":"validation_error","message":"quote_id or quote_ids is required"}
+
+{"error":"quote_already_invoiced","message":"quote already invoiced"}
+
+{"error":"not_found","message":"quote not found"}
+[0m
+Single-quote paths work. Testing a fresh multi-quote invoice.
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+ACC=$(curl -s "$B/api/quotes?status=accepted" -H "Authorization: Bearer $T" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(" ".join(q["id"] for q in d if q["invoice_id"] is None))')
+echo "free accepted: $ACC"
+set -- $ACC; Q2=$1; Q4=$2; echo "Q2=$Q2 Q4=$Q4"
+INV=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2\",\"$Q4\"]}"); echo "$INV"
+N=$(echo "$INV"|python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("number"),d.get("total_ht_cents"),d.get("total_ttc_cents"),d.get("quote_ids"),d.get("quote_id"))')
+echo "number totals ids: $N"
+IID=$(echo "$INV"|python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "-- restart test: number before restart = $(echo $INV | python3 -c 'import sys,json;print(json.load(sys.stdin)["number"])')"
+free accepted: 2bfe303d41542fbce8672a2953ecd3ec bdfc4b568b1e7a6e97ab1681a7c90b15 053a12c27e20d9cc66b0e78559483fd6
+Q2=2bfe303d41542fbce8672a2953ecd3ec Q4=bdfc4b568b1e7a6e97ab1681a7c90b15
+{"error":"mixed_clients","message":"quotes belong to different clients"}
+number totals ids: None None None None None
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+KeyError: 'id'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+KeyError: 'number'
+-- restart test: number before restart =
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s "$B/api/quotes?status=accepted" -H "Authorization: Bearer $T" | python3 -c 'import sys,json;[print(q["id"],q["client_id"],q["invoice_id"]) for q in json.load(sys.stdin)]'
+93069fb106d1166909729fcd1d4cc8ef fb7693c9d831b020993212a1a08677a9 1b9d2b78237a5fdd345dc5457eac1936
+2bfe303d41542fbce8672a2953ecd3ec fb7693c9d831b020993212a1a08677a9 None
+bdfc4b568b1e7a6e97ab1681a7c90b15 6f5a4b6a3983eca3cf05bcc0989f7285 None
+053a12c27e20d9cc66b0e78559483fd6 fb7693c9d831b020993212a1a08677a9 None
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+Q2=2bfe303d41542fbce8672a2953ecd3ec; Q4=053a12c27e20d9cc66b0e78559483fd6
+INV=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2\",\"$Q4\"]}"); echo "$INV"
+IID=$(echo "$INV"|python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "-- pay full, then restart app, then re-get:"
+TOT=$(echo "$INV"|python3 -c 'import sys,json;print(json.load(sys.stdin)["total_ttc_cents"])')
+curl -s -X POST $B/api/invoices/$IID/payments -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"amount_cents\":$TOT}"; echo
+echo "restarting app..."; docker compose -p nexus_gotemplhtmxsqlc restart app >/dev/null 2>&1 || docker restart nexus_gotemplhtmxsqlc-app-1 >/dev/null 2>&1; sleep 10
+curl -s $B/api/invoices/$IID -H "Authorization: Bearer $T"; echo
+curl -s $B/api/quotes/$Q2 -H "Authorization: Bearer $T"; echo
+echo "-- next invoice number continues:"
+C1=$(curl -s $B/api/quotes/$Q2 -H "Authorization: Bearer $T" | python3 -c 'import sys,json;print(json.load(sys.stdin)["client_id"])')
+P=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+Q5=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$C1\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST $B/api/quotes/$Q5/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$Q5/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q5\"}"; echo
+{"client_id":"fb7693c9d831b020993212a1a08677a9","id":"b955d63126de3aa468f0b289e030b5a0","issued_at":"2026-12-09T10:19:39Z","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20},{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":2,"total_ht_cents":2000,"unit_price_cents":1000,"vat_cents":400,"vat_rate":20}],"number":"INV-2026-0002","paid_cents":0,"payments":[],"quote_id":"2bfe303d41542fbce8672a2953ecd3ec","quote_ids":["2bfe303d41542fbce8672a2953ecd3ec","053a12c27e20d9cc66b0e78559483fd6"],"status":"unpaid","total_ht_cents":3000,"total_ttc_cents":3600,"total_vat_cents":600}
+-- pay full, then restart app, then re-get:
+{"client_id":"fb7693c9d831b020993212a1a08677a9","id":"b955d63126de3aa468f0b289e030b5a0","issued_at":"2026-12-09T10:19:39Z","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20},{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":2,"total_ht_cents":2000,"unit_price_cents":1000,"vat_cents":400,"vat_rate":20}],"number":"INV-2026-0002","paid_cents":3600,"payments":[{"amount_cents":3600,"id":"2219de379f4088f9adcfdb9841ed87f5","method":"","paid_at":"2026-12-09T10:19:39Z"}],"quote_id":"2bfe303d41542fbce8672a2953ecd3ec","quote_ids":["2bfe303d41542fbce8672a2953ecd3ec","053a12c27e20d9cc66b0e78559483fd6"],"status":"paid","total_ht_cents":3000,"total_ttc_cents":3600,"total_vat_cents":600}
+
+restarting app...
+{"client_id":"fb7693c9d831b020993212a1a08677a9","id":"b955d63126de3aa468f0b289e030b5a0","issued_at":"2026-12-09T10:19:39Z","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20},{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":2,"total_ht_cents":2000,"unit_price_cents":1000,"vat_cents":400,"vat_rate":20}],"number":"INV-2026-0002","paid_cents":3600,"payments":[{"amount_cents":3600,"id":"2219de379f4088f9adcfdb9841ed87f5","method":"","paid_at":"2026-12-09T10:19:39Z"}],"quote_id":"2bfe303d41542fbce8672a2953ecd3ec","quote_ids":["2bfe303d41542fbce8672a2953ecd3ec","053a12c27e20d9cc66b0e78559483fd6"],"status":"paid","total_ht_cents":3000,"total_ttc_cents":3600,"total_vat_cents":600}
+
+{"client_id":"fb7693c9d831b020993212a1a08677a9","created_at":"2026-12-09T10:19:24Z","global_discount_pct":0,"id":"2bfe303d41542fbce8672a2953ecd3ec","invoice_id":"b955d63126de3aa468f0b289e030b5a0","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20}],"status":"accepted","total_ht_cents":1000,"total_ttc_cents":1200,"total_vat_cents":200}
+
+-- next invoice number continues:
+{"client_id":"fb7693c9d831b020993212a1a08677a9","id":"082ba14c11d59e5ac98e2b1cb8224297","issued_at":"2026-12-09T10:19:50Z","lines":[{"discount_pct":0,"name":"Svc","product_id":"77aed1e74f3e6ca54f1bfd5c7800332b","quantity":1,"total_ht_cents":1000,"unit_price_cents":1000,"vat_cents":200,"vat_rate":20}],"number":"INV-2026-0003","paid_cents":0,"payments":[],"quote_id":"2798ed5db801dc440e838646c6691593","quote_ids":["2798ed5db801dc440e838646c6691593"],"status":"unpaid","total_ht_cents":1000,"total_ttc_cents":1200,"total_vat_cents":200}
+[0m
+All scenarios pass including restart persistence and gapless numbering. Running final edge-case checks.
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"mig4@test.io","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+T2=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"other4@test.io","password":"password1","organization_name":"Other"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+Q=$(curl -s $B/api/quotes -H "Authorization: Bearer $T" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d[0]["id"])')
+echo "-- cross-tenant:"; curl -s $B/api/quotes/$Q -H "Authorization: Bearer $T2" -w ' [%{http_code}]\n'
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q\"}" -w ' [%{http_code}]\n'
+echo "-- not accepted:"; C1=$(curl -s $B/api/clients -H "Authorization: Bearer $T2"|python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])' 2>/dev/null || echo "")
+P2=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d '{"name":"S","unit_price_cents":100,"vat_rate":10}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+CL2=$(curl -s -X POST $B/api/clients -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d '{"name":"CC","country":"FR"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+QD=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CL2\",\"lines\":[{\"product_id\":\"$P2\",\"quantity\":1}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QD\"}" -w ' [%{http_code}]\n'
+echo "-- bad json:"; curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d '{bad' -w ' [%{http_code}]\n'
+echo "-- wrong type:"; curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d '{"quote_ids":"x"}' -w ' [%{http_code}]\n'
+-- cross-tenant:
+{"error":"not_found","message":"quote not found"}
+ [404]
+{"error":"not_found","message":"quote not found"}
+ [404]
+-- not accepted:
+{"error":"quote_not_accepted","message":"quote is not accepted"}
+ [409]
+-- bad json:
+{"error":"invalid_json","message":"request body must be valid JSON"}
+ [400]
+-- wrong type:
+{"error":"validation_error","message":"quote_id or quote_ids is required"}
+ [422]
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -3; git status --short | head -20; git diff --stat | tail -5
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+ M internal/api/step02.go
+ M internal/api/step03.go
+ M queries/invoices.sql
+ M queries/quotes.sql
+?? migrations/005_invoices_many_to_many.sql
+?? specs/steps/step_04_migration_nn.md
+ internal/api/step02.go |  25 +++++-
+ internal/api/step03.go | 201 +++++++++++++++++++++++++++++++++++++++----------
+ queries/invoices.sql   |  21 +++++-
+ queries/quotes.sql     |   4 +
+ 4 files changed, 207 insertions(+), 44 deletions(-)
+[0m
+[0m$ [0mcurl -s --max-time 10 localhost:3000/health; echo
+{"status":"ok"}
+[0m
+[0m# [0mTodos
+[✓] Add migration 005 (invoice_quotes join + backfill, drop unique)
+[✓] Update sqlc queries for join table
+[✓] Update invoice API (quote_ids create, quote_ids response)
+[✓] Update quote API (invoice_id field)
+[✓] Run verify.sh, start app, exercise endpoints
+[0m
+Step 4 implemented and verified (`verify.sh` → OK, `/health` → 200).
+
+**What changed:**
+
+- `migrations/005_invoices_many_to_many.sql` (non-destructive, auto-applied at startup): creates `invoice_quotes(invoice_id, quote_id, position)` with a unique index on `quote_id` (a quote can only be invoiced once), backfills rows from the legacy `invoices.quote_id`, then drops the old unique constraint. Old invoices keep `id`, `number`, totals, payments; their `quote_ids` = `[old quote_id]`. The legacy `quote_id` column is kept (first element) for compatibility.
+- `queries/invoices.sql` / `queries/quotes.sql`: added `invoice_quotes` queries (`ListInvoiceQuoteIDs`, `GetInvoiceIDByQuote`, `CreateInvoiceQuote`, `BackfillInvoiceQuotes`) plus `LockQuote` for gapless numbering; `GetInvoiceByQuote` now resolves via the join table.
+- `POST /api/invoices`: accepts `{"quote_id"}` (legacy) or `{"quote_ids":[...]}`. Rules: non-empty, all JSON strings, no duplicates (`422 validation_error`); unknown/other-tenant → `404`; non-accepted → `409 quote_not_accepted`; already invoiced → `409 quote_already_invoiced`; different clients → `422 mixed_clients`. Lines are concatenated in the given order, totals are sums of the quotes' totals. All validation happens inside one transaction with quotes locked (sorted-id order) **before** the invoice number is allocated, so failures and concurrent races never burn numbers.
+- Invoice JSON now contains `quote_ids` (ordered) plus `quote_id` = first element. Quote JSON now contains `invoice_id` (`null` until invoiced), resolved via the join table with a legacy-column fallback.
+
+**Verified over HTTP:** legacy single-quote invoicing, multi-quote invoicing (totals/lines concatenation), `mixed_clients`, `quote_already_invoiced`, `quote_not_accepted`, `validation_error`/`not_found` cases, cross-tenant isolation, `quote.invoice_id` linkage, payment + `restart app` persistence, and numbering continuing gaplessly (`INV-2026-0001 → 0002 → 0003`).

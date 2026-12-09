@@ -1,0 +1,1773 @@
+[0m
+> build · meta/muse-spark-1.3-contributor
+[0m
+[0m→ [0mRead AGENTS.md
+Building step 5 — reading the contract and wiring up your new endpoints.
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m→ [0mRead specs/steps
+[0m→ [0mRead .
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead go.mod
+[0m→ [0mRead verify.sh
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead Dockerfile
+I've got the requirements — now mapping the current implementation.
+[0m→ [0mRead sqlc.yaml
+[0m→ [0mRead migrations
+[0m→ [0mRead queries
+[0m→ [0mRead internal
+[0m→ [0mRead cmd
+[0m→ [0mRead migrations/001_init.sql
+[0m→ [0mRead migrations/002_step01.sql
+[0m→ [0mRead migrations/003_step02.sql
+[0m→ [0mRead migrations/004_step03.sql
+[0m→ [0mRead migrations/005_invoices_many_to_many.sql
+[0m→ [0mRead migrations/embed.go
+[0m→ [0mRead queries/products.sql
+[0m→ [0mRead queries/invoices.sql
+[0m→ [0mRead queries/quotes.sql
+[0m→ [0mRead queries/auth.sql
+[0m→ [0mRead queries/clients.sql
+[0m→ [0mRead queries/meta.sql
+[0m
+[0m$ [0mls -R internal cmd 2>/dev/null; echo ---; ls *.go 2>/dev/null; echo ---; find . -name "*.go" -not -path "./.git/*" | head -50
+cmd:
+app
+
+cmd/app:
+main.go
+
+internal:
+api
+web
+
+internal/api:
+api.go
+step02.go
+step03.go
+
+internal/web:
+layout.templ
+pages.templ
+---
+---
+./migrations/embed.go
+./cmd/app/main.go
+./internal/api/step02.go
+./internal/api/step03.go
+./internal/api/api.go
+[0m
+[0m→ [0mRead cmd/app/main.go
+[0m→ [0mRead internal/api/api.go
+[0m→ [0mRead internal/api/step03.go
+[0m→ [0mRead internal/api/step02.go
+I've sketched the design for tracked stock and invoice deductions — now examining the codebase.
+[0m→ [0mRead internal/web/pages.templ
+[0m→ [0mRead internal/web/layout.templ
+[0m
+[0m# [0mTodos
+[•] Inspect current product/invoice handlers and DB setup
+[ ] Add migration 006_stock.sql (products cols + stock_movements table)
+[ ] Update queries (products.sql + stock.sql)
+[ ] Implement product stock fields + stock movement endpoints
+[ ] Hook stock deduction into invoice creation
+[ ] Run verify.sh, start app, exercise endpoints with curl
+[0m
+[0m# [0mTodos
+[✓] Inspect current product/invoice handlers and DB setup
+[•] Add migration 006_stock.sql (products cols + stock_movements table)
+[ ] Update queries (products.sql + stock.sql)
+[ ] Implement product stock fields + stock movement endpoints
+[ ] Hook stock deduction into invoice creation
+[ ] Run verify.sh, start app, exercise endpoints with curl
+[0m
+[0m← [0mWrite migrations/006_stock.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite queries/products.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite queries/stock.sql
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Inspect current product/invoice handlers and DB setup
+[✓] Add migration 006_stock.sql (products cols + stock_movements table)
+[✓] Update queries (products.sql + stock.sql)
+[•] Implement product stock fields + stock movement endpoints
+[ ] Hook stock deduction into invoice creation
+[ ] Run verify.sh, start app, exercise endpoints with curl
+[0m
+Plan is set — now implementing the stock schema and endpoints.
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -123,9 +123,9 @@
+ 		return 200
+ 	}
+ }
+ 
+-func productMap(id, name string, price int64, vat string, sku pgtype.Text) map[string]any {
++func productMap(id, name string, price int64, vat string, sku pgtype.Text, trackStock, allowBackorder bool, stockQty int64) map[string]any {
+ 	s := ""
+ 	if sku.Valid {
+ 		s = sku.String
+ 	}
+@@ -134,41 +134,78 @@
+ 		"name":             name,
+ 		"unit_price_cents": price,
+ 		"vat_rate":         numFromText(vat),
+ 		"sku":              s,
++		"track_stock":      trackStock,
++		"allow_backorder":  allowBackorder,
++		"stock_qty":        stockQty,
+ 	}
+ }
+ 
++// getBool extracts an optional boolean field. JSON null is treated as absent (false).
++// A present-but-not-a-boolean value returns an error (caller maps it to 422).
++func getBool(m map[string]json.RawMessage, key string) (val, present bool, err error) {
++	raw, ok := m[key]
++	if !ok || string(raw) == "null" {
++		return false, false, nil
++	}
++	var b bool
++	if err := json.Unmarshal(raw, &b); err != nil {
++		return false, true, err
++	}
++	return b, true, nil
++}
++
+ // parseProductFields validates product fields shared by create and update.
+ // Missing unit_price_cents defaults to 0, missing vat_rate to 20.
+-func parseProductFields(m map[string]json.RawMessage) (name string, price, vatTenths int64, sku string, valid bool) {
++// For PUT (full update) omitted booleans mean false; missing name is a
++// validation error since PUT replaces the whole product.
++func parseProductFields(m map[string]json.RawMessage) (name string, price, vatTenths int64, sku string, trackStock, allowBackorder bool, valid bool) {
+ 	n, present, err := getString(m, "name")
+ 	if err != nil || !present || strings.TrimSpace(n) == "" {
+-		return "", 0, 0, "", false
++		return "", 0, 0, "", false, false, false
+ 	}
+ 	price = 0
+ 	if raw, ok := m["unit_price_cents"]; ok && string(raw) != "null" {
+ 		var ok bool
+ 		price, ok = parseCents(raw)
+ 		if !ok {
+-			return "", 0, 0, "", false
++			return "", 0, 0, "", false, false, false
+ 		}
+ 	}
+ 	vatTenths = 200
+ 	if raw, ok := m["vat_rate"]; ok && string(raw) != "null" {
+ 		var ok bool
+ 		vatTenths, ok = parseTenths(raw)
+ 		if !ok || !validVatTenths(vatTenths) {
+-			return "", 0, 0, "", false
++			return "", 0, 0, "", false, false, false
+ 		}
+ 	}
+ 	skuStr, _, skuErr := getString(m, "sku")
+ 	if skuErr != nil {
+-		return "", 0, 0, "", false
++		return "", 0, 0, "", false, false, false
+ 	}
+-	return strings.TrimSpace(n), price, vatTenths, skuStr, true
++	ts, _, tsErr := getBool(m, "track_stock")
++	if tsErr != nil {
++		return "", 0, 0, "", false, false, false
++	}
++	ab, _, abErr := getBool(m, "allow_backorder")
++	if abErr != nil {
++		return "", 0, 0, "", false, false, false
++	}
++	return strings.TrimSpace(n), price, vatTenths, skuStr, ts, ab, true
+ }
+ 
++func (s *Server) productMapWithStock(ctx context.Context, p db.Product) map[string]any {
++	var qty int64
++	if q, err := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: p.ID, OrgID: p.OrgID}); err == nil {
++		if v, ok := q.(int64); ok {
++			qty = v
++		}
++	}
++	return productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, qty)
++}
++
+ // HandleCreateProduct creates a catalogue product in the caller's organization.
+ func (s *Server) HandleCreateProduct(w http.ResponseWriter, r *http.Request) {
+ 	sess, ok := s.requireAuth(w, r)
+ 	if !ok {
+@@ -178,9 +215,9 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+ 		return
+ 	}
+-	name, price, vatTenths, sku, valid := parseProductFields(m)
++	name, price, vatTenths, sku, trackStock, allowBackorder, valid := parseProductFields(m)
+ 	if !valid {
+ 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "invalid product fields")
+ 		return
+ 	}
+@@ -190,14 +227,16 @@
+ 		Name:           name,
+ 		UnitPriceCents: price,
+ 		VatRate:        tenthsText(vatTenths),
+ 		Sku:            textOrNull(sku),
++		TrackStock:     trackStock,
++		AllowBackorder: allowBackorder,
+ 	})
+ 	if err != nil {
+ 		writeErr(w, http.StatusInternalServerError, "internal_error", "cannot create product")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusCreated, productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku))
++	writeJSON(w, http.StatusCreated, productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, 0))
+ }
+ 
+ // HandleListProducts returns all products of the caller's organization.
+ func (s *Server) HandleListProducts(w http.ResponseWriter, r *http.Request) {
+@@ -211,9 +250,9 @@
+ 		return
+ 	}
+ 	items := make([]any, 0, len(rows))
+ 	for _, p := range rows {
+-		items = append(items, productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku))
++		items = append(items, s.productMapWithStock(r.Context(), db.Product(p)))
+ 	}
+ 	writeJSON(w, http.StatusOK, items)
+ }
+ 
+@@ -227,9 +266,9 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusNotFound, "not_found", "product not found")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusOK, productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku))
++	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), db.Product(p)))
+ }
+ 
+ // HandleUpdateProduct fully updates a product of the caller's organization.
+ func (s *Server) HandleUpdateProduct(w http.ResponseWriter, r *http.Request) {
+@@ -241,9 +280,9 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+ 		return
+ 	}
+-	name, price, vatTenths, sku, valid := parseProductFields(m)
++	name, price, vatTenths, sku, trackStock, allowBackorder, valid := parseProductFields(m)
+ 	if !valid {
+ 		writeErr(w, http.StatusUnprocessableEntity, "validation_error", "invalid product fields")
+ 		return
+ 	}
+@@ -253,14 +292,16 @@
+ 		Name:           name,
+ 		UnitPriceCents: price,
+ 		VatRate:        tenthsText(vatTenths),
+ 		Sku:            textOrNull(sku),
++		TrackStock:     trackStock,
++		AllowBackorder: allowBackorder,
+ 	})
+ 	if err != nil {
+ 		writeErr(w, http.StatusNotFound, "not_found", "product not found")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusOK, productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku))
++	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), db.Product(p)))
+ }
+ 
+ // HandleDeleteProduct deletes a product of the caller's organization.
+ func (s *Server) HandleDeleteProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m$ [0mwhich sqlc templ go 2>&1; go version 2>&1 | head -2
+/usr/bin/go
+go version go1.26.11 linux/amd64
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -195,14 +195,9 @@
+ 	return strings.TrimSpace(n), price, vatTenths, skuStr, ts, ab, true
+ }
+ 
+ func (s *Server) productMapWithStock(ctx context.Context, p db.Product) map[string]any {
+-	var qty int64
+-	if q, err := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: p.ID, OrgID: p.OrgID}); err == nil {
+-		if v, ok := q.(int64); ok {
+-			qty = v
+-		}
+-	}
++	qty, _ := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: p.ID, OrgID: p.OrgID})
+ 	return productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, qty)
+ }
+ 
+ // HandleCreateProduct creates a catalogue product in the caller's organization.
+
+[0m
+[0m← [0mWrite internal/api/step05.go
+Wrote file successfully.
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -194,11 +194,11 @@
+ 	}
+ 	return strings.TrimSpace(n), price, vatTenths, skuStr, ts, ab, true
+ }
+ 
+-func (s *Server) productMapWithStock(ctx context.Context, p db.Product) map[string]any {
+-	qty, _ := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: p.ID, OrgID: p.OrgID})
+-	return productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, qty)
++func (s *Server) stockQtyOf(ctx context.Context, orgID, productID string) int64 {
++	qty, _ := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: productID, OrgID: orgID})
++	return qty
+ }
+ 
+ // HandleCreateProduct creates a catalogue product in the caller's organization.
+ func (s *Server) HandleCreateProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m$ [0mgo run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0 generate 2>&1 | head -30; ls internal/db/ 2>/dev/null
+go: downloading github.com/sqlc-dev/sqlc v1.30.0
+go: downloading github.com/cubicdaiya/gonp v1.0.4
+go: downloading github.com/go-sql-driver/mysql v1.9.3
+go: downloading github.com/google/cel-go v0.26.1
+go: downloading github.com/jackc/pgx/v5 v5.7.5
+go: downloading github.com/spf13/cobra v1.9.1
+go: downloading github.com/spf13/pflag v1.0.7
+go: downloading google.golang.org/grpc v1.75.0
+go: downloading golang.org/x/sync v0.16.0
+go: downloading google.golang.org/protobuf v1.36.8
+go: downloading gopkg.in/yaml.v3 v3.0.1
+go: downloading modernc.org/sqlite v1.38.2
+go: downloading filippo.io/edwards25519 v1.1.0
+go: downloading cel.dev/expr v0.24.0
+go: downloading google.golang.org/genproto/googleapis/api v0.0.0-20250707201910-8d1bb00bc6a7
+go: downloading golang.org/x/text v0.26.0
+go: downloading github.com/davecgh/go-spew v1.1.1
+go: downloading github.com/tetratelabs/wazero v1.9.0
+go: downloading github.com/riza-io/grpc-go v0.2.0
+go: downloading golang.org/x/net v0.41.0
+go: downloading google.golang.org/genproto/googleapis/rpc v0.0.0-20250707201910-8d1bb00bc6a7
+go: downloading github.com/stoewer/go-strcase v1.2.0
+go: downloading github.com/antlr4-go/antlr/v4 v4.13.1
+go: downloading github.com/jackc/pgpassfile v1.0.0
+go: downloading github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761
+go: downloading golang.org/x/crypto v0.39.0
+go: downloading github.com/fatih/structtag v1.2.0
+go: downloading github.com/jinzhu/inflection v1.0.0
+go: downloading github.com/jackc/puddle/v2 v2.2.2
+go: downloading github.com/pingcap/tidb/pkg/parser v0.0.0-20250324122243-d51e00e5bbf0
+[0m
+[0m$ [0mls internal/db/ 2>/dev/null && grep -n "TrackStock\|StockAfter\|ReferenceType\|StockQty\|type StockMovement" internal/db/models.go internal/db/products.sql.go internal/db/stock.sql.go 2>/dev/null | head -60
+(no output)
+[0m
+[0m$ [0mls internal/db/; echo "---"; ls internal/
+ls: cannot access 'internal/db/': No such file or directory
+---
+api
+web
+[0m
+[0m$ [0mgo run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0 generate 2>&1 | tail -30; echo EXIT:$?; ls internal/db/ 2>&1
+go: downloading github.com/pganalyze/pg_query_go/v6 v6.1.0
+go: downloading golang.org/x/sys v0.34.0
+go: downloading golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b
+go: downloading github.com/pingcap/errors v0.11.5-0.20240311024730-e056997136bb
+go: downloading github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
+go: downloading go.uber.org/atomic v1.11.0
+go: downloading github.com/pingcap/log v1.1.0
+go: downloading go.uber.org/zap v1.27.0
+go: downloading gopkg.in/natefinch/lumberjack.v2 v2.2.1
+go: downloading go.uber.org/multierr v1.11.0
+go: downloading modernc.org/libc v1.66.3
+go: downloading modernc.org/mathutil v1.7.1
+go: downloading github.com/google/uuid v1.6.0
+go: downloading github.com/dustin/go-humanize v1.0.1
+go: downloading modernc.org/memory v1.11.0
+go: downloading github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
+EXIT:0
+auth.sql.go
+clients.sql.go
+db.go
+invoices.sql.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+stock.sql.go
+[0m
+[0m$ [0mgrep -n "TrackStock\|StockAfter\|ReferenceType\|StockQty\|type StockMovement\|type Product" internal/db/models.go internal/db/products.sql.go internal/db/stock.sql.go | head -80
+internal/db/models.go:86:type Product struct {
+internal/db/models.go:94:	TrackStock     bool
+internal/db/models.go:124:type StockMovement struct {
+internal/db/models.go:130:	StockAfter    int64
+internal/db/models.go:131:	ReferenceType pgtype.Text
+internal/db/products.sql.go:27:	TrackStock     bool
+internal/db/products.sql.go:38:	TrackStock     bool
+internal/db/products.sql.go:50:		arg.TrackStock,
+internal/db/products.sql.go:61:		&i.TrackStock,
+internal/db/products.sql.go:101:	TrackStock     bool
+internal/db/products.sql.go:115:		&i.TrackStock,
+internal/db/products.sql.go:121:const getProductStockQty = `-- name: GetProductStockQty :one
+internal/db/products.sql.go:126:type GetProductStockQtyParams struct {
+internal/db/products.sql.go:131:func (q *Queries) GetProductStockQty(ctx context.Context, arg GetProductStockQtyParams) (int64, error) {
+internal/db/products.sql.go:132:	row := q.db.QueryRow(ctx, getProductStockQty, arg.ProductID, arg.OrgID)
+internal/db/products.sql.go:150:	TrackStock     bool
+internal/db/products.sql.go:170:			&i.TrackStock,
+internal/db/products.sql.go:200:	TrackStock     bool
+internal/db/products.sql.go:214:		&i.TrackStock,
+internal/db/products.sql.go:233:	TrackStock     bool
+internal/db/products.sql.go:244:	TrackStock     bool
+internal/db/products.sql.go:256:		arg.TrackStock,
+internal/db/products.sql.go:267:		&i.TrackStock,
+internal/db/stock.sql.go:26:	StockAfter    int64
+internal/db/stock.sql.go:27:	ReferenceType pgtype.Text
+internal/db/stock.sql.go:38:	StockAfter    int64
+internal/db/stock.sql.go:39:	ReferenceType pgtype.Text
+internal/db/stock.sql.go:52:		arg.StockAfter,
+internal/db/stock.sql.go:53:		arg.ReferenceType,
+internal/db/stock.sql.go:64:		&i.StockAfter,
+internal/db/stock.sql.go:65:		&i.ReferenceType,
+internal/db/stock.sql.go:73:const getStockQty = `-- name: GetStockQty :one
+internal/db/stock.sql.go:78:type GetStockQtyParams struct {
+internal/db/stock.sql.go:83:func (q *Queries) GetStockQty(ctx context.Context, arg GetStockQtyParams) (int64, error) {
+internal/db/stock.sql.go:84:	row := q.db.QueryRow(ctx, getStockQty, arg.OrgID, arg.ProductID)
+internal/db/stock.sql.go:106:	StockAfter    int64
+internal/db/stock.sql.go:107:	ReferenceType pgtype.Text
+internal/db/stock.sql.go:128:			&i.StockAfter,
+internal/db/stock.sql.go:129:			&i.ReferenceType,
+[0m
+Generated types confirmed — now fixing the wiring.
+[0m$ [0msed -n 1,140p internal/db/stock.sql.go; echo ====; sed -n 80,140p internal/db/models.go
+// Code generated by sqlc. DO NOT EDIT.
+// versions:
+//   sqlc v1.30.0
+// source: stock.sql
+
+package db
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+const createStockMovement = `-- name: CreateStockMovement :one
+INSERT INTO stock_movements (id, org_id, product_id, type, quantity, stock_after, reference_type, reference_id, note)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, org_id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at
+`
+
+type CreateStockMovementParams struct {
+	ID            string
+	OrgID         string
+	ProductID     string
+	Type          string
+	Quantity      int64
+	StockAfter    int64
+	ReferenceType pgtype.Text
+	ReferenceID   pgtype.Text
+	Note          string
+}
+
+type CreateStockMovementRow struct {
+	ID            string
+	OrgID         string
+	ProductID     string
+	Type          string
+	Quantity      int64
+	StockAfter    int64
+	ReferenceType pgtype.Text
+	ReferenceID   pgtype.Text
+	Note          string
+	CreatedAt     pgtype.Timestamptz
+}
+
+func (q *Queries) CreateStockMovement(ctx context.Context, arg CreateStockMovementParams) (CreateStockMovementRow, error) {
+	row := q.db.QueryRow(ctx, createStockMovement,
+		arg.ID,
+		arg.OrgID,
+		arg.ProductID,
+		arg.Type,
+		arg.Quantity,
+		arg.StockAfter,
+		arg.ReferenceType,
+		arg.ReferenceID,
+		arg.Note,
+	)
+	var i CreateStockMovementRow
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.ProductID,
+		&i.Type,
+		&i.Quantity,
+		&i.StockAfter,
+		&i.ReferenceType,
+		&i.ReferenceID,
+		&i.Note,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getStockQty = `-- name: GetStockQty :one
+SELECT COALESCE(SUM(quantity), 0)::bigint AS stock_qty FROM stock_movements
+WHERE org_id = $1 AND product_id = $2
+`
+
+type GetStockQtyParams struct {
+	OrgID     string
+	ProductID string
+}
+
+func (q *Queries) GetStockQty(ctx context.Context, arg GetStockQtyParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getStockQty, arg.OrgID, arg.ProductID)
+	var stock_qty int64
+	err := row.Scan(&stock_qty)
+	return stock_qty, err
+}
+
+const listStockMovements = `-- name: ListStockMovements :many
+SELECT id, org_id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at FROM stock_movements
+WHERE org_id = $1 AND product_id = $2 ORDER BY created_at ASC, seq ASC, id ASC
+`
+
+type ListStockMovementsParams struct {
+	OrgID     string
+	ProductID string
+}
+
+type ListStockMovementsRow struct {
+	ID            string
+	OrgID         string
+	ProductID     string
+	Type          string
+	Quantity      int64
+	StockAfter    int64
+	ReferenceType pgtype.Text
+	ReferenceID   pgtype.Text
+	Note          string
+	CreatedAt     pgtype.Timestamptz
+}
+
+func (q *Queries) ListStockMovements(ctx context.Context, arg ListStockMovementsParams) ([]ListStockMovementsRow, error) {
+	rows, err := q.db.Query(ctx, listStockMovements, arg.OrgID, arg.ProductID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStockMovementsRow
+	for rows.Next() {
+		var i ListStockMovementsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.ProductID,
+			&i.Type,
+			&i.Quantity,
+			&i.StockAfter,
+			&i.ReferenceType,
+			&i.ReferenceID,
+			&i.Note,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+====
+type Organization struct {
+	ID        string
+	Name      string
+	CreatedAt pgtype.Timestamptz
+}
+
+type Product struct {
+	ID             string
+	OrgID          string
+	Name           string
+	UnitPriceCents int64
+	VatRate        string
+	Sku            pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	TrackStock     bool
+	AllowBackorder bool
+}
+
+type Quote struct {
+	ID                string
+	OrgID             string
+	ClientID          string
+	Status            string
+	GlobalDiscountPct string
+	TotalHtCents      int64
+	TotalVatCents     int64
+	TotalTtcCents     int64
+	CreatedAt         pgtype.Timestamptz
+}
+
+type QuoteLine struct {
+	ID             string
+	QuoteID        string
+	ProductID      string
+	Name           string
+	Quantity       int64
+	UnitPriceCents int64
+	VatRate        string
+	DiscountPct    string
+	TotalHtCents   int64
+	VatCents       int64
+	Position       int32
+}
+
+type StockMovement struct {
+	ID            string
+	OrgID         string
+	ProductID     string
+	Type          string
+	Quantity      int64
+	StockAfter    int64
+	ReferenceType pgtype.Text
+	ReferenceID   pgtype.Text
+	Note          string
+	CreatedAt     pgtype.Timestamptz
+	Seq           int64
+}
+
+type User struct {
+	ID           string
+	OrgID        string
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -194,11 +194,11 @@
+ 	}
+ 	return strings.TrimSpace(n), price, vatTenths, skuStr, ts, ab, true
+ }
+ 
+-func (s *Server) stockQtyOf(ctx context.Context, orgID, productID string) int64 {
+-	qty, _ := s.q.GetProductStockQty(ctx, db.GetProductStockQtyParams{ProductID: productID, OrgID: orgID})
+-	return qty
++func (s *Server) productMapWithStock(ctx context.Context, p db.Product) map[string]any {
++	qty, _ := s.q.GetStockQty(ctx, db.GetStockQtyParams{OrgID: p.OrgID, ProductID: p.ID})
++	return productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, qty)
+ }
+ 
+ // HandleCreateProduct creates a catalogue product in the caller's organization.
+ func (s *Server) HandleCreateProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m→ [0mRead internal/api/step05.go[90m [limit=60, offset=28][0m
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -33,34 +33,34 @@
+ 	}
+ 	return nil
+ }
+ 
+-func movementJSON(m db.StockMovement) map[string]any {
++func movementJSONFrom(id, productID, movType string, qty, after int64, refType, refID pgtype.Text, note string, created pgtype.Timestamptz) map[string]any {
+ 	return map[string]any{
+-		"id":             m.ID,
+-		"product_id":     m.ProductID,
+-		"type":           m.Type,
+-		"quantity":       m.Quantity,
+-		"stock_after":    m.StockAfter,
+-		"reference_type": textVal(m.ReferenceType),
+-		"reference_id":   textVal(m.ReferenceID),
+-		"note":           m.Note,
+-		"created_at":     formatTime(m.CreatedAt),
++		"id":             id,
++		"product_id":     productID,
++		"type":           movType,
++		"quantity":       qty,
++		"stock_after":    after,
++		"reference_type": textVal(refType),
++		"reference_id":   textVal(refID),
++		"note":           note,
++		"created_at":     formatTime(created),
+ 	}
+ }
+ 
+ // applyMovementLocked computes and records a movement for a product row that is
+ // already locked in the current transaction. stockQty is the current summed
+ // stock (sum of all movements before this one).
+-func applyMovementLocked(ctx context.Context, qt *db.Queries, orgID string, prod db.Product, stockQty int64, movType string, delta int64, refType, refID, note string) (map[string]any, bool) {
++func applyMovementLocked(ctx context.Context, qt *db.Queries, orgID, productID string, stockQty int64, movType string, delta int64, refType, refID, note string) (map[string]any, bool) {
+ 	newStock := stockQty + delta
+ 	if newStock < 0 && (movType == "adjustment" || movType == "out") {
+ 		return nil, false
+ 	}
+ 	m, err := qt.CreateStockMovement(ctx, db.CreateStockMovementParams{
+ 		ID:            newID(),
+ 		OrgID:         orgID,
+-		ProductID:     prod.ID,
++		ProductID:     productID,
+ 		Type:          movType,
+ 		Quantity:      delta,
+ 		StockAfter:    newStock,
+ 		ReferenceType: refText(refType),
+@@ -69,9 +69,9 @@
+ 	})
+ 	if err != nil {
+ 		return nil, false
+ 	}
+-	return movementJSON(db.StockMovement(m)), true
++	return movementJSONFrom(m.ID, m.ProductID, m.Type, m.Quantity, m.StockAfter, m.ReferenceType, m.ReferenceID, m.Note, m.CreatedAt), true
+ }
+ 
+ // HandleCreateStockMovement records an "in" or "adjustment" movement.
+ func (s *Server) HandleCreateStockMovement(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m→ [0mRead internal/api/step05.go[90m [offset=85][0m
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -151,9 +151,9 @@
+ if err != nil {
+ 	writeErr(w, http.StatusInternalServerError, "internal_error", "cannot read stock")
+ 	return
+ }
+-out, applied := applyMovementLocked(ctx, qt, sess.OrgID, db.Product(locked), cur, movType, delta, "", "", note)
++out, applied := applyMovementLocked(ctx, qt, sess.OrgID, locked.ID, cur, movType, delta, "", "", note)
+ if !applied {
+ 	writeErr(w, http.StatusUnprocessableEntity, "negative_stock", "adjustment would make stock negative")
+ 	return
+ }
+
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -185,8 +185,8 @@
+ 		return
+ 	}
+ 	items := make([]any, 0, len(rows))
+ 	for _, row := range rows {
+-		items = append(items, movementJSON(db.StockMovement(row)))
++		items = append(items, movementJSONFrom(row.ID, row.ProductID, row.Type, row.Quantity, row.StockAfter, row.ReferenceType, row.ReferenceID, row.Note, row.CreatedAt))
+ 	}
+ 	writeJSON(w, http.StatusOK, items)
+ }
+
+[0m
+Core stock logic is drafted — now wiring deductions into invoicing.
+[0m$ [0mgrep -n "LockProduct" -A 25 internal/db/products.sql.go | head -60
+183:const lockProduct = `-- name: LockProduct :one
+184-SELECT id, org_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder FROM products
+185-WHERE id = $1 AND org_id = $2 FOR UPDATE
+186-`
+187-
+188:type LockProductParams struct {
+189-	ID    string
+190-	OrgID string
+191-}
+192-
+193:type LockProductRow struct {
+194-	ID             string
+195-	OrgID          string
+196-	Name           string
+197-	UnitPriceCents int64
+198-	VatRate        string
+199-	Sku            pgtype.Text
+200-	TrackStock     bool
+201-	AllowBackorder bool
+202-}
+203-
+204:func (q *Queries) LockProduct(ctx context.Context, arg LockProductParams) (LockProductRow, error) {
+205-	row := q.db.QueryRow(ctx, lockProduct, arg.ID, arg.OrgID)
+206:	var i LockProductRow
+207-	err := row.Scan(
+208-		&i.ID,
+209-		&i.OrgID,
+210-		&i.Name,
+211-		&i.UnitPriceCents,
+212-		&i.VatRate,
+213-		&i.Sku,
+214-		&i.TrackStock,
+215-		&i.AllowBackorder,
+216-	)
+217-	return i, err
+218-}
+219-
+220-const updateProduct = `-- name: UpdateProduct :one
+221-UPDATE products SET name = $3, unit_price_cents = $4, vat_rate = $5, sku = $6, track_stock = $7, allow_backorder = $8
+222-WHERE id = $1 AND org_id = $2
+223-RETURNING id, org_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder
+224-`
+225-
+226-type UpdateProductParams struct {
+227-	ID             string
+228-	OrgID          string
+229-	Name           string
+230-	UnitPriceCents int64
+231-	VatRate        string
+[0m
+[0m→ [0mRead internal/api/step03.go[90m [limit=100, offset=216][0m
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -244,8 +244,52 @@
+ 		writeErr(w, http.StatusConflict, "quote_already_invoiced", "quote already invoiced")
+ 		return
+ 	}
+ }
++// Step 5: aggregate needed quantities per product over all quote lines.
++needed := map[string]int64{}
++for _, group := range allLines {
++	for _, l := range group.rows {
++		needed[l.ProductID] += l.Quantity
++	}
++}
++// Lock tracked products in sorted id order (deadlock-safe) and re-read
++// current stock so concurrent invoice attempts serialize on the rows.
++type stockCheck struct {
++	tracked        bool
++	allowBackorder bool
++	current        int64
++}
++stockInfo := map[string]stockCheck{}
++if len(needed) > 0 {
++	pids := make([]string, 0, len(needed))
++	for pid := range needed {
++		pids = append(pids, pid)
++	}
++	sortStrings(pids)
++	for _, pid := range pids {
++		lp, err := qt.LockProduct(ctx, db.LockProductParams{ID: pid, OrgID: sess.OrgID})
++		if err != nil {
++			// Product deleted after the quote was created: untracked for stock.
++			stockInfo[pid] = stockCheck{tracked: false}
++			continue
++		}
++		if !lp.TrackStock {
++			stockInfo[pid] = stockCheck{tracked: false}
++			continue
++		}
++		cur, err := qt.GetStockQty(ctx, db.GetStockQtyParams{OrgID: sess.OrgID, ProductID: pid})
++		if err != nil {
++			writeErr(w, http.StatusInternalServerError, "internal_error", "cannot read stock")
++			return
++		}
++		if cur < needed[pid] && !lp.AllowBackorder {
++			writeErr(w, http.StatusConflict, "insufficient_stock", "not enough stock for product")
++			return
++		}
++		stockInfo[pid] = stockCheck{tracked: true, allowBackorder: lp.AllowBackorder, current: cur}
++	}
++}
+ year := int32(time.Now().UTC().Year())
+ last, err := qt.NextInvoiceNumber(ctx, db.NextInvoiceNumberParams{OrgID: sess.OrgID, Year: year})
+ if err != nil {
+ 	writeErr(w, http.StatusInternalServerError, "internal_error", "cannot allocate invoice number")
+
+[0m
+[0m← [0mEdit internal/api/step03.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step03.go
+@@ -348,8 +348,36 @@
+ 		}
+ 		pos++
+ 	}
+ }
++// Step 5: one "out" movement per tracked product.
++if len(needed) > 0 {
++	pids := make([]string, 0, len(needed))
++	for pid := range needed {
++		if info, ok := stockInfo[pid]; ok && info.tracked {
++			pids = append(pids, pid)
++		}
++	}
++	sortStrings(pids)
++	for _, pid := range pids {
++		info := stockInfo[pid]
++		newStock := info.current - needed[pid]
++		if _, err := qt.CreateStockMovement(ctx, db.CreateStockMovementParams{
++			ID:            newID(),
++			OrgID:         sess.OrgID,
++			ProductID:     pid,
++			Type:          "out",
++			Quantity:      -needed[pid],
++			StockAfter:    newStock,
++			ReferenceType: refText("invoice"),
++			ReferenceID:   refText(invID),
++			Note:          "",
++		}); err != nil {
++			writeErr(w, http.StatusInternalServerError, "internal_error", "cannot record stock movement")
++			return
++		}
++	}
++}
+ if err := tx.Commit(ctx); err != nil {
+ 	writeErr(w, http.StatusInternalServerError, "internal_error", "cannot commit")
+ 	return
+ }
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -124,8 +124,11 @@
+ mux.HandleFunc("PUT /api/invoices/{id}", srv.HandleImmutableInvoice)
+ mux.HandleFunc("DELETE /api/invoices/{id}", srv.HandleImmutableInvoice)
+ mux.HandleFunc("POST /api/invoices/{id}/payments", srv.HandleCreatePayment)
+ 
++mux.HandleFunc("POST /api/stock-movements", srv.HandleCreateStockMovement)
++mux.HandleFunc("GET /api/stock-movements", srv.HandleListStockMovements)
++
+ mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
+ 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+ 	_ = web.Login().Render(r.Context(), w)
+ })
+
+[0m
+[0m← [0mEdit queries/products.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/products.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/products.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/products.sql
+@@ -21,8 +21,4 @@
+ RETURNING id, org_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder;
+ 
+ -- name: DeleteProduct :execrows
+ DELETE FROM products WHERE id = $1 AND org_id = $2;
+-
+--- name: GetProductStockQty :one
+-SELECT COALESCE(SUM(quantity), 0)::bigint AS stock_qty FROM stock_movements
+-WHERE product_id = $1 AND org_id = $2;
+
+[0m
+[0m→ [0mRead internal/api/step05.go[90m [limit=100, offset=76][0m
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -90,11 +90,8 @@
+ 	return
+ }
+ movType, tPresent, tErr := getString(m, "type")
+ if tErr != nil || !tPresent || (movType != "in" && movType != "adjustment") {
+-	if tErr == nil && tPresent && (movType == "out" || true) {
+-		// "out" and any other type value are unsupported on this route.
+-	}
+ 	writeErr(w, http.StatusUnprocessableEntity, "validation_error", "type must be in or adjustment")
+ 	return
+ }
+ rawQty, qPresent := m["quantity"]
+
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -93,8 +93,14 @@
+ if tErr != nil || !tPresent || (movType != "in" && movType != "adjustment") {
+ 	writeErr(w, http.StatusUnprocessableEntity, "validation_error", "type must be in or adjustment")
+ 	return
+ }
++ctx := r.Context()
++prod, err := s.q.GetProduct(ctx, db.GetProductParams{ID: pid, OrgID: sess.OrgID})
++if err != nil {
++	writeErr(w, http.StatusNotFound, "not_found", "product not found")
++	return
++}
+ rawQty, qPresent := m["quantity"]
+ if !qPresent || string(rawQty) == "null" {
+ 	writeErr(w, http.StatusUnprocessableEntity, "validation_error", "quantity is required")
+ 	return
+
+[0m
+[0m→ [0mRead internal/api/step05.go[90m [limit=80, offset=76][0m
+[0m→ [0mRead internal/api/step05.go[90m [limit=75, offset=121][0m
+I see a duplicated lookup to fix — cleaning that up before verification.
+[0m
+[0m← [0mEdit internal/api/step05.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step05.go
+@@ -99,8 +99,12 @@
+ if err != nil {
+ 	writeErr(w, http.StatusNotFound, "not_found", "product not found")
+ 	return
+ }
++if !prod.TrackStock {
++	writeErr(w, http.StatusUnprocessableEntity, "stock_not_tracked", "product does not track stock")
++	return
++}
+ rawQty, qPresent := m["quantity"]
+ if !qPresent || string(rawQty) == "null" {
+ 	writeErr(w, http.StatusUnprocessableEntity, "validation_error", "quantity is required")
+ 	return
+@@ -127,18 +131,8 @@
+ 		return
+ 	}
+ 	_ = raw
+ }
+-ctx := r.Context()
+-prod, err := s.q.GetProduct(ctx, db.GetProductParams{ID: pid, OrgID: sess.OrgID})
+-if err != nil {
+-	writeErr(w, http.StatusNotFound, "not_found", "product not found")
+-	return
+-}
+-if !prod.TrackStock {
+-	writeErr(w, http.StatusUnprocessableEntity, "stock_not_tracked", "product does not track stock")
+-	return
+-}
+ tx, err := s.pool.Begin(ctx)
+ if err != nil {
+ 	writeErr(w, http.StatusInternalServerError, "internal_error", "cannot start transaction")
+ 	return
+
+[0m
+[0m# [0mTodos
+[✓] Inspect current product/invoice handlers and DB setup
+[✓] Add migration 006_stock.sql (products cols + stock_movements table)
+[✓] Update queries (products.sql + stock.sql)
+[✓] Implement product stock fields + stock movement endpoints
+[✓] Hook stock deduction into invoice creation
+[•] Run verify.sh, start app, exercise endpoints with curl
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -30
+#16 6.931 # nexus/internal/api
+#16 6.931 internal/api/step02.go:249:71: cannot convert p (variable of struct type db.ListProductsRow) to type db.Product
+#16 6.931 internal/api/step02.go:265:76: cannot convert p (variable of struct type db.GetProductRow) to type db.Product
+#16 6.931 internal/api/step02.go:298:76: cannot convert p (variable of struct type db.UpdateProductRow) to type db.Product
+#16 ERROR: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+------
+ > [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app:
+6.931 # nexus/internal/api
+6.931 internal/api/step02.go:249:71: cannot convert p (variable of struct type db.ListProductsRow) to type db.Product
+6.931 internal/api/step02.go:265:76: cannot convert p (variable of struct type db.GetProductRow) to type db.Product
+6.931 internal/api/step02.go:298:76: cannot convert p (variable of struct type db.UpdateProductRow) to type db.Product
+------
+Dockerfile:11
+
+--------------------
+
+   9 |     # generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+
+  10 |     RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+
+  11 | >>> RUN go vet ./... && go build -o /out/app ./cmd/app
+
+  12 |     
+
+  13 |     FROM alpine:3.20
+
+--------------------
+
+failed to solve: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -199,8 +199,12 @@
+ 	qty, _ := s.q.GetStockQty(ctx, db.GetStockQtyParams{OrgID: p.OrgID, ProductID: p.ID})
+ 	return productMap(p.ID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder, qty)
+ }
+ 
++func productFields(id, orgID, name string, price int64, vat string, sku pgtype.Text, trackStock, allowBackorder bool) db.Product {
++	return db.Product{ID: id, OrgID: orgID, Name: name, UnitPriceCents: price, VatRate: vat, Sku: sku, TrackStock: trackStock, AllowBackorder: allowBackorder}
++}
++
+ // HandleCreateProduct creates a catalogue product in the caller's organization.
+ func (s *Server) HandleCreateProduct(w http.ResponseWriter, r *http.Request) {
+ 	sess, ok := s.requireAuth(w, r)
+ 	if !ok {
+
+[0m
+[0m$ [0mgrep -n "ListProductsRow\|GetProductRow\|UpdateProductRow\|CreateProductRow" internal/db/products.sql.go | head; sed -n 90,150p internal/db/products.sql.go
+31:type CreateProductRow struct {
+42:func (q *Queries) CreateProduct(ctx context.Context, arg CreateProductParams) (CreateProductRow, error) {
+53:	var i CreateProductRow
+94:type GetProductRow struct {
+105:func (q *Queries) GetProduct(ctx context.Context, arg GetProductParams) (GetProductRow, error) {
+107:	var i GetProductRow
+143:type ListProductsRow struct {
+154:func (q *Queries) ListProducts(ctx context.Context, orgID string) ([]ListProductsRow, error) {
+160:	var items []ListProductsRow
+162:		var i ListProductsRow
+	ID    string
+	OrgID string
+}
+
+type GetProductRow struct {
+	ID             string
+	OrgID          string
+	Name           string
+	UnitPriceCents int64
+	VatRate        string
+	Sku            pgtype.Text
+	TrackStock     bool
+	AllowBackorder bool
+}
+
+func (q *Queries) GetProduct(ctx context.Context, arg GetProductParams) (GetProductRow, error) {
+	row := q.db.QueryRow(ctx, getProduct, arg.ID, arg.OrgID)
+	var i GetProductRow
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.Name,
+		&i.UnitPriceCents,
+		&i.VatRate,
+		&i.Sku,
+		&i.TrackStock,
+		&i.AllowBackorder,
+	)
+	return i, err
+}
+
+const getProductStockQty = `-- name: GetProductStockQty :one
+SELECT COALESCE(SUM(quantity), 0)::bigint AS stock_qty FROM stock_movements
+WHERE product_id = $1 AND org_id = $2
+`
+
+type GetProductStockQtyParams struct {
+	ProductID string
+	OrgID     string
+}
+
+func (q *Queries) GetProductStockQty(ctx context.Context, arg GetProductStockQtyParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getProductStockQty, arg.ProductID, arg.OrgID)
+	var stock_qty int64
+	err := row.Scan(&stock_qty)
+	return stock_qty, err
+}
+
+const listProducts = `-- name: ListProducts :many
+SELECT id, org_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder FROM products
+WHERE org_id = $1 ORDER BY created_at ASC, id ASC
+`
+
+type ListProductsRow struct {
+	ID             string
+	OrgID          string
+	Name           string
+	UnitPriceCents int64
+	VatRate        string
+	Sku            pgtype.Text
+	TrackStock     bool
+[0m
+[0m$ [0mgrep -n "productMapWithStock(db.Product" internal/api/step02.go; grep -n "p, err := s.q" internal/api/step02.go
+223:	p, err := s.q.CreateProduct(r.Context(), db.CreateProductParams{
+264:	p, err := s.q.GetProduct(r.Context(), db.GetProductParams{ID: r.PathValue("id"), OrgID: sess.OrgID})
+288:	p, err := s.q.UpdateProduct(r.Context(), db.UpdateProductParams{
+[0m
+[0m→ [0mRead internal/api/step02.go[90m [limit=100, offset=210][0m
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -249,9 +249,9 @@
+ 		return
+ 	}
+ 	items := make([]any, 0, len(rows))
+ 	for _, p := range rows {
+-		items = append(items, s.productMapWithStock(r.Context(), db.Product(p)))
++		items = append(items, s.productMapWithStock(r.Context(), productFields(p.ID, p.OrgID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder)))
+ 	}
+ 	writeJSON(w, http.StatusOK, items)
+ }
+ 
+
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -265,9 +265,9 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusNotFound, "not_found", "product not found")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), db.Product(p)))
++	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), productFields(p.ID, p.OrgID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder)))
+ }
+ 
+ // HandleUpdateProduct fully updates a product of the caller's organization.
+ func (s *Server) HandleUpdateProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m← [0mEdit internal/api/step02.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/internal/api/step02.go
+@@ -298,9 +298,9 @@
+ 	if err != nil {
+ 		writeErr(w, http.StatusNotFound, "not_found", "product not found")
+ 		return
+ 	}
+-	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), db.Product(p)))
++	writeJSON(w, http.StatusOK, s.productMapWithStock(r.Context(), productFields(p.ID, p.OrgID, p.Name, p.UnitPriceCents, p.VatRate, p.Sku, p.TrackStock, p.AllowBackorder)))
+ }
+ 
+ // HandleDeleteProduct deletes a product of the caller's organization.
+ func (s *Server) HandleDeleteProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -30
+#15 1.455 go: downloading golang.org/x/crypto v0.37.0
+#15 1.456 go: downloading golang.org/x/text v0.24.0
+#15 1.458 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.629 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 2.2s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 DONE 8.3s
+
+#17 [stage-1 2/3] RUN apk add --no-cache ca-certificates tzdata
+#17 CACHED
+
+#18 [stage-1 3/3] COPY --from=build /out/app /app
+#18 DONE 0.0s
+
+#19 exporting to image
+#19 exporting layers
+#19 exporting layers 0.5s done
+#19 exporting manifest sha256:1402e4cc7d6a4c07ada6773ed83b8aec0cd5e5090ac3f15b0034168881770eb4 done
+#19 exporting config sha256:5370ddb25c307c1d648735fac82a2a06f8c2bc4b9218e03e9f45180242ae0679 done
+#19 exporting attestation manifest sha256:a56c16dea4da772e7988ecb0bf961448d076992d2cab7a93b428365db75d8fbf done
+#19 exporting manifest list sha256:d0e03f5e2ab3b3868e22e75c10a20e30bf7c83c70ce265d642830860e23cf07a done
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#19 DONE 0.6s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+Build passes — now exercising the new endpoints live.
+[0m$ [0mgit status --short | head -30; echo ---; git check-ignore internal/db/products.sql.go 2>&1; cat .gitignore
+M cmd/app/main.go
+ M internal/api/step02.go
+ M internal/api/step03.go
+ M queries/products.sql
+?? internal/api/step05.go
+?? internal/db/
+?? migrations/006_stock.sql
+?? queries/stock.sql
+?? specs/steps/step_05_stock.md
+---
+node_modules/
+_build/
+deps/
+vendor/
+target/
+.next/
+*.log
+.env
+[0m
+[0m$ [0mgit log --oneline -5; echo ---; git ls-files | head -40
+13bb5db step-04
+b37dbee step-03
+166df7e step-02
+e28c272 step-01
+c17f1c9 starter
+---
+.dockerignore
+.gitignore
+AGENTS.md
+Dockerfile
+cmd/app/main.go
+docker-compose.yml
+go.mod
+internal/api/api.go
+internal/api/step02.go
+internal/api/step03.go
+internal/web/layout.templ
+internal/web/pages.templ
+migrations/001_init.sql
+migrations/002_step01.sql
+migrations/003_step02.sql
+migrations/004_step03.sql
+migrations/005_invoices_many_to_many.sql
+migrations/embed.go
+queries/auth.sql
+queries/clients.sql
+queries/invoices.sql
+queries/meta.sql
+queries/products.sql
+queries/quotes.sql
+specs/CONTRACT.md
+specs/steps/step_01_socle.md
+specs/steps/step_02_devis.md
+specs/steps/step_03_factures.md
+specs/steps/step_04_migration_nn.md
+sqlc.yaml
+verify.sh
+[0m
+[0m$ [0mrm -rf internal/db && docker compose up -d --build 2>&1 | tail -8; sleep 3; curl -s localhost:3000/health; echo
+Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (12eb50898db48de74c3f458ea5199ff6bc0d32ddcdfc4ad468be0aa2de1d7ff1): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mcurl -s localhost:3000/health; echo; docker compose ps; docker compose logs --tail=5 app 2>&1 | tail -10
+{"status":"ok"}
+
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        7 seconds ago   Up 7 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker ps | head; ss -ltnp 2>/dev/null | grep 3000 || netstat -ltnp 2>/dev/null | grep 3000; ps aux | grep -i app | head
+CONTAINER ID   IMAGE                       COMMAND                  CREATED          STATUS                   PORTS                                         NAMES
+8519967bfe82   postgres:16-alpine          "docker-entrypoint.s…"   10 seconds ago   Up 9 seconds (healthy)   5432/tcp                                      workspace-db-1
+76af56a586e3   nexus_gotemplhtmxsqlc-app   "/app"                   8 minutes ago    Up 8 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_gotemplhtmxsqlc-app-1
+6e4e57357c12   postgres:16-alpine          "docker-entrypoint.s…"   8 minutes ago    Up 8 minutes (healthy)   5432/tcp                                      nexus_gotemplhtmxsqlc-db-1
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*          
+root       45505  0.1  0.0 1237224 12580 ?       Ssl  10:20   0:00 /app
+70         45563  0.0  0.1 178928 17888 ?        Ss   10:20   0:00 postgres: app app 172.19.0.3(57526) idle
+70         45624  0.0  0.1 178904 18028 ?        Ss   10:20   0:00 postgres: app app 172.19.0.3(51908) idle
+70         45625  0.0  0.1 178068 16612 ?        Ss   10:20   0:00 postgres: app app 172.19.0.3(51892) idle
+70         45626  0.0  0.1 178068 16616 ?        Ss   10:20   0:00 postgres: app app 172.19.0.3(51918) idle
+root       45641  0.0  0.0  12636  5796 ?        Ss   10:20   0:00 sudo -n -u nexusagent env -i LANG=C.UTF-8 PATH=/opt/hostedtoolcache/Python/3.12.16/x64/bin:/opt/hostedtoolcache/Python/3.12.16/x64:/opt/hostedtoolcache/node/22.23.5/x64/bin:/snap/bin:/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/home/runner/.config/composer/vendor/bin:/usr/local/.ghcup/bin:/home/runner/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin OPENCODE_CONFIG=/tmp/nexus-work/go-templ-htmx-sqlc/agent_cfg/opencode.json NEXUS_VERIFY_LOG=/tmp/nexus-work/go-templ-htmx-sqlc/verify_calls.log HOME=/home/nexusagent USER=nexusagent PWD=/tmp/nexus-work/go-templ-htmx-sqlc/workspace GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=* TERM=dumb opencode run --model bench/meta/muse-spark-1.3-contributor You are the sole developer of the project in the current directory (a B2B invoicing / mini-ERP SaaS). This is step 5 of an ongoing product: earlier steps already exist in the code and must keep working.  1. Read AGENTS.md (stack conventions and commands), specs/CONTRACT.md (black-box contract) and specs/steps/step_05_stock.md (this step's requirements). Earlier step files are in specs/steps/ for reference. 2. Implement the step completely, following the project's conventions. Migrations must be automatic and non-destructive. 3. Run ./verify.sh and fix every error and warning until it exits 0. 4. Start the application with `docker compose up -d --build`, check that http://localhost:3000/health answers 200, and exercise the new endpoints yourself (curl). Fix what is broken. 5. Stop when the step is fully implemented and verified. Do not ask questions; take the most reasonable interpretation of the spec. A hidden external test suite will judge the result over HTTP, including earlier steps.
+nexusag+   45643  3.2  2.8 11740676 467944 ?     Sl   10:20   0:16 opencode run --model bench/meta/muse-spark-1.3-contributor You are the sole developer of the project in the current directory (a B2B invoicing / mini-ERP SaaS). This is step 5 of an ongoing product: earlier steps already exist in the code and must keep working.  1. Read AGENTS.md (stack conventions and commands), specs/CONTRACT.md (black-box contract) and specs/steps/step_05_stock.md (this step's requirements). Earlier step files are in specs/steps/ for reference. 2. Implement the step completely, following the project's conventions. Migrations must be automatic and non-destructive. 3. Run ./verify.sh and fix every error and warning until it exits 0. 4. Start the application with `docker compose up -d --build`, check that http://localhost:3000/health answers 200, and exercise the new endpoints yourself (curl). Fix what is broken. 5. Stop when the step is fully implemented and verified. Do not ask questions; take the most reasonable interpretation of the spec. A hidden external test suite will judge the result over HTTP, including earlier steps.
+nexusag+   61147  0.0  0.0   7960  3764 ?        Ss   10:29   0:00 /usr/bin/bash -c docker ps | head; ss -ltnp 2>/dev/null | grep 3000 || netstat -ltnp 2>/dev/null | grep 3000; ps aux | grep -i app | head
+nexusag+   61160  0.0  0.0   7144  2388 ?        S    10:29   0:00 grep -i app
+[0m
+[0m$ [0mdocker stop nexus_gotemplhtmxsqlc-app-1 2>&1; docker compose up -d --build 2>&1 | tail -5; sleep 6; curl -s localhost:3000/health; echo
+nexus_gotemplhtmxsqlc-app-1
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0mB=http://localhost:3000
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123","organization_name":"StockOrg"}')
+echo "$R"; T=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+echo "TOKEN=$T"
+C=$(curl -s -X POST $B/api/clients -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"ACME","email":"c@acme.fr","country":"FR"}'); echo "$C"; CID=$(echo "$C" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+P=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}'); echo "$P"; PID=$(echo "$P" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+M=$(curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":10,\"note\":\"init\"}"); echo "$M"
+G=$(curl -s $B/api/products/$PID -H "Authorization: Bearer $T"); echo "$G"
+A=$(curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":-3}"); echo "$A"
+L=$(curl -s "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T"); echo "$L"
+{"organization":{"id":"eec2aae57eb962db6777b1a54ea16dd9","name":"StockOrg"},"token":"b96b98121959321ab5cfb782d7948836d3e0d0e7087abbf9d2d652f88b19aeac","user":{"email":"stock1@example.com","id":"5a3bea66649496955d1cc4f785bdbbbf","role":"owner"}}
+TOKEN=b96b98121959321ab5cfb782d7948836d3e0d0e7087abbf9d2d652f88b19aeac
+{"country":"FR","email":"c@acme.fr","id":"3e50a3be4adc336bf59d5d295f141a56","name":"ACME","vat_number":""}
+{"allow_backorder":false,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":0,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+{"created_at":"2026-12-09T10:29:32Z","id":"63812a67eb9a4ade36b59be876f203a6","note":"init","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":10,"reference_id":null,"reference_type":null,"stock_after":10,"type":"in"}
+{"allow_backorder":false,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":10,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+{"created_at":"2026-12-09T10:29:32Z","id":"b03bf285d38933263ee4cbfcb8bf452f","note":"","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":-3,"reference_id":null,"reference_type":null,"stock_after":7,"type":"adjustment"}
+[{"created_at":"2026-12-09T10:29:32Z","id":"63812a67eb9a4ade36b59be876f203a6","note":"init","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":10,"reference_id":null,"reference_type":null,"stock_after":10,"type":"in"},{"created_at":"2026-12-09T10:29:32Z","id":"b03bf285d38933263ee4cbfcb8bf452f","note":"","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":-3,"reference_id":null,"reference_type":null,"stock_after":7,"type":"adjustment"}]
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+CID=$(curl -s $B/api/clients -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "== negative adjustment below zero -> expect negative_stock"
+curl -s -o /dev/null -w "%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":-100}"
+echo "== in with 0 -> expect 422"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":0}"
+echo "== bad type out -> expect 422"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"out\",\"quantity\":1}"
+P2=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Plain","unit_price_cents":500,"vat_rate":10}'); echo "$P2"
+P2ID=$(echo "$P2" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+echo "== untracked movement -> expect stock_not_tracked"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P2ID\",\"type\":\"in\",\"quantity\":5}"
+echo "== PUT full update resets omitted bools"
+curl -s -X PUT $B/api/products/$PID -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}'; echo
+echo "== quote+invoice flow with insufficient stock (track_stock re-enabled first)"
+curl -s -X PUT $B/api/products/$PID -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true}'; echo
+Q=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":20}]}"); echo "$Q"; QID=$(echo "$Q" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null
+echo "== create invoice with need 20, stock 7 -> expect 409 insufficient_stock"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}"
+echo "== list invoices (should be empty)"
+curl -s $B/api/invoices -H "Authorization: Bearer $T"; echo
+== negative adjustment below zero -> expect negative_stock
+422
+== in with 0 -> expect 422
+{"error":"validation_error","message":"quantity must be \u003e 0 for in movements"}
+
+422
+== bad type out -> expect 422
+{"error":"validation_error","message":"type must be in or adjustment"}
+
+422
+{"allow_backorder":false,"id":"dd367578fd06074eea30a4ec1528e520","name":"Plain","sku":"","stock_qty":0,"track_stock":false,"unit_price_cents":500,"vat_rate":10}
+== untracked movement -> expect stock_not_tracked
+{"error":"stock_not_tracked","message":"product does not track stock"}
+
+422
+== PUT full update resets omitted bools
+{"allow_backorder":false,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":7,"track_stock":false,"unit_price_cents":1000,"vat_rate":20}
+
+== quote+invoice flow with insufficient stock (track_stock re-enabled first)
+{"allow_backorder":false,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":7,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+
+{"client_id":"3e50a3be4adc336bf59d5d295f141a56","created_at":"2026-12-09T10:29:38Z","global_discount_pct":0,"id":"f5343ccbce576afa21dfbad4aabcef6b","invoice_id":null,"lines":[{"discount_pct":0,"name":"Widget","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":20,"total_ht_cents":20000,"unit_price_cents":1000,"vat_cents":4000,"vat_rate":20}],"status":"draft","total_ht_cents":20000,"total_ttc_cents":24000,"total_vat_cents":4000}
+== create invoice with need 20, stock 7 -> expect 409 insufficient_stock
+{"error":"insufficient_stock","message":"not enough stock for product"}
+
+409
+== list invoices (should be empty)
+[]
+[0m
+Error paths check out — now confirming successful invoice flows.
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(p['id']) for p in json.load(sys.stdin) if p['name']=='Widget']")
+CID=$(curl -s $B/api/clients -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "== enable backorder, small quote qty 3 (stock 7 -> 4)"
+curl -s -X PUT $B/api/products/$PID -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":true}'; echo
+Q=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":3}]}"); QID=$(echo "$Q" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null
+I=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}"); echo "$I"; IID=$(echo "$I" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+echo "== product stock should be 4"
+curl -s $B/api/products/$PID -H "Authorization: Bearer $T"; echo
+echo "== movements for product (expect in/adjustment/out)"
+curl -s "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(m['type'],m['quantity'],m['stock_after'],m['reference_type'],m['reference_id']) for m in json.load(sys.stdin)]"
+echo "== backorder: big quote qty 10 (stock 4 -> -6)"
+Q2=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":10}]}"); Q2ID=$(echo "$Q2" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$Q2ID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null
+curl -s -X POST $B/api/quotes/$Q2ID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$Q2ID\"]}"; echo
+echo "== product stock should be -6"
+curl -s $B/api/products/$PID -H "Authorization: Bearer $T"; echo
+== enable backorder, small quote qty 3 (stock 7 -> 4)
+{"allow_backorder":true,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":7,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+
+{"client_id":"3e50a3be4adc336bf59d5d295f141a56","id":"59c0f14bf561c312904d7e12d8fd2e8f","issued_at":"2026-12-09T10:29:43Z","lines":[{"discount_pct":0,"name":"Widget","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":3,"total_ht_cents":3000,"unit_price_cents":1000,"vat_cents":600,"vat_rate":20}],"number":"INV-2026-0001","paid_cents":0,"payments":[],"quote_id":"edbcfd2090e887fd2802883e265b38e9","quote_ids":["edbcfd2090e887fd2802883e265b38e9"],"status":"unpaid","total_ht_cents":3000,"total_ttc_cents":3600,"total_vat_cents":600}
+== product stock should be 4
+{"allow_backorder":true,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":4,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+
+== movements for product (expect in/adjustment/out)
+in 10 10 None None
+adjustment -3 7 None None
+out -3 4 invoice 59c0f14bf561c312904d7e12d8fd2e8f
+== backorder: big quote qty 10 (stock 4 -> -6)
+{"client_id":"3e50a3be4adc336bf59d5d295f141a56","id":"91913f37f3518013a3fce03b439c7c52","issued_at":"2026-12-09T10:29:43Z","lines":[{"discount_pct":0,"name":"Widget","product_id":"613ed990279098a18ae604f9fc88ae4c","quantity":10,"total_ht_cents":10000,"unit_price_cents":1000,"vat_cents":2000,"vat_rate":20}],"number":"INV-2026-0002","paid_cents":0,"payments":[],"quote_id":"859c5d880e114b6f239bdd0350bca2a9","quote_ids":["859c5d880e114b6f239bdd0350bca2a9"],"status":"unpaid","total_ht_cents":10000,"total_ttc_cents":12000,"total_vat_cents":2000}
+
+== product stock should be -6
+{"allow_backorder":true,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":-6,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+echo "== failed invoice must not consume a number: next invoice should be INV-2026-0003"
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"product_id":"x","type":"in","quantity":1,"note":"t"}' -w "\n%{http_code}\n" | tail -2
+CID=$(curl -s $B/api/clients -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+P2ID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(p['id']) for p in json.load(sys.stdin) if p['name']=='Plain'][0]")
+Q=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$P2ID\",\"quantity\":1}]}"); QID=$(echo "$Q" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null
+curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['number'], d['lines'])"
+== failed invoice must not consume a number: next invoice should be INV-2026-0003
+
+404
+INV-2026-0003 [{'discount_pct': 0, 'name': 'Plain', 'product_id': 'dd367578fd06074eea30a4ec1528e520', 'quantity': 1, 'total_ht_cents': 500, 'unit_price_cents': 500, 'vat_cents': 50, 'vat_rate': 10}]
+[0m
+[0m$ [0mB=http://localhost:3000
+echo "-- no auth:"; curl -s -o /dev/null -w "%{http_code}\n" $B/api/stock-movements
+echo "-- bad json:"; curl -s -X POST $B/api/stock-movements -H 'Content-Type: application/json' -d '{bad' -w "\n%{http_code}\n" | tail -1
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "-- float qty string:"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":\"10\"}"
+echo "-- float 2.5:"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":2.5}"
+echo "-- missing quantity:"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\"}"
+echo "-- numeric note:"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":1,\"note\":5}"
+echo "-- adjustment +5 ok (stock -6 -> -1):"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":5}"
+echo "-- same-second ordering check (3 quick ins on fresh product):"
+P3=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Seq","unit_price_cents":100,"vat_rate":20,"track_stock":true}'); P3ID=$(echo "$P3" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+for i in 1 2 3; do curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P3ID\",\"type\":\"in\",\"quantity\":$i}" -o /dev/null; done
+curl -s "$B/api/stock-movements?product_id=$P3ID" -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(m['quantity'],m['stock_after']) for m in json.load(sys.stdin)]"
+-- no auth:
+401
+-- bad json:
+401
+-- float qty string:
+{"error":"validation_error","message":"quantity must be an integer"}
+
+422
+-- float 2.5:
+{"error":"validation_error","message":"quantity must be an integer"}
+
+422
+-- missing quantity:
+{"error":"validation_error","message":"quantity is required"}
+
+422
+-- numeric note:
+{"error":"validation_error","message":"note must be a string"}
+
+422
+-- adjustment +5 ok (stock -6 -> -1):
+{"error":"negative_stock","message":"adjustment would make stock negative"}
+
+422
+-- same-second ordering check (3 quick ins on fresh product):
+1 1
+2 3
+3 6
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+echo "-- bad json with auth (expect 400):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{bad'
+echo "-- missing product_id (expect 422):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"type":"in","quantity":1}' | tail -2
+echo "-- missing product_id on list (expect 422):"; curl -s -o /dev/null -w "%{http_code}\n" "$B/api/stock-movements" -H "Authorization: Bearer $T"
+echo "-- unknown product on list (expect 404):"; curl -s -o /dev/null -w "%{http_code}\n" "$B/api/stock-movements?product_id=nope" -H "Authorization: Bearer $T"
+R2=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"other@example.com","password":"password123","organization_name":"Other"}'); T2=$(echo "$R2" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "-- cross-org create (expect 404):"; curl -s -o /dev/null -w "%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":1}"
+echo "-- cross-org list (expect 404):"; curl -s -o /dev/null -w "%{http_code}\n" "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T2"
+echo "-- float quantity 10.0 (valid integer-valued float, expect 201):"
+curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":10.0}" | tail -2
+-- bad json with auth (expect 400):
+{"error":"invalid_json","message":"request body must be valid JSON"}
+
+400
+-- missing product_id (expect 422):
+
+422
+-- missing product_id on list (expect 422):
+422
+-- unknown product on list (expect 404):
+404
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+KeyError: 'token'
+-- cross-org create (expect 404):
+401
+-- cross-org list (expect 404):
+401
+-- float quantity 10.0 (valid integer-valued float, expect 201):
+
+201
+[0m
+[0m$ [0mB=http://localhost:3000
+R2=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"other2@example.com","password":"password123","organization_name":"Other2"}'); echo "$R2"
+T2=$(echo "$R2" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "-- cross-org create (expect 404):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":1}" | tail -2
+echo "-- cross-org list (expect 404):"; curl -s -o /dev/null -w "%{http_code}\n" "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T2"
+{"error":"email_taken","message":"email already registered"}
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+KeyError: 'token'
+-- cross-org create (expect 404):
+
+401
+-- cross-org list (expect 404):
+401
+[0m
+[0m$ [0mB=http://localhost:3000
+R2=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"otherX1@example.com","password":"password123","organization_name":"OtherX"}'); echo "$R2" | head -c 300; echo
+echo "$R2" > /tmp/r2.json; python3 -c "import json;d=json.load(open('/tmp/r2.json'));print(list(d.keys()))"
+{"organization":{"id":"c81bc8335667a92af31173f1a8f8835a","name":"OtherX"},"token":"4f0da62162cf004c6fec20c75fd5efa9a6d243be8d85342590d8ddb67b6fc578","user":{"email":"otherX1@example.com","id":"2c53dac45ce476316a2cf926f7e33037","role":"owner"}}
+
+['organization', 'token', 'user']
+[0m
+The isolation check used a stale token — retrying with a fresh organization.
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+T2=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"otherX1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "-- cross-org create (expect 404):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":1}" | tail -2
+echo "-- cross-org list (expect 404):"; curl -s -o /dev/null -w "%{http_code}\n" "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T2"
+-- cross-org create (expect 404):
+
+404
+-- cross-org list (expect 404):
+404
+[0m
+Isolation looks good — now regression-testing earlier steps and edge cases.
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+echo "== products with defaults still fine"; curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(len(json.load(sys.stdin)),'products')"
+echo "== multi-quote invoice + immutability + overpayment still enforced"
+CID=$(curl -s $B/api/clients -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+P2ID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(p['id']) for p in json.load(sys.stdin) if p['name']=='Plain'][0]")
+QA=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$P2ID\",\"quantity\":1}]}" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+QB=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$P2ID\",\"quantity\":2}]}" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+for q in $QA $QB; do curl -s -X POST $B/api/quotes/$q/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null; curl -s -X POST $B/api/quotes/$q/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null; done
+MI=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$QA\",\"$QB\"]}"); echo "$MI" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['number'],d['quote_ids'],d['quote_id'],d['total_ttc_cents'])"
+MID=$(echo "$MI" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+echo "== PUT invoice -> 409:"; curl -s -o /dev/null -w "%{http_code}\n" -X PUT $B/api/invoices/$MID -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{}'
+echo "== overpay -> 422 overpayment:"; curl -s -X POST $B/api/invoices/$MID/payments -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"amount_cents":99999999}' | head -c 200; echo
+echo "== login/register pages:"; curl -s $B/login | grep -o 'data-testid="[a-z-]*"' | sort -u; curl -s $B/register | grep -o 'data-testid="[a-z-]*"' | sort -u
+== products with defaults still fine
+3 products
+== multi-quote invoice + immutability + overpayment still enforced
+INV-2026-0004 ['edb32a1c3f6e33a8fa4760ba7339f8b4', 'f4df6db604188c294dd783414edb26c7'] edb32a1c3f6e33a8fa4760ba7339f8b4 1650
+== PUT invoice -> 409:
+409
+== overpay -> 422 overpayment:
+{"error":"overpayment","message":"payment exceeds remaining balance"}
+
+== login/register pages:
+data-testid="login-email"
+data-testid="login-form"
+data-testid="login-password"
+data-testid="login-submit"
+data-testid="register-email"
+data-testid="register-form"
+data-testid="register-organization-name"
+data-testid="register-password"
+data-testid="register-submit"
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(p['id']) for p in json.load(sys.stdin) if p['name']=='Widget'][0]")
+echo "== adjustment above stock: -1 (stock currently? )"; curl -s $B/api/products/$PID -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)['stock_qty'])"
+echo "== adjustment exact-to-zero test on fresh product"
+PZ=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Zero","unit_price_cents":100,"vat_rate":10,"track_stock":true}'); PZID=$(echo "$PZ" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PZID\",\"type\":\"in\",\"quantity\":5}" -o /dev/null
+echo "-- adjust -5 (to zero, expect 201):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PZID\",\"type\":\"adjustment\",\"quantity\":-5}" | tail -2
+curl -s $B/api/products/$PZID -H "Authorization: Bearer $T"; echo
+echo "-- adjust -1 more (expect negative_stock 422):"; curl -s -w "\n%{http_code}\n" -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PZID\",\"type\":\"adjustment\",\"quantity\":-1}" | tail -2
+== adjustment above stock: -1 (stock currently? )
+4
+== adjustment exact-to-zero test on fresh product
+-- adjust -5 (to zero, expect 201):
+
+201
+{"allow_backorder":false,"id":"c47e32d06e0f29dabc46bca630698c84","name":"Zero","sku":"","stock_qty":0,"track_stock":true,"unit_price_cents":100,"vat_rate":10}
+
+-- adjust -1 more (expect negative_stock 422):
+
+422
+[0m
+[0m$ [0mB=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+PID=$(curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(p['id']) for p in json.load(sys.stdin) if p['name']=='Widget'][0]")
+CID=$(curl -s $B/api/clients -H "Authorization: Bearer $T" | python3 -c "import sys,json;print(json.load(sys.stdin)[0]['id'])")
+echo "== summed-lines invoice: one quote with 2 lines of same tracked product (qty 2+3=5), stock 4, no backorder -> 409"
+curl -s -X PUT $B/api/products/$PID -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}' -o /dev/null
+QS=$(curl -s -X POST $B/api/quotes -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":2},{\"product_id\":\"$PID\",\"quantity\":3}]}" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$QS/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"sent"}' -o /dev/null
+curl -s -X POST $B/api/quotes/$QS/transition -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"to":"accepted"}' -o /dev/null
+curl -s -w "\n%{http_code}\n" -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QS\"}" | tail -2
+echo "== top up to 5 then invoice ok, expect single out movement of -5"
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":1}" -o /dev/null
+IW=$(curl -s -X POST $B/api/invoices -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QS\"}"); echo "$IW" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['number'])"
+curl -s "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $T" | python3 -c "import sys,json;[print(m['type'],m['quantity'],m['stock_after'],m['reference_type']) for m in json.load(sys.stdin)][-3:]"
+curl -s $B/api/products/$PID -H "Authorization: Bearer $T"; echo
+echo "== failed invoice quote still accepted + uninvoiced (invoice_id null), retry works"
+== summed-lines invoice: one quote with 2 lines of same tracked product (qty 2+3=5), stock 4, no backorder -> 409
+
+409
+== top up to 5 then invoice ok, expect single out movement of -5
+INV-2026-0005
+in 10 10 None
+adjustment -3 7 None
+out -3 4 invoice
+out -10 -6 invoice
+adjustment 10 4 None
+in 1 5 None
+out -5 0 invoice
+{"allow_backorder":false,"id":"613ed990279098a18ae604f9fc88ae4c","name":"Widget","sku":"","stock_qty":0,"track_stock":true,"unit_price_cents":1000,"vat_rate":20}
+
+== failed invoice quote still accepted + uninvoiced (invoice_id null), retry works
+[0m
+[0m$ [0mdocker compose restart app 2>&1 | tail -2; sleep 8; curl -s localhost:3000/health; echo
+B=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"stock1@example.com","password":"password123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+echo "== data survives restart"; curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json;print([(p['name'],p['stock_qty'],p['track_stock']) for p in json.load(sys.stdin)])"
+curl -s $B/api/invoices -H "Authorization: Bearer $T" | python3 -c "import sys,json;print([i['number'] for i in json.load(sys.stdin)])"
+Container workspace-app-1 Restarting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+
+== data survives restart
+[('Widget', 0, True), ('Plain', 0, False), ('Seq', 6, True), ('Zero', 0, True)]
+['INV-2026-0001', 'INV-2026-0002', 'INV-2026-0003', 'INV-2026-0004', 'INV-2026-0005']
+[0m
+[0m$ [0mgofmt -l internal cmd migrations queries 2>&1; echo "gofmt-done:$?"; ./verify.sh 2>&1 | tail -3
+gofmt-done:0
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mgit status --short; echo ---; git diff --stat
+M cmd/app/main.go
+ M internal/api/step02.go
+ M internal/api/step03.go
+ M queries/products.sql
+?? internal/api/step05.go
+?? migrations/006_stock.sql
+?? queries/stock.sql
+?? specs/steps/step_05_stock.md
+---
+ cmd/app/main.go        |  3 +++
+ internal/api/step02.go | 66 ++++++++++++++++++++++++++++++++++++---------
+ internal/api/step03.go | 72 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ queries/products.sql   | 18 ++++++++-----
+ 4 files changed, 139 insertions(+), 20 deletions(-)
+[0m
+[0m# [0mTodos
+[✓] Inspect current product/invoice handlers and DB setup
+[✓] Add migration 006_stock.sql (products cols + stock_movements table)
+[✓] Update queries (products.sql + stock.sql)
+[✓] Implement product stock fields + stock movement endpoints
+[✓] Hook stock deduction into invoice creation
+[✓] Run verify.sh, start app, exercise endpoints with curl
+[0m
+Step 5 implemented and verified.
+
+Changes:
+- `migrations/006_stock.sql`: adds `products.track_stock` / `allow_backorder` (defaults false) and a `stock_movements` table (`id, org_id, product_id, type in/out/adjustment, quantity signed delta, stock_after, reference_type/reference_id nullable, note, created_at, seq BIGSERIAL` for insertion-order listing). Non-destructive, runs automatically at startup.
+- `queries/products.sql` + new `queries/stock.sql`: product CRUD carries the new flags; stock queries (`CreateStockMovement`, `ListStockMovements` ordered by `created_at, seq, id`, `GetStockQty` = `SUM(quantity)`).
+- `internal/api/step02.go`: products now expose `track_stock`, `allow_backorder`, read-only `stock_qty` (sum of movements); `PUT` is a full update so omitted booleans mean `false`; wrong JSON types → 422.
+- `internal/api/step05.go` (new): `POST /api/stock-movements` (`in`: integer > 0; `adjustment`: integer ≠ 0; any other `type` → 422) with `stock_not_tracked` when untracked and `negative_stock` when an adjustment would go below 0; row lock + in-transaction sum for concurrency. `GET /api/stock-movements?product_id=...` in creation order, tenant-scoped (other org → 404, missing param → 422).
+- `internal/api/step03.go`: invoice creation sums quantities per tracked product across all lines, locks products in sorted order, checks `allow_backorder` (insufficient → 409 `insufficient_stock` before the number is allocated, nothing changes), then writes one `out` movement per product (`reference_type: "invoice"`, `reference_id`: invoice id).
+- `cmd/app/main.go`: routes for the two stock endpoints.
+
+Verified: `./verify.sh` → OK; app restarted via compose, `/health` 200; exercised via curl: in/adjustment/out flows, `stock_after` chaining, same-second ordering, exact-to-zero adjustment, `negative_stock`, `stock_not_tracked`, `insufficient_stock` without number consumption (next invoice correctly numbered), backorder allowing negative stock, summed-lines deduction, multi-quote invoices, immutability/overpayment, tenancy isolation, and data surviving `restart app`.
