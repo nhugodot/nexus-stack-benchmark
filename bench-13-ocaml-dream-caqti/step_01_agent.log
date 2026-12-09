@@ -1,0 +1,3700 @@
+[0m
+> build · deepseek/deepseek-v4.1-flash-1017
+[0m
+[0m$ [0mcat AGENTS.md; echo "=====CONTRACT====="; cat specs/CONTRACT.md; echo "=====STEP1====="; cat specs/steps/step_01_socle.md
+# Stack : OCaml 5 + Dream + Caqti + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Dream), `DATABASE_URL` pointe sur Postgres. Aucun runner de migrations n'est fourni : c'est à toi de l'écrire (étape 1).
+
+## Conventions
+- Point d'entrée `bin/main.ml` (`Dream.run`, `Dream.router`). `/health` existe déjà. Découpe en modules (`bin/*.ml`) dès que le fichier grossit.
+- Base de données : Caqti (`caqti-lwt`, driver `caqti-driver-postgresql`) ; pool partagé via `Dream.sql_pool` ou un pool Caqti créé au démarrage. Requêtes typées avec `Caqti_request` / `Caqti_type` (API Caqti 2.x).
+- Migrations : fichiers `priv/migrations/NNN_nom.sql` appliqués dans l'ordre, une fois, au démarrage, enregistrés dans une table `schema_migrations`. Jamais destructives. Copie `priv/` dans l'image si le Dockerfile ne le fait pas déjà (le `COPY . .` le fait).
+- JSON : `yojson` (+ `ppx_yojson_conv` déjà installé ; ne pas combiner avec `ppx_deriving_yojson`, conflit). Les erreurs respectent le contrat (400/401/403/404/409/422).
+- Authentification Bearer : en-tête `Authorization`, table de jetons en base. Hachage de mot de passe : ajoute une bibliothèque (ex. `opam install` via le Dockerfile) ou implémente un hachage salé avec `digestif`/`mirage-crypto`.
+- Pages /login et /register avec les `data-testid` du contrat : HTML rendu côté serveur (Dream fournit `Dream.html`, `Dream_html` n'est pas installé).
+- Montants en centimes (entiers). Numérotation sans trou : transaction + `SELECT ... FOR UPDATE` sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : `Lwt.async` + file en base ; reprise après redémarrage à ta charge.
+
+## Commandes
+- `./verify.sh` : `dune build` dans le build Docker (profil dev : avertissements = erreurs). Code 0 = propre.
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Dépendances : ajoute-les à `bin/dune` (`libraries`) **et** à la ligne `opam install --no-depexts` du `Dockerfile` (sinon le build échoue). Les paquets système (client Postgres, openssl…) sont déjà installés via `apk`.
+
+## Pièges
+- Pas d'OCaml en local : tout passe par le build Docker (long la première fois : compilation des dépendances opam, puis en cache).
+- APIs Dream et Caqti : lis les sources/`.mli` dans `~/.opam/5.2/lib/<paquet>/` dans l'image si une signature t'est inconnue.
+=====CONTRACT=====
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+=====STEP1=====
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+[0m
+[0m$ [0mls -la; echo "---"; find . -path ./.git -prune -o -type f -print | sort; echo "---steps---"; ls -la specs/steps/
+total 52
+drwxrwxrwx 5 runner runner 4096 Dec  9 15:37 .
+drwxr-xr-x 5 runner runner 4096 Dec  9 15:37 ..
+-rw-rw-rw- 1 runner runner   18 Dec  9 15:36 .dockerignore
+drwxrwxrwx 7 runner runner 4096 Dec  9 15:37 .git
+-rw-rw-rw- 1 runner runner   17 Dec  9 15:36 .gitignore
+-rw-rw-rw- 1 runner runner 2396 Dec  9 15:36 AGENTS.md
+-rw-rw-rw- 1 runner runner  698 Dec  9 15:36 Dockerfile
+-rw-rw-rw- 1 runner runner   40 Dec  9 15:36 README.md
+drwxrwxrwx 2 runner runner 4096 Dec  9 15:36 bin
+-rw-rw-rw- 1 runner runner  686 Dec  9 15:36 docker-compose.yml
+-rw-rw-rw- 1 runner runner   16 Dec  9 15:36 dune-project
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:37 specs
+-rwxrwxrwx 1 runner runner  255 Dec  9 15:36 verify.sh
+---
+./.dockerignore
+./.gitignore
+./AGENTS.md
+./Dockerfile
+./README.md
+./bin/dune
+./bin/main.ml
+./docker-compose.yml
+./dune-project
+./specs/CONTRACT.md
+./specs/steps/step_01_socle.md
+./verify.sh
+---steps---
+total 12
+drwxrwxrwx 2 runner runner 4096 Dec  9 15:37 .
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:37 ..
+-rw-rw-rw- 1 runner runner 1702 Dec  9 15:36 step_01_socle.md
+[0m
+[0m$ [0mcat Dockerfile; echo "===dune==="; cat bin/dune; echo "===main==="; cat bin/main.ml; echo "===compose==="; cat docker-compose.yml; echo "===verify==="; cat verify.sh; echo "===dune-project==="; cat dune-project; echo "===dockerignore==="; cat .dockerignore; cat .gitignore; cat README.md
+FROM ocaml/opam:alpine-ocaml-5.2
+USER root
+RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
+USER opam
+WORKDIR /home/opam/app
+# dependency layer: the usual web/DB libraries, cached across steps
+RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx
+COPY --chown=opam:opam . .
+# static checks in the build (verify): dune build, dev profile = strict warnings
+RUN opam exec -- dune build 2>&1
+EXPOSE 3000
+ENV PORT=3000
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; exec opam exec -- dune exec --display=quiet bin/main.exe"]
+===dune===
+(executable
+ (name main)
+ (libraries dream caqti caqti-lwt caqti-driver-postgresql yojson)
+ (preprocess
+  (pps lwt_ppx ppx_yojson_conv)))
+===main===
+let () =
+  Dream.run ~interface:"0.0.0.0" ~port:3000
+  @@ Dream.logger
+  @@ Dream.router
+       [ Dream.get "/health" (fun _ -> Dream.json {|{"status":"ok"}|}) ]
+===compose===
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+===verify===
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# dune build (warnings are errors in the dev profile) runs in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+===dune-project===
+(lang dune 3.0)
+===dockerignore===
+_build
+specs
+.git
+_build
+*.install
+# Projet OCaml + Dream
+
+Voir AGENTS.md.
+[0m
+[0m$ [0mgit log --oneline -10; git status
+f38bb6a starter
+On branch master
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	specs/steps/
+
+nothing added to commit but untracked files present (use "git add" to track)
+[0m
+[0m$ [0mdocker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | head -50; echo "---"; docker ps -a --format '{{.Names}} {{.Status}}'
+ghcr.io/github/gh-aw-firewall/squid:latest ccc189ace632
+ghcr.io/github/gh-aw-firewall/agent:latest fef2443688fc
+ghcr.io/github/gh-aw-firewall/api-proxy:latest 3293e5813a4e
+ghcr.io/github/gh-aw-mcpg:latest 3f6567e6db31
+ghcr.io/dependabot/dependabot-updater-core:latest b2d988a0d270
+ghcr.io/github/github-mcp-server:latest f8ee4dedc7d5
+---
+[0m
+[0m$ [0mcurl -s -m 10 -o /tmp/caqti_lwt.mli https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti-lwt/caqti_lwt.mli && wc -l /tmp/caqti_lwt.mli && head -80 /tmp/caqti_lwt.mli || echo "NO NETWORK"
+0 /tmp/caqti_lwt.mli
+404: Not Found
+[0m
+[0m$ [0mcurl -s -m 10 -o /tmp/caqti.mli https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/caqti.mli && wc -l /tmp/caqti.mli || echo "NO NETWORK"
+0 /tmp/caqti.mli
+[0m
+[0m$ [0mfor p in caqti-lwt.mli src/caqti-lwt.mli lib/caqti-lwt.mli src/caqti_lwt.mli; do echo "== $p"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/$p" | head -5; done
+== caqti-lwt.mli
+404: Not Found== src/caqti-lwt.mli
+404: Not Found== lib/caqti-lwt.mli
+404: Not Found== src/caqti_lwt.mli
+404: Not Found
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/master?recursive=1" | grep -o '"path": *"[^"]*caqti[_-]lwt[^"]*"' | head -20
+"path": "caqti-lwt.opam"
+"path": "caqti-lwt"
+"path": "caqti-lwt/lib-unix"
+"path": "caqti-lwt/lib-unix/caqti_lwt_unix.ml"
+"path": "caqti-lwt/lib-unix/caqti_lwt_unix.mli"
+"path": "caqti-lwt/lib-unix/dune"
+"path": "caqti-lwt/lib-unix/system.ml"
+"path": "caqti-lwt/lib-unix/system.mli"
+"path": "caqti-lwt/lib-unix/system_unix.ml"
+"path": "caqti-lwt/lib"
+"path": "caqti-lwt/lib/caqti_lwt.ml"
+"path": "caqti-lwt/lib/caqti_lwt.mli"
+"path": "caqti-lwt/lib/dune"
+"path": "caqti-lwt/test-unix"
+"path": "caqti-lwt/test-unix/dune"
+"path": "caqti-lwt/test-unix/main.ml"
+"path": "caqti-lwt/test-unix/test_pool_lwt.ml"
+"path": "caqti-lwt/testlib-unix"
+"path": "caqti-lwt/testlib-unix/dune"
+"path": "caqti-lwt/testlib-unix/testlib_lwt_unix.ml"
+[0m
+[0m✗ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti-lwt/lib/caqti_lwt.mli -o /tmp/caqti_lwt.mli; wc -l /tmp/caqti_lwt.mli; cat /tmp/caqti_lwt.mli failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/master?recursive=1" | grep -o '"path": *"[^"]*\(caqti_type\|caqti_request\|caqti.ml\|caqti.mli\)[^"]*"' | head -30
+"path": "caqti-type-calendar/lib/caqti_type_calendar.ml"
+"path": "caqti-type-calendar/lib/caqti_type_calendar.mli"
+"path": "caqti/lib-classic/caqti_request.ml"
+"path": "caqti/lib-classic/caqti_request.mli"
+"path": "caqti/lib-classic/caqti_type.ml"
+"path": "caqti/lib-classic/caqti_type.mli"
+"path": "caqti/lib-classic/caqti_type_sig.ml"
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti-lwt/lib/caqti_lwt.mli
+(* Copyright (C) 2022--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Prerequisities for connecting to databases using Lwt
+
+    This module contains most of the prerequisite types and modules.  Functions
+    to establish database connections are provided by the [caqti-lwt.unix] and
+    [caqti-mirage] libraries.  Pool instances are also found there due to
+    additional OS dependencies. *)
+
+(* A custom stream implementation instantiated for Lwt.  This is similar to
+ * {!Lwt_seq}, except with error handling. *)
+module Stream : Caqti.Stream.S with type 'a fiber := 'a Lwt.t
+
+(* This should ideally be {!Lwt_switch}, but we need a way to cancel cleanup
+ * jobs in order to avoid a memory leaks for long-lived pools. *)
+module Switch : Caqti.Switch.S with type 'a fiber := 'a Lwt.t
+
+(**/**)
+(* For private use by caqti-lwt.unix and caqti-mirage. *)
+module System_core : sig
+  include Caqti_platform.System_sig.CORE
+    with type 'a Fiber.t = 'a Lwt.t
+     and module Stream = Stream
+     and type Switch.t = Switch.t
+     and type stdenv := unit
+end
+(**/**)
+
+module type CONNECTION = Caqti.Connection.S
+  with type 'a fiber := 'a Lwt.t
+   and type ('a, 'e) stream := ('a, 'e) Stream.t
+
+type connection = (module CONNECTION)
+
+val or_fail : ('a, [< Caqti.Error.t]) result -> 'a Lwt.t
+(** Converts an error to an Lwt future failed with a {!Caqti.Error.Exn}
+    exception holding the error. *)
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib-classic/caqti_type.mli
+(* Copyright (C) 2017--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Type descriptors for fields and tuples. *)
+
+[@@@alert "-caqti_private"]
+open Caqti.Template
+
+exception Reject of string
+
+type ('a, 'b) eq = ('a, 'b) Caqti.Shims.Type.eq = Equal : ('a, 'a) eq
+
+(** {2 Primitive Field Types}
+
+    The following is normally only needed for drivers and to define new field
+    types.  Everything needed for common usage is covered in {!row_types}. *)
+
+(** Facilities for extending and using primitive field types. *)
+module Field : sig
+  type 'a t = 'a Field_type.t =
+    | Bool : bool t
+    | Int : int t
+    | Int16 : int t
+    | Int32 : int32 t
+    | Int64 : int64 t
+    | Float : float t
+    | String : string t
+    | Octets : string t
+    | Pdate : Ptime.t t
+    | Ptime : Ptime.t t
+    | Ptime_span : Ptime.span t
+    | Enum : string -> string t
+
+  val unify : 'a t -> 'b t -> ('a, 'b) eq option
+
+  val equal_value : 'a t -> 'a -> 'a -> bool
+
+  val to_string : 'a t -> string
+
+  val pp : Format.formatter -> 'a t -> unit
+
+  val pp_value : Format.formatter -> 'a t * 'a -> unit
+end
+
+(** {2:row_types Row Types} *)
+
+type 'a t = 'a Row_type.t
+(** Type descriptor for row types. *)
+
+type ('a, 'i) product =
+  | Proj_end : ('a, 'a) product
+  | Proj : 'b t * ('a -> 'b) * ('a, 'i) product -> ('a, 'b -> 'i) product
+(** Type descriptor for building cartesian products of row types. *)
+
+(** {!t} with existentially wrapped static type. *)
+
+type any = Any : 'a t -> any
+
+val unify : 'a t -> 'b t -> ('a, 'b) eq option
+(** If [t1] and [t2] are the same row type representations, then [unify t1 t2]
+    is the witness of the unification of their static type parameters, otherwise
+    it is [None]. *)
+
+val equal_value : 'a t -> 'a -> 'a -> bool
+(** [equal_value t] is the equality predicate for values of row type [t]. *)
+
+val length : 'a t -> int
+(** [length t] is the number of fields used to represent [t]. *)
+
+val pp : Format.formatter -> 'a t -> unit
+(** [pp ppf t] prints a human presentation of [t] on [ppf]. *)
+
+val pp_any : Format.formatter -> any -> unit
+(** [pp_any ppf t] prints a human presentation of [t] on [ppf]. *)
+
+val pp_value : Format.formatter -> 'a t * 'a -> unit
+(** [pp_value ppf (t, v)] prints a human representation of [v] given the type
+    descriptor [t]. This function is meant for debugging; the output is neither
+    guaranteed to be consistent across releases nor to contain a complete record
+    of the data. *)
+
+val show : 'a t -> string
+(** [show t] is a human presentation of [t]. *)
+
+val field : 'a Field.t -> 'a t
+(** [field ft] is a row of a single field of type [ft]. This function can be
+    used when adding new field types; use the below functions otherwise. *)
+
+module Std : Caqti_type_sig.Std
+  with type 'a t := 'a t and type ('a, 'i) product := ('a, 'i) product
+(** Standard type descriptors provided as a submodule for easy inclusion. *)
+
+include Caqti_type_sig.Std
+  with type 'a t := 'a t and type ('a, 'i) product := ('a, 'i) product
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib-classic/caqti_type_sig.ml | grep -n "val tup\|val product\|val option\|val list\|val custom\|val const\|val unit" 
+121:  val product : 'i -> ('a, 'i) product -> 'a t
+153:  val custom :
+161:  val option : 'a t -> 'a option t
+185:  val unit : unit t
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/master?recursive=1" | grep -o '"path": *"[^"]*\(connection_sig\|caqti_connection\|caqti_request\)[^"]*"'
+"path": "caqti/lib-classic/caqti_connection_sig.ml"
+"path": "caqti/lib-classic/caqti_request.ml"
+"path": "caqti/lib-classic/caqti_request.mli"
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib-classic/caqti_type_sig.ml | sed -n '80,220p'
+time zone] is stored as UTC without time zone, taking up no more space
+          then [timestamp].  The PostgreSQL [timestamp] type is problematic
+          since how conversions work and the manual indicate that it is meant to
+          be a local time, and since database columns of this type stores the
+          value without conversion to UTC, it becomes prone to time zone
+          changes.  To mitigate the issue, Caqti sets the time zone of sessions
+          to UTC.
+
+        - Sqlite3 does not have a dedicated type for absolute time.  The date
+          and time is sent as strings expressed at the UTC time zone using same
+          format that the SQLite {{:https://sqlite.org/lang_datefunc.html}
+          datetime} function and [CURRENT_TIMESTAMP] return, except for an
+          additional three decimals to achive millisecond precision.
+
+          It might seem better to use standard RFC3339 format, since it is
+          accepted by the SQLite functions, but that would misorder some time
+          values if mixed with the results of these functions, even just the "Z"
+          suffix would misorder values with different precision.
+
+      Date and time values which comes from the database without time zone are
+      interpreted as UTC. This is not necessarily correct, and it is highly
+      recommended to use SQL types which are transmitted with time zone
+      information, even if this is UTC. *)
+
+  val ptime_span : Ptime.span t
+  (** A period of time. If the database lacks a dedicated representation, the
+      integer number of seconds is used. *)
+
+  val enum :
+    encode: ('a -> string) ->
+    decode: (string -> ('a, string) result) ->
+    string -> 'a t
+  (** [enum ~encode ~decode name] creates an enum type which on the SQL side is
+      named [name], with cases which are converted with [encode] and [decode]
+      functions. This is implemented in terms of the {!Caqti_type.Field.Enum}
+      field type. *)
+
+
+  (** {3 Composite Types} *)
+
+  type ('a, 'i) product
+  val product : 'i -> ('a, 'i) product -> 'a t
+  val proj : 'b t -> ('a -> 'b) -> ('a, 'i) product -> ('a, 'b -> 'i) product
+  val proj_end : ('a, 'a) product
+  (** Given a set of projection functions [p1 : t -> t1], ..., [pN : t -> tN]
+      and a function [intro : t1 -> ... -> tN -> t] to reconstruct values of [t]
+      from the projections,
+      {[
+        product intro
+          @@ proj t1 p1
+          @@ ...
+          @@ proj tN pN
+          @@ proj_end
+      ]}
+      defines a Caqti type for [t], which on the database side will be
+      represented by a consecutive list of fields corresponding to the types
+      [t1], ..., [tN], each of which may be represented by multiple fields.
+      That is, [intro [project1 x] ...  [projectN x]] is equivalent to [x]
+      according to an enforced or effective abstraction of [t] deemed adequate
+      for the application logic.
+
+      [intro] may raise {!Caqti_type.Reject} to indicate that a value cannot be
+      constructed from the given arguments.
+      Projection operators may also raise this exception to indicate that an
+      object cannot be represented in the database, e.g. due to an overflow.
+
+      The above only states that [intro] is a left (pseudo-)inverse of the
+      projections, which is what matters for a faithful representation of OCaml
+      values.
+      The opposite (projection functions being the left inverse of [intro]) may
+      be relevant if the application needs preserve the database representation
+      when updating objects. *)
+
+  val custom :
+    encode: ('a -> ('b, string) result) ->
+    decode: ('b -> ('a, string) result) ->
+    'b t -> 'a t
+  (** [custom ~encode ~decode rep] creates a custom type represented by [rep],
+      where [encode] is used to encode parameters into [rep] and [decode] is
+      used to decode result rows from [rep]. *)
+
+  val option : 'a t -> 'a option t
+  (** [option t] turns a set of fields encoded as [t] into a correspending set
+      of nullable fields.  The encoder will encode [None] as into a tuple of
+      [NULL] values and the decoder will return [None] if all fields are [NULL].
+
+      If the type [t] itself is [option t'] for some [t'], or contains nested
+      tuples and options such that all field types are nested under an option
+      type, then it would have been possible to decode an all-[NULL] segment of
+      a row as [Some x] where [x] is a corresponding tuple-option-tree
+      terminating in [None] values.  The above paragraph resolves this ambiguity
+      since it implies that the outermost option possible will be decoded as
+      [None]. *)
+
+  val redacted : 'a t -> 'a t
+  (** [redacted t] is the same type as [t] but sealed as potentially containing
+      sensitive information to be redacted from pretty-printers and logs. *)
+
+
+  (** {3 Tuple Types}
+
+      As a common case of composite types, constructors for tuples up to 12
+      components are predefined here.  Higher tuples can be created with
+      {!val-product}. *)
+
+  val unit : unit t
+  (** A type holding no fields. This is used to pass no parameters and as the
+      result for queries which does not return any rows. It can also be nested
+      in tuples, in which case it will not contribute to the total number of
+      fields. *)
+
+  val t2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+  (** Creates a pair type. *)
+
+  val t3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+  (** Creates a 3-tuple type. *)
+
+  val t4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+  (** Creates a 4-tuple type. *)
+
+  val t5 :
+    'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> 'a5 t ->
+    ('a1 * 'a2 * 'a3 * 'a4 * 'a5) t
+  (** Creates a 5-tuple type. *)
+
+  val t6 :
+    'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> 'a5 t -> 'a6 t ->
+    ('a1 * 'a2 * 'a3 * 'a4 * 'a5 * 'a6) t
+  (** Creates a 6-tuple type. *)
+
+  val t7 :
+    'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> 'a5 t -> 'a6 t -> 'a7 t ->
+    ('a1 * 'a2 * 'a3 * 'a4 * 'a5 * 'a6 * 'a7) t
+  (** Creates a 7-tuple type. *)
+
+  val t8 :
+    'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> 'a5 t -> 'a6 t -> 'a7 t -> 'a8 t ->
+    ('a1 * 'a2 * 'a3 * 'a4 * 'a5 * 'a6 * 'a7 * 'a8) t
+  (** Creates a 8-tuple type. *)
+
+  val t9 :
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib-classic/caqti_connection_sig.ml | sed -n '1,260p'
+(* Copyright (C) 2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+module type S = Caqti.Connection.S
+[0m
+[0m$ [0mcurl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib-classic/caqti_type_sig.ml | grep -n "val tup" | head; echo "---connection S---"; curl -s -m 10 https://raw.githubusercontent.com/paurkedal/ocaml-caqti/master/caqti/lib/caqti_connection_sig.ml | sed -n '1,240p'
+---connection S---
+404: Not Found
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/tags?per_page=20" | grep '"name"'
+"name": "v3.1.0",
+    "name": "v3.0.1",
+    "name": "v3.0.0",
+    "name": "v2.3.2",
+    "name": "v2.3.1",
+    "name": "v2.3.0",
+    "name": "v2.2.4",
+    "name": "v2.2.3",
+    "name": "v2.2.2",
+    "name": "v2.2.1",
+    "name": "v2.2.0",
+    "name": "v2.1.2",
+    "name": "v2.1.1",
+    "name": "v2.1.0",
+    "name": "v2.0.1",
+    "name": "v2.0.0",
+    "name": "v1.9.1",
+    "name": "v1.9.0",
+    "name": "v1.8.0",
+    "name": "v1.7.0",
+[0m
+[0m$ [0mfor tag in v2.3.2 v2.1.2 v3.1.0; do echo "=== $tag ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti/lib-classic/caqti_type_sig.ml" | grep -n "val t2 \|val tup2\|val t3 \|val tup3\|val t5 \|val tup5\|val product" | head; done
+=== v2.3.2 ===
+=== v2.1.2 ===
+=== v3.1.0 ===
+121:  val product : 'i -> ('a, 'i) product -> 'a t
+191:  val t2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+194:  val t3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+200:  val t5 :
+[0m
+[0m$ [0mfor tag in v2.3.2 v3.1.0; do echo "=== $tag connection ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti/lib-classic/caqti_connection_sig.ml" | sed -n '1,220p'; done
+=== v2.3.2 connection ===
+404: Not Found=== v3.1.0 connection ===
+(* Copyright (C) 2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+module type S = Caqti.Connection.S
+[0m
+[0m$ [0mfor tag in v2.3.2 v3.1.0; do echo "=== $tag opam ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti.opam" | grep -E "version|ocaml|depends" | head -30; done
+=== v2.3.2 opam ===
+opam-version: "2.0"
+homepage: "https://github.com/paurkedal/ocaml-caqti/"
+doc: "https://paurkedal.github.io/ocaml-caqti/index.html"
+bug-reports: "https://github.com/paurkedal/ocaml-caqti/issues"
+depends: [
+  "ocaml" {>= "4.08.0"}
+dev-repo: "git+https://github.com/paurkedal/ocaml-caqti.git"
+=== v3.1.0 opam ===
+opam-version: "2.0"
+homepage: "https://github.com/paurkedal/ocaml-caqti/"
+doc: "https://paurkedal.github.io/ocaml-caqti/index.html"
+bug-reports: "https://github.com/paurkedal/ocaml-caqti/issues"
+depends: [
+  "ocaml" {>= "4.11.0"}
+dev-repo: "git+https://github.com/paurkedal/ocaml-caqti.git"
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/v2.3.2?recursive=1" | grep -o '"path": *"[^"]*\(type_sig\|connection_sig\|caqti_lwt.mli\|caqti_request.mli\)[^"]*"' | head -30
+"path": "caqti-lwt/lib/caqti_lwt.mli"
+"path": "caqti/lib/caqti_connection_sig.ml"
+"path": "caqti/lib/caqti_request.mli"
+"path": "caqti/lib/caqti_type_sig.ml"
+[0m
+[0m$ [0mecho "=== LWT ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti-lwt/lib/caqti_lwt.mli"; echo "=== UNIX ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti-lwt/lib-unix/caqti_lwt_unix.mli"
+=== LWT ===
+(* Copyright (C) 2022--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Prerequisities for connecting to databases using Lwt
+
+    This module contains most of the prerequisite types and modules.  Functions
+    to establish database connections are provided by the [caqti-lwt.unix] and
+    [caqti-mirage] libraries.  Pool instances are also found there due to
+    additional OS dependencies. *)
+
+(* A custom stream implementation instantiated for Lwt.  This is similar to
+ * {!Lwt_seq}, except with error handling. *)
+module Stream : Caqti.Stream.S with type 'a fiber := 'a Lwt.t
+
+(* This should ideally be {!Lwt_switch}, but we need a way to cancel cleanup
+ * jobs in order to avoid a memory leaks for long-lived pools. *)
+module Switch : Caqti.Switch.S with type 'a fiber := 'a Lwt.t
+
+(**/**)
+(* For private use by caqti-lwt.unix and caqti-mirage. *)
+module System_core : sig
+  include Caqti_platform.System_sig.CORE
+    with type 'a Fiber.t = 'a Lwt.t
+     and module Stream = Stream
+     and type Switch.t = Switch.t
+     and type stdenv := unit
+end
+(**/**)
+
+module type CONNECTION = Caqti.Connection.S
+  with type 'a fiber := 'a Lwt.t
+   and type ('a, 'e) stream := ('a, 'e) Stream.t
+
+type connection = (module CONNECTION)
+
+val or_fail : ('a, [< Caqti.Error.t]) result -> 'a Lwt.t
+(** Converts an error to an Lwt future failed with a {!Caqti.Error.Exn}
+    exception holding the error. *)
+=== UNIX ===
+(* Copyright (C) 2014--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Connecting on Unix-like platforms using Lwt
+
+    This module contains functions for connecting to databases using the
+    lwt.unix library, providing support for all drivers.
+
+    See also {!Caqti_lwt} for basic Lwt support. *)
+
+(**/**) (* for test_pool_lwt.ml *)
+module System = System
+(**/**)
+
+module Pool : Caqti.Pool.S with type 'a fiber := 'a Lwt.t
+
+include Caqti.Connect.S
+  with type 'a fiber := 'a Lwt.t
+   and type ('a, 'e) stream := ('a, 'e) Caqti_lwt.Stream.t
+   and type ('a, 'e) pool := ('a, 'e) Pool.t
+   and type connection := Caqti_lwt.connection
+   and type 'a with_switch := ?sw: Caqti_lwt.Switch.t -> 'a
+   and type 'a with_stdenv := 'a
+[0m
+[0m$ [0mecho "=== CONN SIG ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/caqti_connection_sig.ml" | sed -n '1,260p'
+=== CONN SIG ===
+404: Not Found
+[0m
+[0m$ [0mfor f in caqti-lwt/lib/dune caqti-lwt/lib-unix/dune; do echo "=== $f"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/$f"; done; echo "=== pool sig ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/caqti_pool_sig.ml" | sed -n '1,160p'
+=== caqti-lwt/lib/dune
+(library
+ (name caqti_lwt)
+ (public_name caqti-lwt)
+ (libraries logs.lwt lwt caqti.platform))
+=== caqti-lwt/lib-unix/dune
+(library
+  (name caqti_lwt_unix)
+  (public_name caqti-lwt.unix)
+  (libraries
+    caqti caqti-lwt caqti.platform caqti.platform.unix
+    domain-name ipaddr
+    logs logs.lwt lwt lwt.unix
+    mtime mtime.clock.os))
+=== pool sig ===
+404: Not Found
+[0m
+[0m$ [0mecho "=== connect sig ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/caqti_connect_sig.ml" | sed -n '1,260p'; echo "=== connection sig path ==="; curl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/v3.1.0?recursive=1" | grep -o '"path": *"[^"]*connection[^"]*"'
+=== connect sig ===
+404: Not Found=== connection sig path ===
+"path": "caqti/lib-classic/caqti_connection_sig.ml"
+"path": "caqti/lib-platform/connection_utils.ml"
+"path": "caqti/lib-platform/connection_utils.mli"
+"path": "caqti/lib/connection.ml"
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/v3.1.0?recursive=1" | grep -o '"path": *"caqti/lib[^"]*"' | head -80
+"path": "caqti/lib-blocking"
+"path": "caqti/lib-blocking/caqti_blocking.ml"
+"path": "caqti/lib-blocking/caqti_blocking.mli"
+"path": "caqti/lib-blocking/dune"
+"path": "caqti/lib-classic"
+"path": "caqti/lib-classic/caqti_connect_config.ml"
+"path": "caqti/lib-classic/caqti_connect_sig.ml"
+"path": "caqti/lib-classic/caqti_connection_sig.ml"
+"path": "caqti/lib-classic/caqti_driver_info.ml"
+"path": "caqti/lib-classic/caqti_driver_info.mli"
+"path": "caqti/lib-classic/caqti_error.ml"
+"path": "caqti/lib-classic/caqti_mult.ml"
+"path": "caqti/lib-classic/caqti_pool_config.ml"
+"path": "caqti/lib-classic/caqti_pool_sig.ml"
+"path": "caqti/lib-classic/caqti_query.ml"
+"path": "caqti/lib-classic/caqti_query.mli"
+"path": "caqti/lib-classic/caqti_query_fmt.ml"
+"path": "caqti/lib-classic/caqti_query_fmt.mli"
+"path": "caqti/lib-classic/caqti_request.ml"
+"path": "caqti/lib-classic/caqti_request.mli"
+"path": "caqti/lib-classic/caqti_response_sig.ml"
+"path": "caqti/lib-classic/caqti_stream_sig.ml"
+"path": "caqti/lib-classic/caqti_switch_sig.ml"
+"path": "caqti/lib-classic/caqti_type.ml"
+"path": "caqti/lib-classic/caqti_type.mli"
+"path": "caqti/lib-classic/caqti_type_sig.ml"
+"path": "caqti/lib-classic/dune"
+"path": "caqti/lib-platform-unix"
+"path": "caqti/lib-platform-unix/driver_loader.ml"
+"path": "caqti/lib-platform-unix/driver_loader.mli"
+"path": "caqti/lib-platform-unix/dune"
+"path": "caqti/lib-platform-unix/system_sig.ml"
+"path": "caqti/lib-platform"
+"path": "caqti/lib-platform/connection_utils.ml"
+"path": "caqti/lib-platform/connection_utils.mli"
+"path": "caqti/lib-platform/connector.ml"
+"path": "caqti/lib-platform/connector.mli"
+"path": "caqti/lib-platform/conv.ml"
+"path": "caqti/lib-platform/conv.mli"
+"path": "caqti/lib-platform/driver_loader.ml"
+"path": "caqti/lib-platform/driver_loader.mli"
+"path": "caqti/lib-platform/dune"
+"path": "caqti/lib-platform/fiber_utils.ml"
+"path": "caqti/lib-platform/fiber_utils.mli"
+"path": "caqti/lib-platform/heap.ml"
+"path": "caqti/lib-platform/heap.mli"
+"path": "caqti/lib-platform/list_ext.ml"
+"path": "caqti/lib-platform/list_ext.mli"
+"path": "caqti/lib-platform/logging.ml"
+"path": "caqti/lib-platform/logging.mli"
+"path": "caqti/lib-platform/pool.ml"
+"path": "caqti/lib-platform/pool.mli"
+"path": "caqti/lib-platform/request_cache.ml"
+"path": "caqti/lib-platform/request_cache.mli"
+"path": "caqti/lib-platform/request_utils.ml"
+"path": "caqti/lib-platform/request_utils.mli"
+"path": "caqti/lib-platform/stream.ml"
+"path": "caqti/lib-platform/stream.mli"
+"path": "caqti/lib-platform/switch.ml"
+"path": "caqti/lib-platform/switch.mli"
+"path": "caqti/lib-platform/system_sig.ml"
+"path": "caqti/lib-plugin"
+"path": "caqti/lib-plugin/caqti_plugin.ml"
+"path": "caqti/lib-plugin/caqti_plugin.mli"
+"path": "caqti/lib-plugin/dune"
+"path": "caqti/lib"
+"path": "caqti/lib/connect.ml"
+"path": "caqti/lib/connect.mli"
+"path": "caqti/lib/connection.ml"
+"path": "caqti/lib/dune"
+"path": "caqti/lib/error.ml"
+"path": "caqti/lib/error.mli"
+"path": "caqti/lib/pool.ml"
+"path": "caqti/lib/pool.mli"
+"path": "caqti/lib/private__driver_info.ml"
+"path": "caqti/lib/private__driver_info.mli"
+"path": "caqti/lib/response.ml"
+"path": "caqti/lib/shims"
+"path": "caqti/lib/shims/dune"
+"path": "caqti/lib/shims/lru_mt.4.12.ml"
+[0m
+[0m$ [0mecho "=== v2.3.2 lwt mli ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti-lwt/lib/caqti_lwt.mli" | grep -n "connect_pool\|type connection\|module Pool\|module CONNECTION\|val connect"; echo "=== v2.3.2 lwt-unix ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti-lwt/lib-unix/caqti_lwt_unix.mli" | sed -n '1,160p'
+=== v2.3.2 lwt mli ===
+48:type connection = (module CONNECTION)
+=== v2.3.2 lwt-unix ===
+(* Copyright (C) 2014--2023  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Connecting on Unix-like platforms using Lwt
+
+    This module contains functions for connecting to databases using the
+    lwt.unix library, providing support for all drivers.
+
+    See also {!Caqti_lwt} for basic Lwt support. *)
+
+(**/**) (* for test_pool_lwt.ml *)
+module System = System
+(**/**)
+
+module Pool : Caqti_pool_sig.S with type 'a fiber := 'a Lwt.t
+
+include Caqti_connect_sig.S
+  with type 'a fiber := 'a Lwt.t
+   and type ('a, 'e) stream := ('a, 'e) Caqti_lwt.Stream.t
+   and type ('a, 'e) pool := ('a, 'e) Pool.t
+   and type connection := Caqti_lwt.connection
+   and type 'a with_switch := ?sw: Caqti_lwt.Switch.t -> 'a
+   and type 'a with_stdenv := 'a
+[0m
+[0m$ [0mecho "=== v2.3.2 type sig ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_type_sig.ml" | grep -n "val tup\|val t2 \|val product\|val option"; echo "=== v3 connect ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/connect.mli" | sed -n '1,200p'
+=== v2.3.2 type sig ===
+121:  val product : 'i -> ('a, 'i) product -> 'a t
+161:  val option : 'a t -> 'a option t
+191:  val t2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+246:  val tup2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+248:  val tup3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+250:  val tup4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+=== v3 connect ===
+(* Copyright (C) 2017--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Configuration and signature for establishing database connections.
+    The signature is implemented by system-dependent libraries. *)
+
+module Config : sig
+  type _ key
+
+  type t
+
+  (** {2 Construction and Lookup} *)
+
+  val default : t
+  (** The configuration with all keys set to their default values. *)
+
+  val get : 'a key -> t -> 'a
+  (** [get key cfg] is the value associated with [key] in [cfg], which may be a
+      default value if the key has not been explicitly {!set} or if it has been
+      {!reset}. *)
+
+  val set : 'a key -> 'a -> t -> t
+  (** [set key value cfg] associates [key] with [value] in [cfg]. *)
+
+  val reset : 'a key -> t -> t
+  (** [reset key cfg] associates [key] with its default value in [cfg]. *)
+
+  (** {2 Configuration Keys} *)
+
+  val tweaks_version : (int * int) key
+  (** Declares compatibility with {{!tweaks} database tweaks} introduced up to
+      the given version of Caqti.  Defaults to a conservative value. *)
+
+  val dynamic_prepare_capacity : int key
+  (** The maximum number of dynamic queries to keep in the prepare-cache. *)
+
+  val enable_query_annotations : bool key
+  (** Whether to add source annotations as comments in generated SQL code. *)
+
+  (**/**) (* for internal use *)
+  val create_key : string -> 'a -> 'a key
+  val mem_name : string -> t -> bool
+end
+
+module type S = sig
+
+  type +'a fiber
+  (** The type of an effectful computation of a value of type ['a]. *)
+
+  type +'a with_switch
+  (** Adds a switch argument to the type if relevant for the platform. *)
+
+  type +'a with_stdenv
+  (** Adds environment argument(s) to the type if relevant for the platform. *)
+
+  type (+'a, +'e) stream
+  (** A stream implementation. *)
+
+  type ('a, +'e) pool
+  (** A pool implementation for the current concurrency library. *)
+
+  type connection
+  (** Shortcut for the connection module when passed as a value. *)
+
+  val connect :
+    ?subst: (Template.Dialect.t -> Template.Query.subst) ->
+    ?env: (Private__driver_info.t -> string -> Template.Query.t) ->
+    ?config: Config.t ->
+    (Uri.t -> (connection, [> Error.load_or_connect]) result fiber)
+    with_stdenv with_switch
+  (** [connect uri] locates and loads a driver which can handle [uri], passes
+      [uri] to the driver, which establish a connection and returns a
+      first-class module implementing {!Caqti.Connection.S}.
+
+      [connect uri] connects to the database at [uri] and returns a first class
+      module implementing {!Caqti.Connection.S} for the given database
+      system.  In case of preemptive threading, the connection must only be used
+      from the thread where it was created.
+
+      The correct driver for the database system is inferred from the schema of
+      [uri]; see the respective drivers for the supported schemas and related
+      URI syntax.  A driver can either be linked in to the application or, where
+      supported, dynamically linked using the [caqti-dynload] package or the
+      [caqti.plugin] library.
+
+      @param subst
+        Alternative to [env] when using the new experimental API.
+
+      @param env
+        If provided, this function will do a final expansion of environment
+        variables which occurs in the query templates of the requests executed
+        on the connection.
+
+      @param config
+        Configuration parameters related to the interaction with the
+        database. *)
+
+  val with_connection :
+    ?subst: (Template.Dialect.t -> Template.Query.subst) ->
+    ?env: (Private__driver_info.t -> string -> Template.Query.t) ->
+    ?config: Config.t ->
+    (Uri.t ->
+     (connection ->
+      ('a, [> Error.load_or_connect] as 'e) result fiber) ->
+     ('a, 'e) result fiber)
+    with_stdenv
+  (** [with_connection uri f] calls {!connect} on [uri]. If {!connect} evaluates
+      to [Ok connection], [with_connection] passes the connection to [f]. Once
+      [f] either evaluates to a [result], or raises an exception,
+      [with_connection] closes the database connection.
+
+      @param subst Passed to {!connect}.
+      @param env Passed to {!connect}.
+      @param config Passed to {!connect}. *)
+
+  val connect_pool :
+    ?pool_config: Pool.Config.t ->
+    ?post_connect: (connection -> (unit, 'connect_error) result fiber) ->
+    ?subst: (Template.Dialect.t -> Template.Query.subst) ->
+    ?env: (Private__driver_info.t -> string -> Template.Query.t) ->
+    ?config: Config.t ->
+    (Uri.t ->
+     ((connection, [> Error.connect] as 'connect_error) pool,
+      [> Error.load]) result)
+    with_stdenv with_switch
+  (** [connect_pool uri] is a pool of database connections constructed by
+      [connect uri].
+
+      Do not use pooling for connections to volatile resources like
+      [sqlite3::memory:] and beware of temporary tables or other objects which
+      may not be shared across connections to the same URI.
+
+      If you use preemptive threading, note that the connection pool must only
+      be used from the thread where it was created. Use thread local storage to
+      create a separate pool per thread if necessary.
+
+      @param pool_config
+        Provides tuning parameters for the pool.  The default is the result of a
+        fresh call of {!Caqti.Pool.Config.default_from_env}.
+
+      @param post_connect
+        A task to run after establishing a new connection and before the
+        connection becomes available to the application.  This function can be
+        used to customize to the database session.
+
+      @param config
+        Passed to {!connect} when creating new connections.
+
+      @param subst
+        Passed to {!connect} when creating new connections.
+
+      @param env
+        Passed to {!connect} when creating new connections. *)
+end
+[0m
+[0m$ [0mecho "=== v2 pool ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_pool_sig.ml" | sed -n '1,180p'; echo "=== v3 pool ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/pool.mli" | sed -n '1,180p'
+=== v2 pool ===
+(* Copyright (C) 2017--2023  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Resource pool signature. *)
+
+module type S = sig
+
+  type +'a fiber
+
+  type ('a, +'e) t
+
+  val size : ('a, 'e) t -> int
+  (** [size pool] is the current number of open resources in [pool]. *)
+
+  val use :
+    ?priority: float ->
+    ('a -> ('b, 'e) result fiber) -> ('a, 'e) t -> ('b, 'e) result fiber
+  (** [use f pool] calls [f] on a resource drawn from [pool], handing back the
+      resource to the pool when [f] exits.
+
+      @param priority
+        Requests for the resource are handled in decreasing order of priority.
+        The default priority is [0.0]. *)
+
+  val drain : ('a, 'e) t -> unit fiber
+  (** [drain pool] closes all resources in [pool]. The pool is still usable, as
+      new resources will be created on demand. *)
+
+end
+=== v3 pool ===
+(* Copyright (C) 2023--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Configuration and signature for resource pools.
+    The signature is implemented by system-dependent libraries. *)
+
+module Config : sig
+
+  type _ key
+  type t
+
+  (** {2 Construction and Generic Operations} *)
+
+  val create :
+    ?max_size: int ->
+    ?max_idle_size: int ->
+    ?max_idle_age: Mtime.Span.t option ->
+    ?max_use_count: int option ->
+    unit -> t
+  (** Creates a configuration for the implementation of {!Caqti.Pool.S}.
+      The main arguments populate the configuration with the corresponding
+      settings, which are explaind in {!cpck}. *)
+
+  val default : t
+  (** The configuration object with no setting, which gives the built-in
+      defaults.
+      Alternatively, use {!default_from_env} for a configuration based on
+      environment variables. *)
+
+  val default_from_env : unit -> t
+  (** [default_from_env ()] is a configuration constructed from environment
+      variables of the form [CAQTI_POOL_<suffix>], with the upper-cased names of
+      the configuration keys substituted for [<suffix>]. *)
+
+  val merge_left : t -> t -> t
+  (** [merge_left cL cR] is the configuration [cL] with missing settings
+      populated by the corresponding present settings from [cR]. *)
+
+  val get : 'a key -> t -> 'a option
+  (** [get key config] is the value of [key] in [config] or [None] if unset. *)
+
+  val set : 'a key -> 'a -> t -> t
+  (** [set key value config] is [config] with [key] set to [value] regardless of
+      any previous mapping. *)
+
+  val unset : 'a key -> t -> t
+  (** [unset key config] is [config] without its mapping for [key] if any. *)
+
+
+  (** {2:cpck Configuration Keys} *)
+
+  val max_size : int key
+  (** The maximum number of open connections associated with the pool.
+      When this limit is hit, an attempt to use the pool will block until a
+      connection becomes available.
+      The value must be at least one.
+      If the selected driver does not support concurrent connections, the value
+      [1] is assumed. *)
+
+  val max_idle_size : int key
+  (** The maximum number of idle connections to put into the pool for reuse.
+      Must be between [0] and {!max_size}.
+      If you set this, you must also ensure {!max_size} is set so that the
+      combination is valid.
+      Defaults to {!max_size}.
+      For drivers which does not support concurrent connections, the value will
+      clipped to a maximum of [1]. *)
+
+  val max_idle_age : Mtime.Span.t option key
+  (** The maximum age of idle connections before they are scheduled to be
+      disconnected and removed from the pool, or [None] for no limit.
+      Where possible, a timer will be used to trigger the cleanup.
+      For the [caqti.blocking] library, the cleanup will only be done
+      opportunistically when the pool is used. *)
+
+  val max_use_count : int option key
+  (** The maximum number of times a pooled connection is reused, or [None] for
+      no limit.
+      The default is currently 100, but may be changed in the future based on
+      real-world experience.
+      The reason this setting was introduced is that we have seen state being
+      retained on the server side. *)
+
+end
+
+module type S = sig
+
+  type +'a fiber
+
+  type ('a, +'e) t
+
+  val size : ('a, 'e) t -> int
+  (** [size pool] is the current number of open resources in [pool]. *)
+
+  val use :
+    ?priority: float ->
+    ('a -> ('b, 'e) result fiber) -> ('a, 'e) t -> ('b, 'e) result fiber
+  (** [use f pool] calls [f] on a resource drawn from [pool], handing back the
+      resource to the pool when [f] exits.
+      The result returned by [f] is not used by Caqti, but allows flattening
+      errors into a single polymorphic variant type.
+
+      @param priority
+        Requests for the resource are handled in decreasing order of priority.
+        The default priority is [0.0]. *)
+
+  val drain : ('a, 'e) t -> unit fiber
+  (** [drain pool] closes all resources in [pool] once they become {e idle}.
+      The pool is still usable, as new resources will be created on demand.
+      Resources are not closed while they are in use. *)
+
+end
+[0m
+[0m$ [0mecho "=== v2 connection sig ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_connection_sig.ml" | sed -n '1,260p'
+=== v2 connection sig ===
+(* Copyright (C) 2017--2025  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Signature of connection handles.
+
+    The main signature {!S} of this module represents a database connection
+    handle.  This is obtained by {{!Caqti_connect_sig} connection functions}
+    implemented in the subpackages [caqti-async], [caqti-eio], [caqti-lwt], and
+    [caqti-mirage].
+
+    While values of {!Caqti_request.t} hold SQL code to be sent to the database,
+    connection handles defined here provide the means to execute them with
+    actual parameters on an RDBMS.  So, there is a separation between
+    preparation and execution.  This is motivated by the common support for
+    prepared queries in database client libraries, and by the desire to keep the
+    possibly deeply nested data-processing code uncluttered by strings of SQL
+    code.  For this separation to be reasonably safe, the request declares the
+    types of parameters and result, and these type declarations are placed right
+    next to the SQL code, so that we can rely on OCaml's powers of refactoring
+    large code bases safely.
+
+    The result type of {!Caqti_request.t} only describes how to decode {e
+    individual rows}, leaving the decision of how to process multiple rows to
+    the execution interface.  Therefore, for each request constructor from
+    {!Caqti_request.Infix}, there are one or more matching retrieval functions
+    in the present signature. *)
+
+type driver_connection = ..
+(** This type is only to be extended by drivers. *)
+
+(** Essential connection signature implemented by drivers. *)
+module type Base = sig
+  type +'a fiber
+  type (+'a, +'err) stream
+
+  (** {2 Query} *)
+
+  module Response : Caqti_response_sig.S
+    with type 'a fiber := 'a fiber
+     and type ('a, 'err) stream := ('a, 'err) stream
+
+  val call :
+    f: (('b, 'm) Response.t -> ('c, 'e) result fiber) ->
+    ('a, 'b, 'm) Caqti_request.t -> 'a ->
+    ('c, [> Caqti_error.call] as 'e) result fiber
+  (** [call ~f request params] executes [request] with parameters [params]
+      invoking [f] to process the result; except the driver may postpone the
+      request until [f] attempts to retrieve the result.
+
+      One of the {{!Response.result_retrieval} result retrieval}
+      functions must be called exactly once before [f] returns a non-error
+      result.  If a result retrieval function is not called, it is unspecified
+      whether the database query has been issued.
+
+      The argument of [f] is only valid during the call to [f], and must not be
+      returned or operated on by other threads. *)
+
+  val set_statement_timeout :
+    float option -> (unit, [> Caqti_error.call]) result fiber
+  (** Set or clear the timeout after which a running SQL statement will be
+      terminated if supported by the driver.
+      This is currently supported for MariaDB (using [max_statement_time]) and
+      PostgreSQL (using [statement_timeout]) and has no effect for SQLite3. *)
+
+
+  (** {2 Transactions} *)
+
+  val start : unit -> (unit, [> Caqti_error.transact]) result fiber
+  (** Starts a transaction if supported by the underlying database, otherwise
+      does nothing. *)
+
+  val commit : unit -> (unit, [> Caqti_error.transact]) result fiber
+  (** Commits the current transaction if supported by the underlying database,
+      otherwise does nothing. *)
+
+  val rollback : unit -> (unit, [> Caqti_error.transact]) result fiber
+  (** Rolls back a transaction if supported by the underlying database,
+      otherwise does nothing. *)
+
+
+  (** {2 Disconnection and Reuse} *)
+
+  val deallocate :
+    ('a, 'b, 'm) Caqti_request.t -> (unit, [> Caqti_error.call]) result fiber
+  (** [deallocate req] deallocates the prepared query for [req] if it was
+      allocated. The request must not be oneshot. *)
+
+  val disconnect : unit -> unit fiber
+  (** Calling [disconnect ()] closes the connection to the database and frees
+      up related resources. *)
+
+  val validate : unit -> bool fiber
+  (** For internal use by pool implementations.  Tries to ensure the validity of
+      the connection and must return [false] if unsuccessful. *)
+
+  val check : (bool -> unit) -> unit
+  (** For internal use by pool implementations.  Called after a connection has
+      been used.  [check f] must call [f ()] exactly once with an argument
+      indicating whether to keep the connection in the pool or discard it. *)
+
+end
+
+module type Convenience = sig
+  type +'a fiber
+
+  (** {2 Retrieval Convenience}
+
+      Each of these shortcuts combine [call] with the correspondingly named
+      retrieval function from {!Caqti_response_sig.S}. *)
+
+  val exec :
+    ('a, unit, [< `Zero]) Caqti_request.t -> 'a ->
+    (unit, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [exec req x] performs [req] with parameters [x] and checks that no rows
+      are returned.
+      See also {!Caqti_response_sig.S.exec}. *)
+
+  val exec_with_affected_count :
+    ('a, unit, [< `Zero]) Caqti_request.t -> 'a ->
+    (int, [> Caqti_error.call_or_retrieve | `Unsupported]) result fiber
+  (** [exec_with_affected_count req x] performs [req] with parameters [x],
+      checks that no rows are returned, and returns the number of affected rows.
+
+      See also {!Caqti_response_sig.S.exec} and
+      {!Caqti_response_sig.S.affected_count}. *)
+
+  val find :
+    ('a, 'b, [< `One]) Caqti_request.t -> 'a ->
+    ('b, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [find req x] performs [req] with parameters [x], checks that a single row
+      is retured, and returns it.
+
+      See also {!Caqti_response_sig.S.find}. *)
+
+  val find_opt :
+    ('a, 'b, [< `Zero | `One]) Caqti_request.t -> 'a ->
+    ('b option, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [find_opt req x] performs [req] with parameters [x] and returns either
+      [None] if no rows are returned or [Some y] if a single now [y] is returned
+      and fails otherwise.
+
+      See also {!Caqti_response_sig.S.find_opt}. *)
+
+  val fold :
+    ('a, 'b, [< `Zero | `One | `Many]) Caqti_request.t ->
+    ('b -> 'c -> 'c) ->
+    'a -> 'c -> ('c, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [fold req f x acc] performs [req] with parameters [x] and passes [acc]
+      through the composition of [f y] across the result rows [y] in the order
+      of retrieval.
+
+      See also {!Caqti_response_sig.S.fold}. *)
+
+  val fold_s :
+    ('a, 'b, [< `Zero | `One | `Many]) Caqti_request.t ->
+    ('b -> 'c -> ('c, 'e) result fiber) ->
+    'a -> 'c -> ('c, [> Caqti_error.call_or_retrieve] as 'e) result fiber
+  (** [fold_s req f x acc] performs [req] with parameters [x] and passes [acc]
+      through the monadic composition of [f y] across the returned rows [y] in
+      the order of retrieval.
+
+      Please be aware of possible deadlocks when using resources from the
+      callback.  In particular, if the same connection pool is invoked as the
+      one used to obtain the current connection, it will deadlock if the pool
+      has just run out of connections.  An alternative is to collect the rows
+      first e.g. with {!fold} and do the nested queries after exiting.
+
+      See also {!Caqti_response_sig.S.fold_s}. *)
+
+  val iter_s :
+    ('a, 'b, [< `Zero | `One | `Many]) Caqti_request.t ->
+    ('b -> (unit, 'e) result fiber) ->
+    'a -> (unit, [> Caqti_error.call_or_retrieve] as 'e) result fiber
+  (** [iter_s req f x] performs [req] with parameters [x] and sequences calls to
+      [f y] for each result row [y] in the order of retrieval.
+
+      Please see the warning in {!fold_s} about resource usage in the callback.
+
+      See also {!Caqti_response_sig.S.iter_s}. *)
+
+  val collect_list :
+    ('a, 'b, [< `Zero | `One | `Many]) Caqti_request.t -> 'a ->
+    ('b list, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [collect_list request x] performs a [req] with parameters [x] and returns
+      a list of rows in order of retrieval.  The accumulation is tail recursive
+      but slightly less efficient than {!rev_collect_list}. *)
+
+  val rev_collect_list :
+    ('a, 'b, [< `Zero | `One | `Many]) Caqti_request.t -> 'a ->
+    ('b list, [> Caqti_error.call_or_retrieve]) result fiber
+  (** [rev_collect_list request x] performs [request] with parameters [x] and
+      returns a list of rows in the reverse order of retrieval.  The
+      accumulation is tail recursive and slighly more efficient than
+      {!collect_list}. *)
+
+
+  (** {2 Transactions} *)
+
+  val with_transaction :
+    (unit -> ('a, 'e) result fiber) ->
+    ('a, [> Caqti_error.transact] as 'e) result fiber
+  (** [with_transaction f] wraps [f] in a transaction which is committed iff [f]
+      returns [Ok _]. *)
+end
+
+module type Populate = sig
+  type +'a fiber
+  type (+'a, +'err) stream
+
+  (** {2 Insertion} *)
+
+  val populate :
+    table: string ->
+    columns: string list ->
+    'a Caqti_type.t -> ('a, 'err) stream ->
+    (unit, [> Caqti_error.call_or_retrieve | `Congested of 'err]) result fiber
+  (** [populate table columns row_type seq] inputs the contents of [seq] into
+      the database in whatever manner is most efficient as decided by the
+      driver. *)
+end
+
+(** Full connection signature available to users. *)
+module type S = sig
+
+  val driver_info : Caqti_driver_info.t
+  (** Information about the driver providing this connection module. *)
+
+  val dialect : Caqti_template.Dialect.t
+  (** Information about the SQL dialect and other properties of the server. *)
+
+  val driver_connection : driver_connection option
+  (** The underlying connection object of the driver if available.  The open
+      variant constructor is defined in the driver library.  This is currently
+      only implemented for caqti-driver-sqlite3 for the purpose of defining
+      custom functions. *)
+
+  include Base
+  include Convenience with type 'a fiber := 'a fiber
+  include Populate
+     with type 'a fiber := 'a fiber
+      and type ('a, 'err) stream := ('a, 'err) stream
+end
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_connection_sig.ml" | grep -n "val exec\|val find\|val collect\|val with_transaction\|module type S\|module type Convenience\|val start\|val commit\|val rollback" | head -40; echo "=== request v3 ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_request.mli" | grep -n "val exec\|val find\|val collect\|val create\|val Infix" | head -40; echo "=== type v3 t2/t4/t5 ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_type_sig.ml" | grep -n "val t[0-9]\b\|val tup" | head -30
+18:module type S = Caqti.Connection.S
+=== request v3 ===
+39:val create :
+=== type v3 t2/t4/t5 ===
+191:  val t2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+194:  val t3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+197:  val t4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+200:  val t5 :
+205:  val t6 :
+210:  val t7 :
+215:  val t8 :
+220:  val t9 :
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_request.mli" | sed -n '1,240p'
+(* Copyright (C) 2017--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Request specification.
+
+    A Caqti request is a function to generate a query string from information
+    about the driver, along with type descriptors to encode parameters and
+    decode rows returned from the same query.  Requests are passed to
+    {!Caqti_connection_sig.S.call} or one of its shortcut methods provided by a
+    database connection handle.
+
+    The request often represent a prepared query, in which case it is static and
+    can be defined directly in a module scope.  However, an optional [oneshot]
+    parameter may be passed to indicate a dynamically generated query. *)
+
+(** {2 Primitives} *)
+
+type ('a, 'b, +'m) t = ('a, 'b, 'm) Caqti.Template.Request.t
+(** A request specification embedding a query generator, parameter encoder, and
+    row decoder.
+    - ['a] is the type of the expected parameter bundle.
+    - ['b] is the type of a returned row.
+    - ['m] is the possible multiplicities of returned rows. *)
+
+val create :
+  ?oneshot: bool ->
+  'a Caqti_type.t -> 'b Caqti_type.t -> 'm Caqti_mult.t ->
+  (Caqti_driver_info.t -> Caqti_query.t) -> ('a, 'b, 'm) t
+(** [create arg_type row_type row_mult f] is a request which takes parameters of
+    type [arg_type], returns rows of type [row_type] with multiplicity
+    [row_mult], and which sends query strings generated from the query [f di],
+    where [di] is the {!Caqti_driver_info.t} of the target driver.  The driver
+    is responsible for turning parameter references into a form accepted by the
+    database, while other differences must be handled by [f].
+
+    @param oneshot
+      Disables caching of a prepared statements on connections for this query.
+
+        - If false (the default), the statement is prepared and a handle is
+          permanently attached to the connection object right before the first
+          time it is executed.
+
+        - If true, everything allocated in order to execute the statement is
+          released after use.
+
+      In other words, the default is suitable for queries which are bound to
+      static modules.  Conversely, you should pass [~oneshot:true] if the query
+      is dynamically generated, whether it is within a function or a dynamic
+      module, since there will otherwise be a memory leak associated with
+      long-lived connections.  You might as well also pass [~oneshot:true] if
+      you know that the query will only executed at most once (or a very few
+      times) on each connection. *)
+
+val param_type : ('a, _, _) t -> 'a Caqti_type.t
+(** [param_type req] is the type of parameter bundles expected by [req]. *)
+
+val row_type : (_, 'b, _) t -> 'b Caqti_type.t
+(** [row_type req] is the type of rows returned by [req]. *)
+
+val row_mult : (_, _, 'm) t -> 'm Caqti_mult.t
+(** [row_mult req] indicates how many rows [req] may return.  This is asserted
+    when constructing the query. *)
+
+val query : ('a, 'b, 'm) t -> Caqti_driver_info.t -> Caqti_query.t
+(** [query req] is the function which generates the query of this request
+    possibly tailored for the given driver. *)
+
+
+(** {2 Convenience Interface} *)
+
+module Infix : sig
+  (** The following operators provides a more visually appealing way of
+      expressing requests.  They are implemented in terms of {!create} and
+      {!Caqti_query.of_string_exn}, meaning the the query string arguments
+      accepts {{!query_template} The Syntax of Query Templates}.
+
+      The [?oneshot] argument defaults to [false], so when not constructing
+      one-shot queries, the full application [(pt -->! rt) f] can be written
+      [pt -->! rt @@ f], which motivates the {!(@:-)} and {!(@@:-)} shortcuts.
+
+      In the simplest case you can use this module directly together with
+      {!Caqti_type}:
+      {[
+        let bounds_upto_req =
+          let open Caqti_type.Std in
+          let open Caqti_request.Infix in
+          tup2 int32 float -->! option (tup2 float float) @:-
+          "SELECT min(y), max(y) FROM samples WHERE series_id = ? AND x < ?"
+      ]}
+      For more complex applications it may be convenient to provide a custom
+      module, to avoid the double open and to customize the operators, e.g.
+      {[
+        module Caqtireq = struct
+          include Caqti_type.Std
+          include Caqti_type_calendar (* if needed, link caqti-type-calendar *)
+          include Caqti_request.Infix
+
+          (* Any additional types. *)
+          let password = redacted string
+          let uri =
+            custom ~encode:(fun x -> Ok (Uri.to_string x))
+                   ~decode:(fun s -> Ok (Uri.of_string s)) string
+
+          (* Optionally define a custom environment providing two schema names.
+           * The references should only be assigned at startup. *)
+          let myapp_schema = ref "myapp"
+          let mylib_schema = ref "mylib"
+          let env = function
+           | "" -> Caqti_query.L !myapp_schema
+           | "mylib" -> Caqti_query.L !mylib_schema
+           | _ -> raise Not_found
+
+          (* Since we have a custom environment, override the definitions of the
+           * following operators to perform the substitution. *)
+          let (@:-) t qs =
+            let q = Caqti_query.expand env (Caqti_query.of_string_exn qs) in
+            t (fun _ -> q)
+          let (@@:-) t qsf =
+            t (fun driver_info ->
+              let qs = qsf (Caqti_driver_info.dialect_tag driver_info) in
+              Caqti_query.expand env (Caqti_query.of_string_exn qs))
+        end
+      ]}
+      If you don't like using global references, or you need to work with
+      different enviroments for different connections, you should instead pass
+      the environment function when connecting to the database.  We can now
+      simplify and schema-qualify the previous request,
+      {[
+        let bounds_upto_req =
+          let open Caqtireq in
+          tup2 int32 float -->! option (tup2 float float) @:-
+          "SELECT min(y), max(y) FROM $.samples WHERE series_id = ? AND x < ?"
+      ]}
+      {!section:indep} also provides alternative arrow operators for this common
+      case, which allows using short-from local open,
+      {[
+        let bounds_upto_req =
+          Caqtireq.(tup2 int32 float ->! option (tup2 float float))
+          "SELECT min(y), max(y) FROM $.samples WHERE series_id = ? AND x < ?"
+      ]}
+   *)
+
+  (** {2:indep Constructors for Driver-Independent Requests} *)
+
+  val ( ->. ) :
+    'a Caqti_type.t -> unit Caqti_type.t ->
+    ?oneshot: bool -> string -> ('a, unit, [`Zero]) t
+  (** [(pt ->. Caqti_type.unit) ?oneshot s] is the request which sends the
+      query string [s], encodes parameters according to [pt], and expects no
+      result rows. See {!create} for the meaning of [oneshot]. *)
+
+  val ( ->! ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> string -> ('a, 'b, [`One]) t
+  (** [(pt ->! rt) ?oneshot s] is the request which sends the query string [s],
+      encodes parameters according to [pt], and decodes a single result row
+      according to [rt]. See {!create} for the meaning of [oneshot]. *)
+
+  val ( ->? ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> string -> ('a, 'b, [`Zero | `One]) t
+  (** [(pt ->? rt) ?oneshot s] is the request which sends the query string [s],
+      encodes parameters according to [pt], and decodes zero or one result row
+      according to [rt]. See {!create} for the meaning of [oneshot]. *)
+
+  val ( ->* ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> string -> ('a, 'b, [`Zero | `One | `Many]) t
+  (** [(pt ->* rt) ?oneshot s] is the request which sends the query string [s],
+      encodes parameters according to [pt], and decodes any number of result
+      rows according to [rt]. See {!create} for the meaning of [oneshot]. *)
+
+  (** {2 Constructors for Driver-Dependent Requests}
+
+      The below arrow operators takes a function instead of a string as their
+      third argument.  The function receives information about the current
+      driver and returns a {!Caqti_query.t}.  This is the most general way of
+      providing the query string.
+
+      As an alternative to using plain application (or [@@]) for the third
+      positional argument, additional application operators are provided for
+      convenience. *)
+
+  val ( -->. ) :
+    'a Caqti_type.t -> unit Caqti_type.t ->
+    ?oneshot: bool -> (Caqti_driver_info.t -> Caqti_query.t) ->
+    ('a, unit, [`Zero]) t
+  (** [(pt -->. Caqti_type.unit) ?oneshot f] is the request which sends the
+      query string returned by [f], encodes parameters according to [pt], and
+      expects no result rows. See {!create} for the meaning of [oneshot]. *)
+
+  val ( -->! ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> (Caqti_driver_info.t -> Caqti_query.t) ->
+    ('a, 'b, [`One]) t
+  (** [(pt -->! rt) ?oneshot f] is the request which sends the query string
+      returned by [f], encodes parameters according to [pt], and decodes a
+      single result row according to [rt]. See {!create} for the meaning of
+      [oneshot]. *)
+
+  val ( -->? ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> (Caqti_driver_info.t -> Caqti_query.t) ->
+    ('a, 'b, [`Zero | `One]) t
+  (** [(pt -->? rt) ?oneshot f] is the request which sends the query string
+      returned by [f], encodes parameters according to [pt], and decodes zero or
+      one result row according to [rt]. See {!create} for the meaning of
+      [oneshot]. *)
+
+  val ( -->* ) :
+    'a Caqti_type.t -> 'b Caqti_type.t ->
+    ?oneshot: bool -> (Caqti_driver_info.t -> Caqti_query.t) ->
+    ('a, 'b, [`Zero | `One | `Many]) t
+  (** [(pt -->* rt) ?oneshot f] is the request which sends the query string
+      returned by [f], encodes parameters according to [pt], and decodes any
+      number of result rows according to [rt]. See {!create} for the meaning of
+      [oneshot]. *)
+
+  val ( @:- ) :
+    ((Caqti_driver_info.t -> Caqti_query.t) -> ('a, 'b, 'm) t) ->
+    string -> ('a, 'b, 'm) t
+  (** Applies a dialect-independent query string which is parsed with
+      {!Caqti_query.of_string_exn}.  Composition with arrow operators from this
+      section, gives the corresponding operators from {!section:indep}. *)
+
+  val ( @@:- ) :
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/connection.ml" | sed -n '1,260p'
+(* Copyright (C) 2017--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Signature of connection handles.
+
+    The main signature {!S} of this module represents a database connection
+    handle.  This is obtained by {{!Caqti.Connect.S} connection functions}
+    implemented in the subpackages [caqti-async], [caqti-eio], [caqti-lwt], and
+    [caqti-mirage].
+
+    While values of {!Template.Request.t} hold SQL code to be sent to the
+    database, connection handles defined here provide the means to execute them
+    with actual parameters on an RDBMS.
+    So, there is a separation between preparation and execution.
+    This is motivated by the common support for prepared queries in database
+    client libraries, and by the desire to keep the possibly deeply nested
+    data-processing code uncluttered by strings of SQL code.
+    For this separation to be reasonably safe, the request declares the types of
+    parameters and result, and these type declarations are placed right next to
+    the SQL code, so that we can rely on OCaml's powers of refactoring large
+    code bases safely.
+
+    The result type of {!Template.Request.t} only describes how to decode {e
+    individual rows}, leaving the decision of how to process multiple rows to
+    the execution interface.
+    Therefore, for each request constructor from
+    {!Template.Request_type.Infix}, there are one or more matching retrieval
+    functions in the present signature. *)
+
+type driver_connection = ..
+(** This type is only to be extended by drivers. *)
+
+(** Essential connection signature implemented by drivers. *)
+module type Base = sig
+  type +'a fiber
+  type (+'a, +'err) stream
+
+  (** {2 Query} *)
+
+  module Response : Response.S
+    with type 'a fiber := 'a fiber
+     and type ('a, 'err) stream := ('a, 'err) stream
+
+  val call :
+    f: (('b, 'm) Response.t -> ('c, 'e) result fiber) ->
+    ('a, 'b, 'm) Template.Request.t -> 'a ->
+    ('c, [> Error.call] as 'e) result fiber
+  (** [call ~f request params] executes [request] with parameters [params]
+      invoking [f] to process the result; except the driver may postpone the
+      request until [f] attempts to retrieve the result.
+
+      One of the {{!Response.result_retrieval} result retrieval} functions must
+      be called exactly once before [f] returns a non-error result.
+      If a result retrieval function is not called, it is unspecified whether
+      the database query has been issued.
+
+      The argument of [f] is only valid during the call to [f], and must not be
+      returned or operated on by other threads. *)
+
+  val set_statement_timeout :
+    float option -> (unit, [> Error.call]) result fiber
+  (** Set or clear the timeout after which a running SQL statement will be
+      terminated if supported by the driver.
+      This is currently supported for MariaDB (using [max_statement_time]) and
+      PostgreSQL (using [statement_timeout]) and has no effect for SQLite3. *)
+
+
+  (** {2 Transactions} *)
+
+  val start : unit -> (unit, [> Error.transact]) result fiber
+  (** Starts a transaction if supported by the underlying database, otherwise
+      does nothing. *)
+
+  val commit : unit -> (unit, [> Error.transact]) result fiber
+  (** Commits the current transaction if supported by the underlying database,
+      otherwise does nothing. *)
+
+  val rollback : unit -> (unit, [> Error.transact]) result fiber
+  (** Rolls back a transaction if supported by the underlying database,
+      otherwise does nothing. *)
+
+
+  (** {2 Disconnection and Reuse} *)
+
+  val deallocate :
+    ('a, 'b, 'm) Template.Request.t -> (unit, [> Error.call]) result fiber
+  (** [deallocate req] deallocates the prepared query for [req] if it was
+      allocated. The request must not be oneshot. *)
+
+  val disconnect : unit -> unit fiber
+  (** Calling [disconnect ()] closes the connection to the database and frees
+      up related resources. *)
+
+  val validate : unit -> bool fiber
+  (** For internal use by pool implementations.  Tries to ensure the validity of
+      the connection and must return [false] if unsuccessful. *)
+
+  val check : (bool -> unit) -> unit
+  (** For internal use by pool implementations.  Called after a connection has
+      been used.  [check f] must call [f ()] exactly once with an argument
+      indicating whether to keep the connection in the pool or discard it. *)
+
+end
+
+module type Convenience = sig
+  type +'a fiber
+
+  (** {2 Retrieval Convenience}
+
+      Each of these shortcuts combine [call] with the correspondingly named
+      retrieval function from {!Caqti.Response.S}. *)
+
+  val exec :
+    ('a, unit, [< `Zero]) Template.Request.t -> 'a ->
+    (unit, [> Error.call_or_retrieve]) result fiber
+  (** [exec req x] performs [req] with parameters [x] and checks that no rows
+      are returned.
+      See also {!Caqti.Response.S.exec}. *)
+
+  val exec_with_affected_count :
+    ('a, unit, [< `Zero]) Template.Request.t -> 'a ->
+    (int, [> Error.call_or_retrieve | `Unsupported]) result fiber
+  (** [exec_with_affected_count req x] performs [req] with parameters [x],
+      checks that no rows are returned, and returns the number of affected rows.
+
+      See also {!Caqti.Response.S.exec} and
+      {!Caqti.Response.S.affected_count}. *)
+
+  val find :
+    ('a, 'b, [< `One]) Template.Request.t -> 'a ->
+    ('b, [> Error.call_or_retrieve]) result fiber
+  (** [find req x] performs [req] with parameters [x], checks that a single row
+      is retured, and returns it.
+
+      See also {!Caqti.Response.S.find}. *)
+
+  val find_opt :
+    ('a, 'b, [< `Zero | `One]) Template.Request.t -> 'a ->
+    ('b option, [> Error.call_or_retrieve]) result fiber
+  (** [find_opt req x] performs [req] with parameters [x] and returns either
+      [None] if no rows are returned or [Some y] if a single now [y] is returned
+      and fails otherwise.
+
+      See also {!Caqti.Response.S.find_opt}. *)
+
+  val fold :
+    ('a, 'b, [< `Zero | `One | `Many]) Template.Request.t ->
+    ('b -> 'c -> 'c) ->
+    'a -> 'c -> ('c, [> Error.call_or_retrieve]) result fiber
+  (** [fold req f x acc] performs [req] with parameters [x] and passes [acc]
+      through the composition of [f y] across the result rows [y] in the order
+      of retrieval.
+
+      See also {!Caqti.Response.S.fold}. *)
+
+  val fold_s :
+    ('a, 'b, [< `Zero | `One | `Many]) Template.Request.t ->
+    ('b -> 'c -> ('c, 'e) result fiber) ->
+    'a -> 'c -> ('c, [> Error.call_or_retrieve] as 'e) result fiber
+  (** [fold_s req f x acc] performs [req] with parameters [x] and passes [acc]
+      through the monadic composition of [f y] across the returned rows [y] in
+      the order of retrieval.
+
+      Please be aware of possible deadlocks when using resources from the
+      callback.  In particular, if the same connection pool is invoked as the
+      one used to obtain the current connection, it will deadlock if the pool
+      has just run out of connections.  An alternative is to collect the rows
+      first e.g. with {!fold} and do the nested queries after exiting.
+
+      See also {!Caqti.Response.S.fold_s}. *)
+
+  val iter_s :
+    ('a, 'b, [< `Zero | `One | `Many]) Template.Request.t ->
+    ('b -> (unit, 'e) result fiber) ->
+    'a -> (unit, [> Error.call_or_retrieve] as 'e) result fiber
+  (** [iter_s req f x] performs [req] with parameters [x] and sequences calls to
+      [f y] for each result row [y] in the order of retrieval.
+
+      Please see the warning in {!fold_s} about resource usage in the callback.
+
+      See also {!Caqti.Response.S.iter_s}. *)
+
+  val collect_list :
+    ('a, 'b, [< `Zero | `One | `Many]) Template.Request.t -> 'a ->
+    ('b list, [> Error.call_or_retrieve]) result fiber
+  (** [collect_list request x] performs a [req] with parameters [x] and returns
+      a list of rows in order of retrieval.  The accumulation is tail recursive
+      but slightly less efficient than {!rev_collect_list}. *)
+
+  val rev_collect_list :
+    ('a, 'b, [< `Zero | `One | `Many]) Template.Request.t -> 'a ->
+    ('b list, [> Error.call_or_retrieve]) result fiber
+  (** [rev_collect_list request x] performs [request] with parameters [x] and
+      returns a list of rows in the reverse order of retrieval.  The
+      accumulation is tail recursive and slighly more efficient than
+      {!collect_list}. *)
+
+
+  (** {2 Transactions} *)
+
+  val with_transaction :
+    (unit -> ('a, 'e) result fiber) ->
+    ('a, [> Error.transact] as 'e) result fiber
+  (** [with_transaction f] wraps [f] in a transaction which is committed iff [f]
+      returns [Ok _]. *)
+end
+
+module type Populate = sig
+  type +'a fiber
+  type (+'a, +'err) stream
+
+  (** {2 Insertion} *)
+
+  val populate :
+    table: string ->
+    columns: string list ->
+    'a Template.Row_type.t -> ('a, 'err) stream ->
+    (unit, [> Error.call_or_retrieve | `Congested of 'err]) result fiber
+  (** [populate table columns row_type seq] inputs the contents of [seq] into
+      the database in whatever manner is most efficient as decided by the
+      driver. *)
+end
+
+(** Full connection signature available to users. *)
+module type S = sig
+
+  val driver_info : Private__driver_info.t [@@deprecated]
+  (** Information about the driver providing this connection module. *)
+
+  val dialect : Template.Dialect.t
+  (** Information about the SQL dialect and other properties of the server. *)
+
+  val driver_connection : driver_connection option
+  (** The underlying connection object of the driver if available.  The open
+      variant constructor is defined in the driver library.  This is currently
+      only implemented for caqti-driver-sqlite3 for the purpose of defining
+      custom functions. *)
+
+  include Base
+  include Convenience with type 'a fiber := 'a fiber
+  include Populate
+     with type 'a fiber := 'a fiber
+      and type ('a, 'err) stream := ('a, 'err) stream
+end
+[0m
+[0m$ [0mfor tag in v2.3.2 v3.1.0; do echo "=== $tag ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti/lib-classic/caqti_type_sig.ml" | grep -n "val t4\|val t5\|val t9\|val tup4\|val tup5" ; done
+=== v2.3.2 ===
+=== v3.1.0 ===
+197:  val t4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+200:  val t5 :
+220:  val t9 :
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib-classic/caqti_type_sig.ml" | sed -n '185,265p'
+(no output)
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_connect_sig.ml" | grep -n "val connect_pool\|val connect :\|with_switch\|with_stdenv\|result" | head -30
+25:  type +'a with_switch
+28:  type +'a with_stdenv
+40:  val connect :
+45:    (Uri.t -> (connection, [> Caqti_error.load_or_connect]) result fiber)
+46:    with_stdenv with_switch
+83:      ('a, [> Caqti_error.load_or_connect] as 'e) result fiber) ->
+84:     ('a, 'e) result fiber)
+85:    with_stdenv
+88:      [f] either evaluates to a [result], or raises an exception,
+98:  val connect_pool :
+100:    ?post_connect: (connection -> (unit, 'connect_error) result fiber) ->
+107:      [> Caqti_error.load]) result)
+108:    with_stdenv with_switch
+121:        Provides tuning parameters for the pool.  The default is the result of a
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/aantron/dream/master/src/dream/dream.mli" | grep -n "val respond\|type status\|val status_of_int\|val status_to_int\|val json\|val html\|val sql\|val body\|val param\|val set_status\|type request\|type response\|val request_target" | head -60
+(no output)
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/aantron/dream/git/trees/master?recursive=1" | grep -o '"path": *"[^"]*dream.mli"' | head -20
+(no output)
+[0m
+[0m$ [0mfor p in src/dream.mli src/dream/dream.mli lib/dream.mli; do echo "== $p"; curl -s -m 10 "https://raw.githubusercontent.com/aantron/dream/main/$p" | head -3; done
+== src/dream.mli
+404: Not Found== src/dream/dream.mli
+404: Not Found== lib/dream.mli
+404: Not Found
+[0m
+[0m$ [0mcurl -s -m 10 -o /dev/null -w '%{http_code}\n' https://raw.githubusercontent.com/aantron/dream/master/README.md; curl -s -m 10 -o /dev/null -w '%{http_code}\n' https://raw.githubusercontent.com/aantron/dream/main/README.md; curl -s -m 10 https://api.github.com/repos/aantron/dream | head -20
+200
+404
+{
+  "message": "Moved Permanently",
+  "url": "https://api.github.com/repositories/345513448",
+  "documentation_url": "https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects"
+}
+[0m
+[0m$ [0mcurl -sL -m 10 https://api.github.com/repositories/345513448 | grep -E '"full_name"|"default_branch"'
+"full_name": "camlworks/dream",
+  "default_branch": "master",
+[0m
+[0m$ [0mcurl -s -m 10 "https://api.github.com/repos/camlworks/dream/git/trees/master?recursive=1" | grep -o '"path": *"[^"]*dream.mli"' | head; 
+"path": "src/dream.mli"
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/master/src/dream.mli" | grep -n "^val respond\|^val json\|^val html\|^type status\|status_of_int\|int_of_status\|^val body\|^val param\|^val sql\|^val set_status\|^val status" | head -80
+296:type status = [
+303:val status_to_string : [< status ] -> string
+309:val status_to_reason : [< status ] -> string option
+313:val status_to_int : [< status ] -> int
+340:val status_codes_equal : [< status ] -> [< status ] -> bool
+440:val respond :
+448:val html :
+462:val json :
+495:val status : response -> status
+498:val set_status : response -> status -> unit
+714:val body : 'a message -> string promise
+722:val body_size_limit : int -> middleware
+748:val body_stream : request -> stream
+1522:val param : request -> string -> string
+1762:val sql_sessions : ?lifetime:float -> middleware
+1918:val sql_pool :
+1929:val sql : request -> (Caqti_lwt.connection -> 'a promise) -> 'a promise
+2427:val html_escape : string -> string
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/master/src/dream.mli" | sed -n '290,345p;435,475p;1900,1945p'
+| redirection
+  | client_error
+  | server_error
+]
+(** Sum of all the status codes declared above. *)
+
+type status = [
+  | standard_status
+  | `Status of int
+]
+(** Status codes, including codes directly represented as integers. See the
+    types above for the full list and references. *)
+
+val status_to_string : [< status ] -> string
+(** Evaluates to a string representation of the given status. For example,
+    [`Not_Found] and [`Status 404] are both converted to ["Not Found"]. Numbers
+    are used for unknown status codes. For example, [`Status 567] is converted
+    to ["567"]. *)
+
+val status_to_reason : [< status ] -> string option
+(** Converts known status codes to their string representations. Evaluates to
+    [None] for unknown status codes. *)
+
+val status_to_int : [< status ] -> int
+(** Evaluates to the numeric value of the given status code. *)
+
+val int_to_status : int -> status
+(** Evaluates to the symbolic representation of the status code with the given
+    number. *)
+
+val is_informational : [< status ] -> bool
+(** Evaluates to [true] if the given status is either from type
+    {!Dream.informational}, or is in the range [`Status 100] — [`Status 199]. *)
+
+val is_successful : [< status ] -> bool
+(** Like {!Dream.is_informational}, but for type {!Dream.successful} and numeric
+    codes [2xx]. *)
+
+val is_redirection : [< status ] -> bool
+(** Like {!Dream.is_informational}, but for type {!Dream.redirection} and
+    numeric codes [3xx]. *)
+
+val is_client_error : [< status ] -> bool
+(** Like {!Dream.is_informational}, but for type {!Dream.client_error} and
+    numeric codes [4xx]. *)
+
+val is_server_error : [< status ] -> bool
+(** Like {!Dream.is_informational}, but for type {!Dream.server_error} and
+    numeric codes [5xx]. *)
+
+val status_codes_equal : [< status ] -> [< status ] -> bool
+(** Compares two status codes, such that equal codes are detected even if one is
+    represented as a number. For example,
+
+    {[
+      Dream.status_codes_equal `Not_Found (`Status 404) = true
+    which will prevent correct interpretation of UTF-8 strings. Either add a
+    [Content-Type:] header using [~headers] or {!Dream.add_header}, or use a
+    wrapper like {!Dream.html}. The modern [Content-Type:] for HTML is
+    [text/html; charset=utf-8]. See {!Dream.text_html}. *)
+
+val respond :
+  ?status:[< status ] ->
+  ?code:int ->
+  ?headers:(string * string) list ->
+    string -> response promise
+(** Same as {!Dream.val-response}, but the new {!type-response} is wrapped in a
+    {!type-promise}. *)
+
+val html :
+  ?status:[< status ] ->
+  ?code:int ->
+  ?headers:(string * string) list ->
+    string -> response promise
+(** Same as {!Dream.respond}, but adds [Content-Type: text/html; charset=utf-8].
+    See {!Dream.text_html}.
+
+    As your Web app develops, consider adding [Content-Security-Policy] headers,
+    as described in example
+    {{:https://github.com/camlworks/dream/tree/master/example/w-content-security-policy#folders-and-files}
+    [w-content-security-policy]}. These headers are completely optional, but
+    they can provide an extra layer of defense for a mature app. *)
+
+val json :
+  ?status:[< status ] ->
+  ?code:int ->
+  ?headers:(string * string) list ->
+    string -> response promise
+(** Same as {!Dream.respond}, but adds [Content-Type: application/json]. See
+    {!Dream.application_json} and example
+    {{:https://github.com/camlworks/dream/tree/master/example/e-json#folders-and-files}
+    [e-json]}. *)
+
+val redirect :
+  ?status:[< redirection ] ->
+  ?code:int ->
+  ?headers:(string * string) list ->
+      [caqti-driver-postgresql]}
+    - {{:https://opam.ocaml.org/packages/caqti-driver-mariadb/}
+      [caqti-driver-mariadb]}
+
+    They are separated because each has its own system library dependencies.
+    Regardless of which you install, usage on the OCaml level is the same. The
+    differences are in SQL syntax, and in external SQL server or file setup. See
+
+    - {{:https://sqlite.org/lang.html} SQLite3, {i SQL As Understood By SQLite}}
+    - {{:https://www.postgresql.org/docs/13/sql.html} PostgreSQL, {i The SQL
+      Language}}
+    - {{:https://mariadb.com/kb/en/sql-statements-structure/} MariaDB, {i SQL
+      Statements & Structure}}
+
+    For an introductory overview of database security, see
+    {{:https://cheatsheetseries.owasp.org/cheatsheets/Database_Security_Cheat_Sheet.html}
+    OWASP {i Database Security Cheat Sheet}}. *)
+
+val sql_pool :
+  ?size:int ->
+  ?post_connect: (Caqti_lwt.connection -> unit promise) ->
+  string ->
+  middleware
+(** Makes an SQL connection pool available to its inner handler. [?size] is the
+    maximum number of concurrent connections that the pool will support. The
+    default value is picked by the driver. Note that for SQLite, [?size] is
+    capped to [1]. [post_connect] is an optional callback, which is called for
+    every new connection that is opened to the database. *)
+
+val sql : request -> (Caqti_lwt.connection -> 'a promise) -> 'a promise
+(** Runs the callback with a connection from the SQL pool. See example
+    {{:https://github.com/camlworks/dream/tree/master/example/h-sql#folders-and-files}
+    [h-sql]}.
+
+    {[
+      let () =
+        Dream.run
+        @@ Dream.sql_pool "sqlite3:db.sqlite"
+        @@ fun request ->
+          Dream.sql request (fun db ->
+            (* ... *) |> Dream.html)
+    ]} *)
+
+
+
+(** {1 Logging}
+[0m
+[0m$ [0mfor tag in v2.3.2 v3.1.0; do echo "=== $tag error ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti/lib-classic/caqti_error.ml" | grep -n "^type t\|^type connect\|^type call\|^type load\|include" | head -40; done
+=== v2.3.2 error ===
+=== v3.1.0 error ===
+1:include Caqti.Error
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/error.mli" | sed -n '1,180p'
+(* Copyright (C) 2017--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+(** Error descriptors. *)
+
+
+(** {2 Error Causes}
+
+    The {!type:cause} type is an incomplete enumeration of consolidated causes
+    of errors between different database systems.  The selection includes the
+    causes which are believed to be useful to handle and excludes causes which
+    are specific to the implementation of a certain database system.
+
+    The causes are classified into subtypes to help matching them collectively.
+    Each subtype has a fall-back case which is used if the database system does
+    not clearly report one of the specific cases.  An condition which is
+    reported as the fall-back case may in a future version be reported as a
+    specific case, possibly adding a new case to the subtype.  Therefore, for
+    backwards compatibility you should match the full subtype rather than the
+    fall-back, e.g.
+    {@ocaml skip[
+      (match Caqti.Error.cause error with
+       | `Unique_violation -> handle_unique_violation ()
+       | #integrity_constraint_violation -> handle_other_constraint_violation ()
+       | _ -> handle_other_error ())
+    ]}
+    This ensures that your code stil compiles when a new case is added to
+    {!integrity_constraint_violation}, and that the error condition receiving
+    mapped to the new case is still handled by the subtype pattern when you link
+    to the new version of Caqti.
+
+    Currently we do not have access to the extended error codes from SQLite3,
+    meaning that all integrity constraint violation conditions will be reported
+    as [`Integrity_constraint_violation__don't_match].
+
+    Since the consolitation of each error condition requires some investitation
+    and testing, the selection made is very conservative.  If you need to handle
+    an error which is currently unlisted, please open an issue or create a pull
+    request.  A pull request should, if possible, include a extension of
+    [test_error_cause.ml] to demonstrate how the error is triggered by the
+    database systems. *)
+
+type integrity_constraint_violation = [
+  | `Restrict_violation
+      (** This is meant to indicate that a deletion or update would cause a
+          foreign key violation, although this may be reported as a
+          [`Foreign_key_violation]. *)
+  | `Not_null_violation
+      (** An insertion or update attempts to assign a [NULL] value to column
+          having a [NOT NULL] constraint. *)
+  | `Foreign_key_violation
+      (** An modification would cause a column to reference a non-existing key.
+          This cause may also be reported for cases which should have been
+          covered by [`Restrict_violation]. *)
+  | `Unique_violation
+      (** An insertion or update would duplicate a key as declared by a [UNIQUE]
+          or [PRIMARY KEY] constraint. *)
+  | `Check_violation
+      (** A requested change would violate a [CHECK] constraint. *)
+  | `Exclusion_violation
+      (** A requested insertion or update would cause an overlap of rows
+          according to an [EXCLUDE] constraint. *)
+  | `Integrity_constraint_violation__don't_match
+      (** An yet unclassified cause; match the full subtype instead. *)
+]
+(** A subtype of {!type:cause} informing about violation of SQL constraints. *)
+
+type insufficient_resources = [
+  | `Disk_full
+      (** The server is out of disk space. *)
+  | `Out_of_memory
+      (** The server is out of memory *)
+  | `Too_many_connections
+      (** The server does not accept establishing more connections. *)
+  | `Configuration_limit_exceeded
+      (** Some unspecific server limit is exceeded. *)
+  | `Insufficient_resources__don't_match
+      (** An yet unclassified cause; match the full subtype instead. *)
+]
+(** A subtype of {!type:cause} informing about insufficient resources on the
+    server side. *)
+
+type cause = [
+  | integrity_constraint_violation
+  | insufficient_resources
+  | `Unspecified__don't_match
+]
+(** The selection of causes of errors which have been mapped. *)
+
+val show_cause : [< cause] -> string
+
+
+(** {2 Messages} *)
+
+type msg = ..
+(** In this type, drivers can stash information about any errors in their own
+    format, which can later be used for pretty-printing and or future
+    operations. Drivers must call {!define_msg} on each constructor added to
+    this type. *)
+
+val define_msg :
+  pp: (Format.formatter -> msg -> unit) ->
+  ?cause: (msg -> cause) ->
+  extension_constructor -> unit
+(** Mandatory registration of pretty-printer for a driver-supplied error
+    descriptor.  *)
+
+val pp_msg : Format.formatter -> msg -> unit
+(** [pp_msg ppf msg] formats [msg] on [ppf]. *)
+
+type msg += Msg : string -> msg
+(** The shape of locally generated messages and messages from drivers without
+    dedicated error type. *)
+
+(**/**)
+val pp_uri : Format.formatter -> Uri.t -> unit
+(** Pretty printer of URIs which omits the password, used by drivers when
+    logging. *)
+(**/**)
+
+(** {2 Messages with Metadata}
+
+    {b Note.} Please consider the fields internal for now, they may still be
+    revised or hidden. *)
+
+type load_error = private {
+  uri: Uri.t;
+  msg: msg;
+}
+type connection_error = private {
+  uri: Uri.t;
+  msg: msg;
+}
+type query_error = private {
+  uri: Uri.t;
+  query: string;
+  msg: msg;
+}
+type coding_error = private {
+  uri: Uri.t;
+  typ: Template.Row_type.any;
+  msg: msg;
+}
+
+
+(** {2 Documented Constructors} *)
+
+
+(** {3 Errors during Driver Loading} *)
+
+val load_rejected : uri: Uri.t -> msg -> [> `Load_rejected of load_error]
+(** [load_rejected ~uri msg] indicates that a driver could not be identified
+    from [uri]. *)
+
+val load_failed : uri: Uri.t -> msg -> [> `Load_failed of load_error]
+(** [load_failed ~uri msg] indicates that a driver for [uri] could not be
+    loaded. *)
+
+
+(** {3 Errors during Connect} *)
+
+val connect_rejected : uri: Uri.t -> msg ->
+  [> `Connect_rejected of connection_error]
+(** [connect_rejected ~uri msg] indicates that the driver rejected the URI. *)
+
+val connect_failed : uri: Uri.t -> msg ->
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/error.mli" | grep -n "^type t\|^type connect\|^type load\|^type call\|^type transact\|include" | head -40; echo "--- v2 ---"; curl -s -m 10 "https://api.github.com/repos/paurkedal/ocaml-caqti/git/trees/v2.3.2?recursive=1" | grep -o '"path": *"[^"]*error[^"]*"'
+24:    of errors between different database systems.  The selection includes the
+53:    request.  A pull request should, if possible, include a extension of
+140:type load_error = private {
+144:type connection_error = private {
+240:type call =
+251:(** Errors which may occur during retrival of result rows.  This includes
+255:type call_or_retrieve = [call | retrieve]
+257:type transact = [call | retrieve] (* TODO: Should be a subset. *)
+259:type load =
+263:type connect =
+268:type load_or_connect = [load | connect]
+273:type t = [load | connect | call | retrieve]
+--- v2 ---
+"path": "caqti/lib/caqti_error.ml"
+"path": "caqti/lib/caqti_error.mli"
+"path": "testsuite/test_error_cause.ml"
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_type_sig.ml" | grep -n "val t[0-9]\|val tup"
+191:  val t2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+194:  val t3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+197:  val t4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+200:  val t5 :
+205:  val t6 :
+210:  val t7 :
+215:  val t8 :
+220:  val t9 :
+226:  val t10 :
+232:  val t11 :
+238:  val t12 :
+246:  val tup2 : 'a1 t -> 'a2 t -> ('a1 * 'a2) t
+248:  val tup3 : 'a1 t -> 'a2 t -> 'a3 t -> ('a1 * 'a2 * 'a3) t
+250:  val tup4 : 'a1 t -> 'a2 t -> 'a3 t -> 'a4 t -> ('a1 * 'a2 * 'a3 * 'a4) t
+[0m
+[0m$ [0mfor tag in v2.3.2 v3.1.0; do echo "=== $tag req funcs ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/$tag/caqti/lib-classic/caqti_request.mli" | grep -n "^val " | head -40; done
+=== v2.3.2 req funcs ===
+=== v3.1.0 req funcs ===
+39:val create :
+68:val param_type : ('a, _, _) t -> 'a Caqti_type.t
+71:val row_type : (_, 'b, _) t -> 'b Caqti_type.t
+74:val row_mult : (_, _, 'm) t -> 'm Caqti_mult.t
+78:val query : ('a, 'b, 'm) t -> Caqti_driver_info.t -> Caqti_query.t
+251:val make_pp :
+266:val pp : Format.formatter -> ('a, 'b, 'm) t -> unit
+270:val make_pp_with_param :
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/error.mli" | grep -n "^val show\|^val pp" | head; echo v2; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_error.mli" | grep -n "^val show\|^val pp\|^type t" | head
+104:val show_cause : [< cause] -> string
+122:val pp_msg : Format.formatter -> msg -> unit
+130:val pp_uri : Format.formatter -> Uri.t -> unit
+279:val pp : Format.formatter -> [< t] -> unit
+282:val show : [< t] -> string
+v2
+104:val show_cause : [< cause] -> string
+122:val pp_msg : Format.formatter -> msg -> unit
+130:val pp_uri : Format.formatter -> Uri.t -> unit
+253:type transact = [call | retrieve] (* TODO: Should be a subset. *)
+269:type t = [load | connect | call | retrieve]
+275:val pp : Format.formatter -> [< t] -> unit
+278:val show : [< t] -> string
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib/dune"; echo "---classic dune---"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/dune"; echo "---root dune---"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/dune"
+(include_subdirs qualified)
+
+(library
+ (name caqti)
+ (public_name caqti)
+ (flags (:standard -alert -caqti_unstable))
+ (library_flags (:standard -linkall))
+ (libraries angstrom bigstringaf logs lru mtime ptime uri))
+
+(mdx
+ (package caqti)
+ (files :standard *.mli)
+ (libraries caqti uri))
+---classic dune---
+(library
+ (name caqti_classic)
+ (public_name caqti.classic)
+ (wrapped false)
+ (flags (:standard -alert -caqti_unstable))
+ (library_flags (:standard -linkall))
+ (libraries angstrom bigstringaf caqti logs mtime ptime uri))
+---root dune---
+404: Not Found
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti/lib/caqti_request.mli" | grep -n "val ( ->\.\|val ( ->!\|val ( ->?\|val ( ->\*\|val create\|module Infix" | head -20; echo "---v2 lwt unix dune---"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti-lwt/lib-unix/dune"; echo "---v2 lwt dune---"; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v2.3.2/caqti-lwt/lib/dune"
+39:val create :
+91:module Infix : sig
+165:  val ( ->. ) :
+172:  val ( ->! ) :
+179:  val ( ->? ) :
+186:  val ( ->* ) :
+---v2 lwt unix dune---
+(library
+  (name caqti_lwt_unix)
+  (public_name caqti-lwt.unix)
+  (libraries
+    caqti caqti-lwt caqti.platform caqti.platform.unix
+    domain-name ipaddr
+    logs logs.lwt lwt lwt.unix
+    mtime mtime.clock.os))
+---v2 lwt dune---
+(library
+ (name caqti_lwt)
+ (public_name caqti-lwt)
+ (libraries logs.lwt lwt caqti.platform))
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/mirage/digestif/main/src/digestif.mli" | grep -n "to_hex\|digest_string\|val digest\b\|module type S" | head -30
+16:module type S = sig
+85:  val digest_string : ?off:int -> ?len:int -> String.t -> t
+181:  val to_hex : t -> string
+182:  (** [to_hex] makes a hex-decimal representation of {!t}. *)
+399:val digest_string : 'k hash -> String.t -> 'k t
+410:val to_hex : 'k hash -> 'k t -> string
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/mirage/digestif/main/src/digestif.mli" | grep -n "module SHA256\|module type S\|module type Hash" | head -20; curl -s -m 10 "https://raw.githubusercontent.com/mirage/digestif/main/src/digestif.mli" | sed -n '1,30p'
+16:module type S = sig
+230:module SHA256 : S
+type bigstring =
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type 'a iter = ('a -> unit) -> unit
+(** A general (inner) iterator. It applies the provided function to a collection
+    of elements. For instance:
+
+    - [let iter_k : 'a -> 'a iter = fun x f -> f x]
+    - [let iter_pair : 'a * 'a -> 'a iter = fun (x, y) -> f x; f y]
+    - [let iter_list : 'a list -> 'a iter = fun l f -> List.iter f l] *)
+
+type 'a compare = 'a -> 'a -> int
+type 'a equal = 'a -> 'a -> bool
+type 'a pp = Format.formatter -> 'a -> unit
+
+module type S = sig
+  val digest_size : int
+  (** Size of hash results, in bytes. *)
+
+  type ctx
+  type hmac
+  type t
+
+  val empty : ctx
+  (** An empty hash context. *)
+
+  val init : unit -> ctx
+  (** Create a new hash state. *)
+
+  val feed_bytes : ctx -> ?off:int -> ?len:int -> Bytes.t -> ctx
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/master/dream.opam" | grep -n "caqti\|ocaml\|version" | head -30
+1:opam-version: "2.0"
+53:  "caqti" {>= "3.0.0"}
+54:  "caqti-lwt" {>= "3.0.0"}
+55:  ("conf-libev" {os != "win32"} | "ocaml" {os = "win32"})
+57:  "dream-httpaf" {= version}
+58:  "dream-pure" {= version}
+75:  "ocaml" {>= "4.13.0"}  # String.starts_with in src/server/site_prefix.ml.
+85:  "caqti-driver-postgresql" {with-test}
+86:  "caqti-driver-sqlite3" {with-test}
+89:  "js_of_ocaml" {with-test}
+90:  "js_of_ocaml-ppx" {with-test}
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/master/dream.opam" | sed -n '1,80p'
+opam-version: "2.0"
+
+synopsis: "Tidy, feature-complete Web framework"
+tags: ["http" "web" "framework" "websocket" "graphql" "server" "http2" "tls"]
+
+description: """
+Dream is a feature-complete Web framework with a simple programming
+model and no boilerplate. It provides only two data types, request and
+response.
+
+Almost everything else is either a built-in OCaml type, or an
+abbreviation for a bare function. For example, a Web app, known in
+Dream as a handler, is just an ordinary function from requests to
+responses. And a middleware is then just a function from handlers to
+handlers.
+
+Within this model, Dream adds:
+
+- Session management with pluggable back ends.
+- A fully composable router.
+- Support for HTTP/1.1, HTTP/2, and HTTPS.
+- WebSockets.
+- GraphQL, including subscriptions and a built-in GraphiQL editor.
+- SQL connection pool helpers.
+- Server-side HTML templates.
+- Automatic secure handling of cookies and forms.
+- Unified, internationalization-friendly error handling.
+- A neat log, and OCaml runtime configuration.
+- Helpers for Web formats, such as Base64url, and a modern cipher.
+
+Because of the simple programming model, everything is optional and
+composable. It is trivially possible to strip Dream down to just a
+bare driver of the various HTTP protocols.
+
+Dream is presented as a single module, whose API is documented on one
+page. In addition, Dream comes with a large number of examples.
+Security topics are introduced throughout, wherever they are
+applicable."""
+
+license: "MIT"
+homepage: "https://github.com/camlworks/dream"
+doc: "https://camlworks.github.io/dream"
+bug-reports: "https://github.com/camlworks/dream/issues"
+dev-repo: "git+https://github.com/camlworks/dream.git"
+
+author: "Anton Bachin <antonbachin@yahoo.com>"
+maintainer: ["Sebastian Willenbrink <sebastian.willenbrink@mailbox.org>" "Yawar Amin <yawar.amin@gmail.com>" "Anton Bachin <antonbachin@yahoo.com>"]
+
+depends: [
+  "base-unix"
+  "bigarray-compat"
+  "camlp-streams"
+  "caqti" {>= "3.0.0"}
+  "caqti-lwt" {>= "3.0.0"}
+  ("conf-libev" {os != "win32"} | "ocaml" {os = "win32"})
+  "digestif" {>= "0.7"}  # to_raw_string.
+  "dream-httpaf" {= version}
+  "dream-pure" {= version}
+  "dune" {>= "3.22.0"}  # cram: setup_scripts, shell
+  "fmt" {>= "0.8.7"}  # `Italic.
+  "graphql_parser"
+  "graphql-lwt"
+  "lambdasoup" {>= "0.6.1"}
+  "lwt"
+  "lwt_ppx" {>= "1.2.2"}
+  "lwt_ssl"
+  "logs" {>= "0.5.0"}
+  "magic-mime"
+  "markup" {>= "1.0.2"}
+  "mirage-ptime" {>= "5.0.0"} # now_d_ps : unit -> int * int64.
+  "mirage-crypto" {>= "1.2.0"}
+  "mirage-crypto-rng" {>= "1.2.0"}
+  "multipart_form" {>= "0.4.0"}
+  "multipart_form-lwt"
+  "ocaml" {>= "4.13.0"}  # String.starts_with in src/server/site_prefix.ml.
+  "ptime" {>= "0.8.1"}  # Ptime.v.
+  "ssl" {>= "0.5.8"}  # Ssl.get_negotiated_alpn_protocol.
+  "stringext"
+  "uri" {>= "4.2.0"}
+  "yojson"  # ...
+[0m
+[0m$ [0mcurl -s -m 10 "https://opam.ocaml.org/packages/dream/" | grep -o 'dream\.[0-9][^"< ]*' | sort -u | tail -20; echo "---caqti---"; curl -s -m 10 "https://opam.ocaml.org/packages/caqti/" | grep -o 'caqti\.[0-9][^"< ]*' | sort -u | tail -10
+dream.1.0.0/opam
+dream.1.0.0~alpha1/
+dream.1.0.0~alpha2/
+dream.1.0.0~alpha3/
+dream.1.0.0~alpha4/
+dream.1.0.0~alpha5/
+dream.1.0.0~alpha6/
+dream.1.0.0~alpha7/
+dream.1.0.0~alpha8/
+---caqti---
+caqti.1.8.0/
+caqti.1.9.0/
+caqti.2.0.1/
+caqti.2.1.1/
+caqti.2.1.2/
+caqti.2.2.4/
+caqti.2.3.0/
+caqti.2.3.2/
+caqti.3.0.0/
+caqti.3.1.0/opam
+[0m
+[0m$ [0mcurl -s -m 10 "https://opam.ocaml.org/packages/dream/dream.1.0.0/opam" | grep -n "caqti\|ocaml\"\|dune\"" | head -20; echo "--- alpha8 ---"; curl -s -m 10 "https://opam.ocaml.org/packages/dream/dream.1.0.0~alpha8/opam" | grep -n "caqti\|\"ocaml\"" | head -20
+51:  "caqti" {>= "3.0.0"}
+52:  "caqti-lwt" {>= "3.0.0"}
+53:  ("conf-libev" {os != "win32"} | "ocaml" {os = "win32"})
+58:  "dune" {>= "2.7.0"}  # --instrument-with.
+74:  "ocaml" {>= "4.08.0"}
+83:  "caqti-driver-postgresql" {with-test}
+84:  "caqti-driver-sqlite3" {with-test}
+87:  "js_of_ocaml" {with-test}
+97:  ["dune" "build" "-p" name "-j" jobs]
+--- alpha8 ---
+53:  "caqti" {>= "2.0.0" & < "3.0.0~"}
+54:  "caqti-lwt" {>= "2.0.0" & < "3.0.0~"}
+55:  ("conf-libev" {os != "win32"} | "ocaml" {os = "win32"})
+77:  "ocaml" {>= "4.08.0"}
+86:  "caqti-driver-postgresql" {with-test}
+87:  "caqti-driver-sqlite3" {with-test}
+[0m
+[0m$ [0mecho "=== v3 classic request ml ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_request.ml" | sed -n '1,120p'; echo "=== v3 classic type ml head ==="; curl -s -m 10 "https://raw.githubusercontent.com/paurkedal/ocaml-caqti/v3.1.0/caqti/lib-classic/caqti_type.ml" | sed -n '1,80p'
+=== v3 classic request ml ===
+(* Copyright (C) 2024--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+[@@@alert "-caqti_private"]
+
+open Caqti.Template
+
+include Request
+
+let create ?(oneshot = false) pt rt rm make_query =
+  create (if oneshot then Direct else Static) (pt, rt, rm)
+    (fun dialect -> make_query (Caqti.Private__driver_info.of_dialect dialect))
+
+let query req driver_info =
+  let qs = queries req (Caqti.Private__driver_info.dummy_dialect driver_info) in
+  Query.concat ~sep:"; " qs
+
+module Infix = struct
+  let (-->.) t u ?oneshot f = create ?oneshot t u Row_mult.zero f
+  let (-->!) t u ?oneshot f = create ?oneshot t u Row_mult.one f
+  let (-->?) t u ?oneshot f = create ?oneshot t u Row_mult.zero_or_one f
+  let (-->*) t u ?oneshot f = create ?oneshot t u Row_mult.zero_or_more f
+
+  let (@:-) f s =
+    let q = Caqti_query.of_string_exn s in
+    f (fun _ -> q)
+
+  let (@@:-) f g =
+    f (fun d -> Caqti_query.of_string_exn (g (Caqti_driver_info.dialect_tag d)))
+
+  let (->.) t u ?oneshot s = create ?oneshot t u Row_mult.zero @:- s
+  let (->!) t u ?oneshot s = create ?oneshot t u Row_mult.one @:- s
+  let (->?) t u ?oneshot s = create ?oneshot t u Row_mult.zero_or_one @:- s
+  let (->*) t u ?oneshot s = create ?oneshot t u Row_mult.zero_or_more @:- s
+end
+
+let no_env _ _ = raise Not_found
+
+let make_pp ?(env = no_env) ?(driver_info = Caqti_driver_info.dummy) () =
+  let dialect = Caqti.Private__driver_info.dummy_dialect driver_info in
+  make_pp ~subst:(env driver_info) ~dialect ()
+
+let make_pp_with_param
+      ?(env = no_env) ?(driver_info = Caqti_driver_info.dummy) () =
+  let dialect = Caqti.Private__driver_info.dummy_dialect driver_info in
+  make_pp_with_param ~subst:(env driver_info) ~dialect ()
+=== v3 classic type ml head ===
+(* Copyright (C) 2024--2026  Petter A. Urkedal <paurkedal@gmail.com>
+ *
+ * This library is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version, with the LGPL-3.0 Linking Exception.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * and the LGPL-3.0 Linking Exception along with this library.  If not, see
+ * <http://www.gnu.org/licenses/> and <https://spdx.org>, respectively.
+ *)
+
+[@@@alert "-caqti_private"]
+
+open Caqti.Template
+type ('a, 'b) eq = ('a, 'b) Caqti.Shims.Type.eq = Equal : ('a, 'a) eq
+module Field = Caqti.Template.Field_type
+include Caqti.Template.Row_type
+let equal_value = Caqti.Template.Row.equal
+let pp_value ppf (t, v) = Caqti.Template.Row.pp t ppf v
+
+type (_, _) product =
+  | Proj_end : ('a, 'a) product
+  | Proj : 'b t * ('a -> 'b) * ('a, 'i) product -> ('a, 'b -> 'i) product
+
+let field ft = Private.Field ft
+
+module Std = struct
+  include (Caqti.Template.Row_type : Caqti.Template.Row_type.STD)
+
+  (* moved away from STD signature *)
+  let enum = enum
+
+  type (_, _) rewritten_product =
+    | Rewritten_product :
+        ('i -> 'j) * ('j, 'a) Row_type.product ->
+        ('i, 'a) rewritten_product
+
+  let rec rewrite_product
+    : type i a. (a, i) product -> (i, a) rewritten_product =
+    (function
+     | Proj_end ->
+        Rewritten_product (Result.ok, Row_type.Private.Proj_end)
+     | Proj (t, p, tps) ->
+        let Rewritten_product (conv, ts') = rewrite_product tps in
+        let conv' f = fun x -> conv (f x) in
+        Rewritten_product (conv', Row_type.Private.Proj (t, p, ts')))
+
+  let product intro tps =
+    let Rewritten_product (conv, ts') = rewrite_product tps in
+    product (conv intro) ts'
+
+  let proj t p tps = Proj (t, p, tps)
+  let proj_end = Proj_end
+
+  let custom = custom
+end
+include Std
+[0m
+[0m$ [0mfor p in caqti-lwt caqti-driver-postgresql; do echo "== $p"; curl -s -m 10 "https://opam.ocaml.org/packages/$p/" | grep -o "$p\.[0-9][^\"< ]*" | sort -u | tail -8; done
+== caqti-lwt
+caqti-lwt.1.9.0/
+caqti-lwt.2.0.1/
+caqti-lwt.2.1.1/
+caqti-lwt.2.2.4/
+caqti-lwt.2.3.0/
+caqti-lwt.2.3.2/
+caqti-lwt.3.0.0/
+caqti-lwt.3.1.0/opam
+== caqti-driver-postgresql
+caqti-driver-postgresql.2.0.1/
+caqti-driver-postgresql.2.1.1/
+caqti-driver-postgresql.2.1.2/
+caqti-driver-postgresql.2.2.4/
+caqti-driver-postgresql.2.3.0/
+caqti-driver-postgresql.3.0.0/
+caqti-driver-postgresql.3.0.1/
+caqti-driver-postgresql.3.1.0/opam
+[0m
+[0m$ [0mmkdir -p priv/migrations
+(no output)
+[0m
+[0m← [0mWrite bin/dune
+Wrote file successfully.
+[0m
+[0m← [0mWrite priv/migrations/001_init.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite bin/auth.ml
+Wrote file successfully.
+[0m
+[0m← [0mWrite bin/db.ml
+Wrote file successfully.
+[0m
+[0m← [0mWrite bin/api.ml
+Wrote file successfully.
+[0m
+[0m← [0mWrite bin/web.ml
+Wrote file successfully.
+[0m
+[0m← [0mWrite bin/main.ml
+Wrote file successfully.
+[0m
+[0m← [0mEdit Dockerfile
+Index: /tmp/nexus-work/ocaml-dream-caqti/workspace/Dockerfile
+===================================================================
+--- /tmp/nexus-work/ocaml-dream-caqti/workspace/Dockerfile
++++ /tmp/nexus-work/ocaml-dream-caqti/workspace/Dockerfile
+@@ -3,9 +3,9 @@
+ RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
+ USER opam
+ WORKDIR /home/opam/app
+ # dependency layer: the usual web/DB libraries, cached across steps
+-RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx
++RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx digestif
+ COPY --chown=opam:opam . .
+ # static checks in the build (verify): dune build, dev profile = strict warnings
+ RUN opam exec -- dune build 2>&1
+ EXPOSE 3000
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -120
+#9 104.3 -> installed ipaddr.5.6.2
+#9 104.6 -> installed menhirCST.20260209
+#9 104.8 -> installed digestif.1.4.2
+#9 105.0 -> installed markup.1.0.3
+#9 105.6 -> installed menhirSdk.20260209
+#9 105.8 -> installed menhirGLR.20260209
+#9 105.9 -> installed menhirLib.20260209
+#9 106.3 -> installed lambdasoup.1.1.1
+#9 106.6 -> installed mirage-ptime.5.2.0
+#9 109.1 -> installed ocaml-compiler-libs.v0.17.0
+#9 111.2 -> installed ocaml-syntax-shims.1.0.0
+#9 112.1 -> installed ocaml_intrinsics_kernel.v0.17.3
+#9 112.5 -> installed mirage-crypto.2.4.1
+#9 112.9 -> installed angstrom.0.16.1
+#9 113.1 -> installed ocplib-endian.1.2
+#9 113.5 -> installed kdf.1.1.2
+#9 114.2 -> installed hpack.0.13.0
+#9 114.6 -> installed httpun.0.2.0
+#9 117.1 -> installed octavius.1.2.2
+#9 118.2 -> installed httpun-ws.0.2.0
+#9 119.7 -> installed ohex.0.2.0
+#9 120.5 -> installed ordering.3.25.0
+#9 120.8 -> installed pecu.0.7
+#9 121.1 -> installed pp.2.0.0
+#9 122.2 -> installed ppx_derivers.1.2.1
+#9 122.3 -> installed lwt.5.10.2
+#9 122.8 -> installed prettym.0.0.5
+#9 122.8 -> installed dyn.3.25.0
+#9 122.9 -> installed faraday-lwt.0.8.2
+#9 123.1 -> installed gluten-lwt.0.5.2
+#9 123.2 -> installed faraday-lwt-unix.0.8.2
+#9 123.4 -> installed httpun-lwt.0.2.0
+#9 123.7 -> installed psq.0.2.1
+#9 124.0 -> installed logs.0.10.0
+#9 124.3 -> installed menhir.20260209
+#9 124.7 -> installed lru.0.3.1
+#9 125.9 -> installed mirage-crypto-rng.2.4.1
+#9 126.1 -> installed h2.0.13.0
+#9 126.5 -> installed re.1.14.0
+#9 126.7 -> installed sexplib0.v0.17.0
+#9 126.7 -> installed h2-lwt.0.13.0
+#9 128.0 -> installed graphql_parser.0.14.0
+#9 128.5 -> installed ezjsonm.1.3.0
+#9 129.9 -> installed mirage-crypto-pk.2.4.1
+#9 133.1 -> installed parsexp.v0.17.0
+#9 136.6 -> installed ssl.0.8.1
+#9 138.6 -> installed sexplib.v0.17.0
+#9 138.9 -> installed lwt_ssl.1.2.0
+#9 139.4 -> installed mirage-crypto-ec.2.4.1
+#9 139.7 -> installed dune-compiledb.0.6.0
+#9 139.8 -> installed gluten-lwt-unix.0.5.2
+#9 139.9 -> installed stdlib-shims.0.3.0
+#9 140.3 -> installed h2-lwt-unix.0.13.0
+#9 140.7 -> installed httpun-lwt-unix.0.2.0
+#9 142.5 -> installed postgresql.5.4.0
+#9 143.9 -> installed stringext.1.6.0
+#9 144.5 -> installed base.v0.17.3
+#9 145.0 -> installed top-closure.3.25.0
+#9 146.3 -> installed unstrctrd.0.5
+#9 147.4 -> installed uri.4.4.0
+#9 149.0 -> installed multipart_form.0.8.0
+#9 152.3 -> installed x509.1.2.0
+#9 152.6 -> installed multipart_form-lwt.0.8.0
+#9 155.0 -> installed yojson.3.0.0
+#9 156.1 -> installed graphql.0.14.0
+#9 156.7 -> installed ppx_yojson_conv_lib.v0.17.0
+#9 157.1 -> installed graphql-lwt.0.14.0
+#9 160.6 -> installed stdune.3.25.0
+#9 161.9 -> installed dune-private-libs.3.25.0
+#9 163.5 -> installed dune-site.3.25.0
+#9 164.3 -> installed ppxlib.0.35.0
+#9 167.1 -> installed caqti.3.1.0
+#9 167.7 -> installed lwt_ppx.5.9.1
+#9 167.8 -> installed ppx_js_style.v0.17.0
+#9 167.9 -> installed caqti-driver-postgresql.3.1.0
+#9 168.1 -> installed caqti-lwt.3.1.0
+#9 169.6 -> installed dream-pure.1.0.0
+#9 170.2 -> installed ppx_yojson_conv.v0.17.0
+#9 170.8 -> installed dream-httpaf.1.0.0
+#9 173.4 -> installed dream.1.0.0
+#9 188.1 Done.
+#9 188.1 # Run eval $(opam env) to update the current shell environment
+#9 DONE 193.5s
+
+#10 [5/6] COPY --chown=opam:opam . .
+#10 DONE 0.7s
+
+#11 [6/6] RUN opam exec -- dune build 2>&1
+#11 1.380 File "bin/api.ml", line 11, characters 2-7:
+#11 1.380 11 |   error ~status:500 "internal_error" (Caqti_error.show error)
+#11 1.380        ^^^^^
+#11 1.380 Error: This expression has type "Caqti_error.t"
+#11 1.380        This is not a function; it cannot be applied.
+#11 ERROR: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+------
+ > [6/6] RUN opam exec -- dune build 2>&1:
+1.380 File "bin/api.ml", line 11, characters 2-7:
+1.380 11 |   error ~status:500 "internal_error" (Caqti_error.show error)
+1.380        ^^^^^
+1.380 Error: This expression has type "Caqti_error.t"
+1.380        This is not a function; it cannot be applied.
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY --chown=opam:opam . .
+
+   9 |     # static checks in the build (verify): dune build, dev profile = strict warnings
+
+  10 | >>> RUN opam exec -- dune build 2>&1
+
+  11 |     EXPOSE 3000
+
+  12 |     ENV PORT=3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+[0m
+[0m← [0mEdit bin/api.ml
+Index: /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
+===================================================================
+--- /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
++++ /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
+@@ -6,10 +6,10 @@
+ let error ?(status = 400) code message =
+   json ~status
+     (`Assoc [ "error", `String code; "message", `String message ])
+ 
+-let server_error (error : Caqti_error.t) =
+-  error ~status:500 "internal_error" (Caqti_error.show error)
++let server_error (db_error : Caqti_error.t) =
++  error ~status:500 "internal_error" (Caqti_error.show db_error)
+ 
+ let assoc name = function
+   | `Assoc fields -> List.assoc_opt name fields
+   | _ -> None
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -120
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/ocaml/opam:alpine-ocaml-5.2
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 58B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec
+#5 resolve docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 10.83kB done
+#6 DONE 0.0s
+
+#7 [2/6] RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
+#7 CACHED
+
+#8 [3/6] WORKDIR /home/opam/app
+#8 CACHED
+
+#9 [4/6] RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx digestif
+#9 CACHED
+
+#10 [5/6] COPY --chown=opam:opam . .
+#10 DONE 0.0s
+
+#11 [6/6] RUN opam exec -- dune build 2>&1
+#11 1.391 File "bin/api.ml", line 124, characters 8-9:
+#11 1.391 124 |       | _ ->
+#11 1.391               ^
+#11 1.391 Error (warning 11 [redundant-case]): this match case is unused.
+#11 1.391 
+#11 1.391 File "bin/api.ml", lines 96-126, characters 15-49:
+#11 1.391  96 | ...............(
+#11 1.391  97 |       match
+#11 1.391  98 |         ( require_string body "email",
+#11 1.391  99 |           require_string body "password",
+#11 1.391 100 |           require_string body "organization_name" )
+#11 1.391 ...
+#11 1.391 123 |             | Error error -> server_error error
+#11 1.391 124 |       | _ ->
+#11 1.391 125 |           error ~status:422 "validation_error"
+#11 1.391 126 |             "Missing or invalid required fields")
+#11 1.391 Error (warning 8 [partial-match]): this pattern-matching is not exhaustive.
+#11 1.391 Here is an example of a case that is not matched:
+#11 1.391 (Ok email, Ok password, Error ())
+#11 1.391 
+#11 1.391 File "bin/api.ml", line 256, characters 27-31:
+#11 1.391 256 |       let id = Dream.param "id" request in
+#11 1.391                                  ^^^^
+#11 1.391 Error: This expression has type "string" but an expression was expected of type
+#11 1.391          "Dream.request" = "Dream_pure.Message.client Dream_pure.Message.message"
+#11 ERROR: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+------
+ > [6/6] RUN opam exec -- dune build 2>&1:
+1.391 126 |             "Missing or invalid required fields")
+1.391 Error (warning 8 [partial-match]): this pattern-matching is not exhaustive.
+1.391 Here is an example of a case that is not matched:
+1.391 (Ok email, Ok password, Error ())
+1.391 
+1.391 File "bin/api.ml", line 256, characters 27-31:
+1.391 256 |       let id = Dream.param "id" request in
+1.391                                  ^^^^
+1.391 Error: This expression has type "string" but an expression was expected of type
+1.391          "Dream.request" = "Dream_pure.Message.client Dream_pure.Message.message"
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY --chown=opam:opam . .
+
+   9 |     # static checks in the build (verify): dune build, dev profile = strict warnings
+
+  10 | >>> RUN opam exec -- dune build 2>&1
+
+  11 |     EXPOSE 3000
+
+  12 |     ENV PORT=3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+[0m
+[0m→ [0mRead bin/api.ml[90m [offset=90, limit=50][0m
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/1.0.0/src/dream.mli" | grep -n "val param" | head; curl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/1.0.0/src/dream/pure/message.mli" | grep -n "param" | head
+1442:val param : request -> string -> string
+[0m
+[0m← [0mEdit bin/api.ml
+Index: /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
+===================================================================
+--- /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
++++ /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
+@@ -112,16 +112,16 @@
+         "Organization name is required"
+     else
+       let token = Auth.random_hex 32 in
+       let password_hash = Auth.hash_password password in
+-      Db.register ~email ~password_hash ~organization_name ~token
++      (Db.register ~email ~password_hash ~organization_name ~token
+       >>= function
+-      | Ok (Some auth) ->
+-          json ~status:201 (auth_response ~token auth)
+-      | Ok None ->
+-          error ~status:409 "email_taken"
+-            "An account with this email already exists"
+-      | Error error -> server_error error
++       | Ok (Some auth) ->
++           json ~status:201 (auth_response ~token auth)
++       | Ok None ->
++           error ~status:409 "email_taken"
++             "An account with this email already exists"
++       | Error error -> server_error error)
+ | _ ->
+     error ~status:422 "validation_error"
+       "Missing or invalid required fields")
+ 
+
+[0m
+[0m$ [0mcd /tmp/nexus-work/ocaml-dream-caqti/workspace && sed -i 's/Dream\.param "id" request/Dream.param request "id"/g' bin/api.ml && grep -n "Dream.param" bin/api.ml
+256:      let id = Dream.param request "id" in
+264:      let id = Dream.param request "id" in
+283:      let id = Dream.param request "id" in
+[0m
+[0m→ [0mRead bin/api.ml[90m [limit=50][0m
+[0m
+[0m$ [0msed -n '132,180p' /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/api.ml
+| Ok body -> (
+      match (require_string body "email", require_string body "password") with
+      | Ok email, Ok password -> (
+          let email = String.trim email in
+          Db.find_credentials email >>= function
+          | Error error -> server_error error
+          | Ok None ->
+              error ~status:401 "invalid_credentials"
+                "Invalid email or password"
+          | Ok (Some (user_id, user_email, user_role, password_hash, org_id, org_name))
+            ->
+              if not (Auth.verify_password ~hash:password_hash password) then
+                error ~status:401 "invalid_credentials"
+                  "Invalid email or password"
+              else
+                let token = Auth.random_hex 32 in
+                Db.create_session ~token ~user_id >>= function
+                | Error error -> server_error error
+                | Ok () ->
+                    let auth : Db.auth =
+                      {
+                        user_id;
+                        user_email;
+                        user_role;
+                        org_id;
+                        org_name;
+                      }
+                    in
+                    json (auth_response ~token auth))
+      | _ ->
+          error ~status:422 "validation_error"
+            "Missing or invalid credentials")
+
+let me request =
+  require_auth request (fun auth ->
+      json
+        (`Assoc
+          [
+            "user", user_json auth;
+            "organization", organization_json auth;
+          ]))
+
+type client_input = {
+  ci_name : string;
+  ci_email : string option;
+  ci_country : string option;
+  ci_vat_number : string option;
+}
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -140
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/ocaml/opam:alpine-ocaml-5.2
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 58B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec
+#5 resolve docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 10.84kB done
+#6 DONE 0.0s
+
+#7 [2/6] RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
+#7 CACHED
+
+#8 [3/6] WORKDIR /home/opam/app
+#8 CACHED
+
+#9 [4/6] RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx digestif
+#9 CACHED
+
+#10 [5/6] COPY --chown=opam:opam . .
+#10 DONE 0.0s
+
+#11 [6/6] RUN opam exec -- dune build 2>&1
+#11 1.489 File "bin/main.ml", line 10, characters 43-51:
+#11 1.489 10 |     Dream.get "/" (fun _ -> Dream.redirect "/login");
+#11 1.489                                                 ^^^^^^^^
+#11 1.489 Error: This expression has type "string" but an expression was expected of type
+#11 1.489          "Dream.request" = "Dream_pure.Message.client Dream_pure.Message.message"
+#11 ERROR: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+------
+ > [6/6] RUN opam exec -- dune build 2>&1:
+1.489 File "bin/main.ml", line 10, characters 43-51:
+1.489 10 |     Dream.get "/" (fun _ -> Dream.redirect "/login");
+1.489                                                 ^^^^^^^^
+1.489 Error: This expression has type "string" but an expression was expected of type
+1.489          "Dream.request" = "Dream_pure.Message.client Dream_pure.Message.message"
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY --chown=opam:opam . .
+
+   9 |     # static checks in the build (verify): dune build, dev profile = strict warnings
+
+  10 | >>> RUN opam exec -- dune build 2>&1
+
+  11 |     EXPOSE 3000
+
+  12 |     ENV PORT=3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c opam exec -- dune build 2>&1" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mcurl -s -m 10 "https://raw.githubusercontent.com/camlworks/dream/1.0.0/src/dream.mli" | grep -n "^val redirect" -A6 | head -30
+466:val redirect :
+467-  ?status:[< redirection ] ->
+468-  ?code:int ->
+469-  ?headers:(string * string) list ->
+470-    request -> string -> response promise
+471-(** Creates a new {!type-response}. Adds a [Location:] header with the given
+472-    string. The default status code is [303 See Other], for a temporary
+[0m
+[0m← [0mEdit bin/main.ml
+Index: /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/main.ml
+===================================================================
+--- /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/main.ml
++++ /tmp/nexus-work/ocaml-dream-caqti/workspace/bin/main.ml
+@@ -6,9 +6,9 @@
+     Dream.get "/login" Web.login_page;
+     Dream.post "/login" Web.login_page;
+     Dream.get "/register" Web.register_page;
+     Dream.post "/register" Web.register_page;
+-    Dream.get "/" (fun _ -> Dream.redirect "/login");
++    Dream.get "/" (fun request -> Dream.redirect request "/login");
+   ]
+   @ Api.routes
+ 
+ let handler request =
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -140
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/ocaml/opam:alpine-ocaml-5.2
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 58B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec
+#5 resolve docker.io/ocaml/opam:alpine-ocaml-5.2@sha256:b36f3d8d569b05a65200cacd5f7c453b613b922b4ca64df31edb01958c07a7ec 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 1.23kB done
+#6 DONE 0.0s
+
+#7 [2/6] RUN apk add --no-cache postgresql-dev postgresql-client libffi-dev openssl-dev gmp-dev pkgconf linux-headers libev-dev
+#7 CACHED
+
+#8 [3/6] WORKDIR /home/opam/app
+#8 CACHED
+
+#9 [4/6] RUN opam update -y && opam install -y --no-depexts dune dream caqti caqti-lwt caqti-driver-postgresql yojson ppx_yojson_conv lwt_ppx digestif
+#9 CACHED
+
+#10 [5/6] COPY --chown=opam:opam . .
+#10 DONE 0.0s
+
+#11 [6/6] RUN opam exec -- dune build 2>&1
+#11 DONE 2.4s
+
+#12 exporting to image
+#12 exporting layers
+#12 exporting layers 33.2s done
+#12 exporting manifest sha256:38efa6ff388e4d341045cbed12ef53dd82227f4c51d89146d276d4bed1dd3af6 done
+#12 exporting config sha256:55c2b5f55ba21011124cdf4be10064d63685a86c1d20cb1659c5fe23478e5dee done
+#12 exporting attestation manifest sha256:05bef422890a071dc9d29482723861cbd5734bd53288fff29a9be710186bb800
+#12 exporting attestation manifest sha256:05bef422890a071dc9d29482723861cbd5734bd53288fff29a9be710186bb800 0.3s done
+#12 exporting manifest list sha256:40a80b7ddaceb8c34bf8cb838af0fc3d050890f2767cfd341353b51de031a2dd
+#12 exporting manifest list sha256:40a80b7ddaceb8c34bf8cb838af0fc3d050890f2767cfd341353b51de031a2dd done
+#12 naming to docker.io/library/workspace-app:latest done
+#12 unpacking to docker.io/library/workspace-app:latest
+#12 unpacking to docker.io/library/workspace-app:latest 18.5s done
+#12 DONE 52.0s
+
+#13 resolving provenance for metadata file
+#13 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m✗ [0mdocker compose up -d --build 2>&1 | tail -30; echo "---wait---"; for i in $(seq 1 60); do code=$(curl -s -o /tmp/health.txt -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "healthy after ${i}s"; cat /tmp/health.txt; break; fi; sleep 1; done; echo; docker compose ps failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -20; echo "---wait---"; for i in $(seq 1 60); do body=$(curl -s http://localhost:3000/health || true); code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "healthy after ${i}s: $body"; break; fi; sleep 1; done; echo; docker compose ps
+#12 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#12 DONE 0.1s
+
+#13 resolving provenance for metadata file
+#13 DONE 0.0s
+ Image workspace-app Built 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Volume workspace_dbdata Creating 
+ Volume workspace_dbdata Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+---wait---
+healthy after 2s: {"status":"ok"}
+
+NAME              IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-app-1   workspace-app        "opam exec -- sh -c …"   app       4 seconds ago   Up 1 second              0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        9 seconds ago   Up 4 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mwhich jq python3 || true
+/usr/bin/jq
+/opt/hostedtoolcache/Python/3.12.16/x64/bin/python3
+[0m
+[0m$ [0mset -e
+base=http://localhost:3000
+email="alice$(date +%s)@example.com"
+echo "== register =="
+reg=$(curl -s -w '\n%{http_code}' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"password123\",\"organization_name\":\"Acme\"}")
+echo "$reg"
+body=$(echo "$reg" | sed '$d'); code=$(echo "$reg" | tail -1)
+token=$(echo "$body" | jq -r .token)
+orgid=$(echo "$body" | jq -r .organization.id)
+echo "token=$token org=$orgid"
+echo "== me =="
+curl -s -w '\n%{http_code}\n' $base/api/auth/me -H "Authorization: Bearer $token"
+echo "== duplicate =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"password123\",\"organization_name\":\"Other\"}"
+echo "== login wrong =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/login -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"wrongpass\"}"
+echo "== login ok =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/login -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"password123\"}" | head -c 400; echo
+echo "== client create =="
+cli=$(curl -s -w '\n%{http_code}' -X POST $base/api/clients -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"  Client One  ","email":"c1@example.com","country":"FR","vat_number":"FR123"}')
+echo "$cli"
+cid=$(echo "$cli" | sed '$d' | jq -r .id)
+echo "cid=$cid"
+echo "== list =="
+curl -s -w '\n%{http_code}\n' $base/api/clients -H "Authorization: Bearer $token"
+echo "== get =="
+curl -s -w '\n%{http_code}\n' $base/api/clients/$cid -H "Authorization: Bearer $token"
+echo "== update =="
+curl -s -w '\n%{http_code}\n' -X PUT $base/api/clients/$cid -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"Client One Updated","email":null,"country":"DE","vat_number":""}'
+echo "== bad country =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/clients -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"X","country":"fr"}'
+echo "== empty name =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/clients -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"   "}'
+echo "== bad json =="
+curl -s -w '\n%{http_code}\n' -X POST $base/api/clients -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{not json'
+echo "== no auth =="
+curl -s -w '\n%{http_code}\n' $base/api/clients
+echo "== second org isolation =="
+email2="bob$(date +%s)@example.com"
+reg2=$(curl -s -X POST $base/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$email2\",\"password\":\"password123\",\"organization_name\":\"Beta\"}")
+token2=$(echo "$reg2" | jq -r .token)
+echo "get other org client:"; curl -s -w '\n%{http_code}\n' $base/api/clients/$cid -H "Authorization: Bearer $token2"
+echo "list other org:"; curl -s -w '\n%{http_code}\n' $base/api/clients -H "Authorization: Bearer $token2"
+echo "delete other org:"; curl -s -w '\n%{http_code}\n' -X DELETE $base/api/clients/$cid -H "Authorization: Bearer $token2"
+echo "== delete own =="
+curl -s -w '\n%{http_code}\n' -X DELETE $base/api/clients/$cid -H "Authorization: Bearer $token"
+echo "== get deleted =="
+curl -s -w '\n%{http_code}\n' $base/api/clients/$cid -H "Authorization: Bearer $token"
+echo "== pages =="
+for p in login register; do echo "-- /$p"; curl -s -o /dev/null -w '%{http_code}\n' $base/$p; done
+== register ==
+{"token":"10084de6d2ac6b0bf69f95bccfec3e8a46c149152a35c9efffac3c6f36125c69","user":{"id":"608227ef-6312-49d1-a79d-408c0b524b29","email":"alice1796831359@example.com","role":"owner"},"organization":{"id":"c90684c3-5982-45ff-9f00-0201b801b1f9","name":"Acme"}}
+201
+token=10084de6d2ac6b0bf69f95bccfec3e8a46c149152a35c9efffac3c6f36125c69 org=c90684c3-5982-45ff-9f00-0201b801b1f9
+== me ==
+{"user":{"id":"608227ef-6312-49d1-a79d-408c0b524b29","email":"alice1796831359@example.com","role":"owner"},"organization":{"id":"c90684c3-5982-45ff-9f00-0201b801b1f9","name":"Acme"}}
+200
+== duplicate ==
+{"error":"email_taken","message":"An account with this email already exists"}
+409
+== login wrong ==
+{"error":"invalid_credentials","message":"Invalid email or password"}
+401
+== login ok ==
+{"token":"ea3cfd926683ddd799b8dbe84a7274a1000ddd02066e98b11a4a68a0f39ef707","user":{"id":"608227ef-6312-49d1-a79d-408c0b524b29","email":"alice1796831359@example.com","role":"owner"},"organization":{"id":"c90684c3-5982-45ff-9f00-0201b801b1f9","name":"Acme"}}
+200
+
+== client create ==
+{"id":"2d397346-eee2-451a-ba3b-bfbf6aaf7a11","name":"Client One","email":"c1@example.com","country":"FR","vat_number":"FR123"}
+201
+cid=2d397346-eee2-451a-ba3b-bfbf6aaf7a11
+== list ==
+[{"id":"2d397346-eee2-451a-ba3b-bfbf6aaf7a11","name":"Client One","email":"c1@example.com","country":"FR","vat_number":"FR123"}]
+200
+== get ==
+{"id":"2d397346-eee2-451a-ba3b-bfbf6aaf7a11","name":"Client One","email":"c1@example.com","country":"FR","vat_number":"FR123"}
+200
+== update ==
+{"id":"2d397346-eee2-451a-ba3b-bfbf6aaf7a11","name":"Client One Updated","email":null,"country":"DE","vat_number":""}
+200
+== bad country ==
+{"error":"validation_error","message":"Invalid client data"}
+422
+== empty name ==
+{"error":"validation_error","message":"Invalid client data"}
+422
+== bad json ==
+{"error":"invalid_json","message":"Request body is not valid JSON"}
+400
+== no auth ==
+{"error":"unauthorized","message":"Missing or invalid token"}
+401
+== second org isolation ==
+get other org client:
+{"error":"not_found","message":"Client not found"}
+404
+list other org:
+[]
+200
+delete other org:
+{"error":"not_found","message":"Client not found"}
+404
+== delete own ==
+
+204
+== get deleted ==
+{"error":"not_found","message":"Client not found"}
+404
+== pages ==
+-- /login
+200
+-- /register
+200
+[0m
+[0m$ [0mset -e
+base=http://localhost:3000
+email="persist$(date +%s)@example.com"
+reg=$(curl -s -X POST $base/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"password123\",\"organization_name\":\"Persist\"}")
+token=$(echo "$reg" | jq -r .token)
+cid=$(curl -s -X POST $base/api/clients -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"name":"Survivor"}' | jq -r .id)
+echo "created $cid"
+docker compose restart app >/dev/null 2>&1
+for i in $(seq 1 60); do code=$(curl -s -o /dev/null -w '%{http_code}' $base/health || true); [ "$code" = "200" ] && break; sleep 1; done
+echo "after restart health=$code"
+echo "client after restart:"
+curl -s -w '\n%{http_code}\n' $base/api/clients/$cid -H "Authorization: Bearer $token"
+echo "token still valid (me):"
+curl -s -o /dev/null -w '%{http_code}\n' $base/api/auth/me -H "Authorization: Bearer $token"
+echo "login after restart:"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $base/api/auth/login -H 'Content-Type: application/json' -d "{\"email\":\"$email\",\"password\":\"password123\"}"
+created c2945f7a-aa5a-4855-b270-2536a91a5445
+after restart health=200
+client after restart:
+{"id":"c2945f7a-aa5a-4855-b270-2536a91a5445","name":"Survivor","email":null,"country":null,"vat_number":null}
+200
+token still valid (me):
+200
+login after restart:
+200
+[0m
+[0m$ [0mbase=http://localhost:3000
+echo "== short password =="; curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d '{"email":"x@y.com","password":"short","organization_name":"O"}'
+echo "== invalid email =="; curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d '{"email":"bad","password":"password123","organization_name":"O"}'
+echo "== missing org =="; curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d '{"email":"z@y.com","password":"password123","organization_name":"   "}'
+echo "== wrong type =="; curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d '{"email":123,"password":"password123","organization_name":"O"}'
+echo "== empty body =="; curl -s -w '\n%{http_code}\n' -X POST $base/api/auth/register -H 'Content-Type: application/json' -d ''
+echo "== testids login =="; curl -s $base/login | grep -o 'data-testid="[^"]*"' | sort -u
+echo "== testids register =="; curl -s $base/register | grep -o 'data-testid="[^"]*"' | sort -u
+echo "== unauth malformed =="; curl -s -w '\n%{http_code}\n' $base/api/clients -H 'Authorization: nope'
+== short password ==
+{"error":"validation_error","message":"Password must be at least 8 characters"}
+422
+== invalid email ==
+{"error":"validation_error","message":"Invalid email address"}
+422
+== missing org ==
+{"error":"validation_error","message":"Organization name is required"}
+422
+== wrong type ==
+{"error":"validation_error","message":"Missing or invalid required fields"}
+422
+== empty body ==
+{"error":"invalid_json","message":"Request body is not valid JSON"}
+400
+== testids login ==
+data-testid="login-email"
+data-testid="login-form"
+data-testid="login-password"
+data-testid="login-submit"
+== testids register ==
+data-testid="register-email"
+data-testid="register-form"
+data-testid="register-organization-name"
+data-testid="register-password"
+data-testid="register-submit"
+== unauth malformed ==
+{"error":"unauthorized","message":"Missing or invalid token"}
+401
+[0m
+[0m$ [0mgit status --short; echo '---'; git diff --stat; echo '--- files ---'; find bin priv -type f | sort
+M Dockerfile
+ M bin/dune
+ M bin/main.ml
+?? bin/api.ml
+?? bin/auth.ml
+?? bin/db.ml
+?? bin/web.ml
+?? priv/
+?? specs/steps/
+---
+ Dockerfile  |  2 +-
+ bin/dune    |  3 ++-
+ bin/main.ml | 27 +++++++++++++++++++++++----
+ 3 files changed, 26 insertions(+), 6 deletions(-)
+--- files ---
+bin/api.ml
+bin/auth.ml
+bin/db.ml
+bin/dune
+bin/main.ml
+bin/web.ml
+priv/migrations/001_init.sql
+[0m
+Implemented step 1 and verified it end-to-end.
+
+What was added:
+- Automatic non-destructive migration runner reading `priv/migrations/*.sql`, tracked in `schema_migrations`.
+- `001_init.sql` for organizations, users, sessions, and clients.
+- Bearer-token auth with salted password hashing (`digestif`), register/login/me.
+- Multi-tenant client CRUD with strict organization isolation.
+- Server-rendered `/login` and `/register` pages with all required `data-testid` hooks.
+- JSON error handling matching the contract (`400/401/404/409/422`).
+
+Verification:
+- `./verify.sh` exits `0`.
+- `docker compose up -d --build` works; `/health` returns `200`.
+- Exercised register/login/me, client create/list/get/update/delete, validation errors, duplicate email, malformed JSON, cross-tenant 404s, and persistence across `docker compose restart app`.
+- `/login` and `/register` return `200` with the expected test hooks.
