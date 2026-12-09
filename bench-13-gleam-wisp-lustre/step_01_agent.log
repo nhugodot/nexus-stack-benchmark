@@ -1,0 +1,3603 @@
+[0m
+> build · deepseek/deepseek-v4.1-flash-1017
+[0m
+[0m$ [0mls -la && echo "---" && cat AGENTS.md && echo "---SPECS---" && ls -R specs
+total 64
+drwxrwxrwx 6 runner runner 4096 Dec  9 15:38 .
+drwxr-xr-x 5 runner runner 4096 Dec  9 15:38 ..
+-rw-rw-rw- 1 runner runner   17 Dec  9 15:36 .dockerignore
+drwxrwxrwx 7 runner runner 4096 Dec  9 15:38 .git
+-rw-rw-rw- 1 runner runner   34 Dec  9 15:36 .gitignore
+-rw-rw-rw- 1 runner runner 2390 Dec  9 15:36 AGENTS.md
+-rw-rw-rw- 1 runner runner  728 Dec  9 15:36 Dockerfile
+-rw-rw-rw- 1 runner runner  449 Dec  9 15:36 README.md
+-rw-rw-rw- 1 runner runner  686 Dec  9 15:36 docker-compose.yml
+-rw-rw-rw- 1 runner runner  838 Dec  9 15:36 gleam.toml
+-rw-rw-rw- 1 runner runner 7634 Dec  9 15:36 manifest.toml
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:36 priv
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:38 specs
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:36 src
+-rwxrwxrwx 1 runner runner  258 Dec  9 15:36 verify.sh
+---
+# Stack : Gleam (cible Erlang) + Wisp + Mist + Lustre + pog + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Mist), `DATABASE_URL` pointe sur Postgres.
+
+## Conventions
+- Serveur : `src/app.gleam` démarre le pool `pog`, applique les migrations, puis sert `wisp_mist.handler(...)`. Les handlers sont des fonctions `fn(Request, Context) -> Response` ; `/health` existe déjà.
+- Migrations : fichiers `priv/migrations/NNN_nom.sql` appliqués dans l'ordre, une fois, au démarrage (`src/app/migrate.gleam`). Plusieurs instructions par fichier sont séparées par `;` (découpage naïf : pas de `;` dans un corps de fonction). Jamais destructives.
+- JSON : `gleam_json` (`json.object`, `json.to_string`) ; lecture du corps : `wisp.read_body_bits` / `wisp.require_json` puis `decode`. Les erreurs respectent le contrat (400/401/403/404/409/422).
+- Authentification Bearer : en-tête `authorization`, table de jetons en base.
+- Pages /login et /register avec les `data-testid` du contrat : HTML rendu côté serveur (chaînes ou `lustre/element` + `element.to_string`). Lustre côté client est facultatif.
+- Montants en centimes (entiers). `numeric` via pog sort en `Float`/chaîne selon le décodeur : préfère `bigint`/`int`.
+- Numérotation sans trou : `pog.transaction` + `select ... for update` sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : processus Erlang (`gleam/otp`, `process.spawn`) + file en base ; reprise après redémarrage à ta charge.
+
+## Commandes
+- `./verify.sh` : `gleam format --check src` puis `gleam build` (tout avertissement venant de `src/` fait échouer le build) dans le build Docker. Code 0 = propre. Formate toujours ton code comme `gleam format` (2 espaces, pipes sur lignes séparées). Un avertissement du projet (import ou variable inutilisés) fait échouer le build ; ceux des dépendances sont ignorés.
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Dépendances : ajouter dans `gleam.toml` (`[dependencies]`) ; `manifest.toml` est résolu au build.
+
+## Pièges
+- Pas de `gleam` en local : tout passe par le build Docker (lent la première fois, puis en cache).
+- API de bibliothèques récentes (wisp 2, pog 4, mist 6, gleam_stdlib 1.x) : lis les sources dans `build/packages/<paquet>/src/` si une signature t'est inconnue (après un premier build, dans l'image).
+---SPECS---
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+[0m
+[0m$ [0mcat specs/CONTRACT.md && echo "=====STEP1=====" && cat specs/steps/step_01_socle.md
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+=====STEP1=====
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+[0m
+[0m$ [0mfind src priv -type f | sort && echo "===GLEAM===" && cat gleam.toml && echo "===COMPOSE===" && cat docker-compose.yml && echo "===DOCKERFILE===" && cat Dockerfile && echo "===VERIFY===" && cat verify.sh
+priv/migrations/001_init.sql
+src/app.gleam
+src/app/migrate.gleam
+===GLEAM===
+name = "app"
+version = "1.0.0"
+
+# Fill out these fields if you intend to generate HTML documentation or publish
+# your project to the Hex package manager.
+#
+# description = ""
+# licences = ["Apache-2.0"]
+# repository = { type = "github", user = "", repo = "" }
+# links = [{ title = "Website", href = "" }]
+#
+# For a full reference of all the available options, you can have a look at
+# https://gleam.run/writing-gleam/gleam-toml/.
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+envoy = ">= 1.0.0 and < 2.0.0"
+simplifile = ">= 2.0.0 and < 3.0.0"
+wisp = ">= 2.2.2 and < 3.0.0"
+mist = ">= 6.0.3 and < 7.0.0"
+gleam_erlang = ">= 1.3.0 and < 2.0.0"
+gleam_http = ">= 4.5.0 and < 5.0.0"
+gleam_json = ">= 3.1.0 and < 4.0.0"
+pog = ">= 4.1.0 and < 5.0.0"
+lustre = ">= 5.8.0 and < 6.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+===COMPOSE===
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+===DOCKERFILE===
+FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+RUN apk add --no-cache postgresql-client
+WORKDIR /app
+COPY gleam.toml manifest.toml* ./
+RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+COPY . .
+# static checks in the build (verify): formatting + compile without warnings in the project's own code
+RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+ && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+EXPOSE 3000
+ENV PORT=3000 SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; exec gleam run"]
+===VERIFY===
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# gleam format --check + gleam build --warnings-as-errors run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+[0m
+[0m$ [0mcat src/app.gleam && echo "===MIGRATE===" && cat src/app/migrate.gleam && echo "===MIGRATION===" && cat priv/migrations/001_init.sql
+import app/migrate
+import envoy
+import gleam/erlang/process
+import gleam/int
+import gleam/result
+import mist
+import pog
+import wisp.{type Request, type Response}
+import wisp/wisp_mist
+
+pub type Context {
+  Context(db: pog.Connection)
+}
+
+pub fn main() -> Nil {
+  wisp.configure_logger()
+  let secret =
+    envoy.get("SECRET_KEY_BASE")
+    |> result.unwrap("benchmark-only-secret-key-base")
+  let port = envoy.get("PORT") |> result.try(int.parse) |> result.unwrap(3000)
+  let assert Ok(url) = envoy.get("DATABASE_URL")
+  let pool_name = process.new_name("db_pool")
+  let assert Ok(config) = pog.url_config(pool_name, url)
+  let assert Ok(started) = pog.start(config)
+  let ctx = Context(db: started.data)
+  migrate.run(ctx.db, "priv/migrations")
+
+  let assert Ok(_) =
+    wisp_mist.handler(handle_request(_, ctx), secret)
+    |> mist.new
+    |> mist.bind("0.0.0.0")
+    |> mist.port(port)
+    |> mist.start
+  process.sleep_forever()
+}
+
+pub fn handle_request(req: Request, ctx: Context) -> Response {
+  case wisp.path_segments(req) {
+    ["health"] -> health(ctx)
+    _ -> wisp.not_found()
+  }
+}
+
+fn health(ctx: Context) -> Response {
+  case pog.query("select 1") |> pog.execute(on: ctx.db) {
+    Ok(_) -> wisp.json_response("{\"status\":\"ok\"}", 200)
+    Error(_) -> wisp.json_response("{\"status\":\"db_down\"}", 503)
+  }
+}
+===MIGRATE===
+import gleam/dynamic/decode
+import gleam/list
+import gleam/result
+import gleam/string
+import pog
+import simplifile
+
+/// Applies priv/migrations/*.sql in name order, once each (tracked in schema_migrations).
+/// A file may hold several statements separated by ";" (split naively: no ";" inside bodies).
+pub fn run(db: pog.Connection, dir: String) -> Nil {
+  let assert Ok(_) =
+    pog.query(
+      "create table if not exists schema_migrations (name text primary key)",
+    )
+    |> pog.execute(on: db)
+  let assert Ok(files) = simplifile.read_directory(dir)
+  files
+  |> list.filter(string.ends_with(_, ".sql"))
+  |> list.sort(string.compare)
+  |> list.each(apply(db, dir, _))
+}
+
+fn apply(db: pog.Connection, dir: String, name: String) -> Nil {
+  let assert Ok(done) =
+    pog.query("select count(*)::int from schema_migrations where name = $1")
+    |> pog.parameter(pog.text(name))
+    |> pog.returning({
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+    |> pog.execute(on: db)
+  case done.rows {
+    [0] -> {
+      let assert Ok(sql) = simplifile.read(dir <> "/" <> name)
+      let statements =
+        sql
+        |> string.split(";")
+        |> list.map(string.trim)
+        |> list.filter(fn(s) { s != "" })
+      let assert Ok(_) =
+        pog.transaction(db, fn(conn) {
+          use _ <- result.try(
+            list.try_each(statements, fn(s) {
+              pog.query(s)
+              |> pog.execute(on: conn)
+              |> result.map(fn(_) { Nil })
+              |> result.map_error(fn(_) { "migration failed: " <> name })
+            }),
+          )
+          pog.query("insert into schema_migrations (name) values ($1)")
+          |> pog.parameter(pog.text(name))
+          |> pog.execute(on: conn)
+          |> result.map(fn(_) { Nil })
+          |> result.map_error(fn(_) { "recording migration failed: " <> name })
+        })
+      Nil
+    }
+    _ -> Nil
+  }
+}
+===MIGRATION===
+-- Base schema (applied once at startup). The agent adds NNN_name.sql files.
+create table if not exists app_meta (key text primary key, value text not null)
+[0m
+[0m$ [0mgit log --oneline -10 && echo "---" && ls -la && echo "---build---" && ls build 2>/dev/null || echo no-build && echo "---docker---" && docker --version && docker compose version
+1984564 starter
+---
+total 64
+drwxrwxrwx 6 runner runner 4096 Dec  9 15:38 .
+drwxr-xr-x 5 runner runner 4096 Dec  9 15:38 ..
+-rw-rw-rw- 1 runner runner   17 Dec  9 15:36 .dockerignore
+drwxrwxrwx 7 runner runner 4096 Dec  9 15:38 .git
+-rw-rw-rw- 1 runner runner   34 Dec  9 15:36 .gitignore
+-rw-rw-rw- 1 runner runner 2390 Dec  9 15:36 AGENTS.md
+-rw-rw-rw- 1 runner runner  728 Dec  9 15:36 Dockerfile
+-rw-rw-rw- 1 runner runner  449 Dec  9 15:36 README.md
+-rw-rw-rw- 1 runner runner  686 Dec  9 15:36 docker-compose.yml
+-rw-rw-rw- 1 runner runner  838 Dec  9 15:36 gleam.toml
+-rw-rw-rw- 1 runner runner 7634 Dec  9 15:36 manifest.toml
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:36 priv
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:38 specs
+drwxrwxrwx 3 runner runner 4096 Dec  9 15:36 src
+-rwxrwxrwx 1 runner runner  258 Dec  9 15:36 verify.sh
+---build---
+no-build
+---docker---
+Docker version 29.4.2, build 055a478
+Docker Compose version v5.1.3
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -40
+#12 7.083 
+#12 7.083 It was deprecated with this message: To get the size of a string in a
+#12 7.083 constant-time way use `code_unit_size`.
+#12 7.083 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 7.083 
+#12 7.083 warning: Deprecated type used
+#12 7.083      ┌─ /app/build/packages/wisp/src/wisp.gleam:1195:17
+#12 7.083      │
+#12 7.083 1195 │   headers: List(http.Header),
+#12 7.083      │                 ^^^^^^^^^^^ This type has been deprecated
+#12 7.083 
+#12 7.083 It was deprecated with this message: Use #(String, String) instead
+#12 7.083 
+#12 7.083 warning: Deprecated type used
+#12 7.083      ┌─ /app/build/packages/wisp/src/wisp.gleam:1227:20
+#12 7.083      │
+#12 7.083 1227 │ ) -> Result(#(List(http.Header), BufferedReader, Quotas), Response) {
+#12 7.083      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 7.083 
+#12 7.083 It was deprecated with this message: Use #(String, String) instead
+#12 7.083 
+#12 7.083   Compiling app
+#12 7.083    Compiled in 6.89s
+#12 DONE 7.2s
+
+#13 exporting to image
+#13 exporting layers
+#13 exporting layers 0.4s done
+#13 exporting manifest sha256:2afb6482c68ad8d2410b4d4ec78593639163d4f7cc0aceb384eadda118db5a3a done
+#13 exporting config sha256:490553a5bf7c49cd293a546215b57e734cce7d1b0a4e4cd9c2bbe4da96d36164 done
+#13 exporting attestation manifest sha256:42e5680c7bb0c4f0b51a9c57d1f7f776bd7f401d2fc8f25acea63181563b9e35 done
+#13 exporting manifest list sha256:09f7288ca05b72f5f43900a0a4ada2ab1de53e816a93bdec32325f6ced8c65b4 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest
+#13 unpacking to docker.io/library/workspace-app:latest 0.5s done
+#13 DONE 0.9s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'ls build/packages && echo "---POG---" && ls build/packages/pog/src && echo "---WISP---" && ls build/packages/wisp/src/wisp'
+backoff
+directories
+envoy
+exception
+filepath
+gleam.lock
+gleam_crypto
+gleam_erlang
+gleam_http
+gleam_json
+gleam_otp
+gleam_stdlib
+gleam_time
+gleeunit
+glisten
+gramps
+houdini
+hpack_erl
+logging
+lustre
+marceau
+mist
+opentelemetry_api
+packages.toml
+pg_types
+pgo
+platform
+pog
+simplifile
+splitter
+wisp
+---POG---
+pog.app.src
+pog.erl
+pog.gleam
+pog_ffi.erl
+---WISP---
+internal.gleam
+simulate.gleam
+wisp_mist.gleam
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'cat build/packages/pog/src/pog.gleam' > /tmp/pog.gleam && wc -l /tmp/pog.gleam && sed -n '1,260p' /tmp/pog.gleam
+913 /tmp/pog.gleam
+//// Postgresql client
+////
+//// Gleam wrapper around pgo library
+
+// TODO: add time things with zone once pgo supports them
+
+import exception
+import gleam/dynamic.{type Dynamic}
+import gleam/dynamic/decode.{type Decoder}
+import gleam/erlang/process.{type Name, type Pid}
+import gleam/erlang/reference.{type Reference}
+import gleam/float
+import gleam/int
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/otp/supervision
+import gleam/result
+import gleam/string
+import gleam/time/calendar.{type Date, type TimeOfDay}
+import gleam/time/timestamp.{type Timestamp}
+import gleam/uri.{Uri}
+
+/// The port that will be used when none is specified.
+const default_port: Int = 5432
+
+pub opaque type Connection {
+  Pool(Name(Message))
+  SingleConnection(SingleConnection)
+}
+
+type SingleConnection
+
+pub type Message
+
+/// Create a reference to a pool using the pool's name.
+///
+/// If no pool has been started using this name then queries using this
+/// connection will fail.
+///
+pub fn named_connection(name: Name(Message)) -> Connection {
+  Pool(name)
+}
+
+/// The configuration for a pool of connections.
+pub type Config {
+  Config(
+    /// The Erlang name to register the pool with.
+    pool_name: Name(Message),
+    /// (default: 127.0.0.1): Database server hostname.
+    host: String,
+    /// (default: 5432): Port the server is listening on.
+    port: Int,
+    /// Name of database to use.
+    database: String,
+    /// Username to connect to database as.
+    user: String,
+    /// Password for the user.
+    password: Option(String),
+    /// (default: SslDisabled): Whether to use SSL or not.
+    ssl: Ssl,
+    /// (default: []): List of 2-tuples, where key and value must be binary
+    /// strings. You can include any Postgres connection parameter here, such as
+    /// `#("application_name", "myappname")` and `#("timezone", "GMT")`.
+    connection_parameters: List(#(String, String)),
+    /// (default: 1): Number of connections to keep open with the database
+    pool_size: Int,
+    /// (default: 50) Checking out connections is handled through a queue. If it
+    /// takes longer than queue_target to get out of the queue for longer than
+    /// queue_interval then the queue_target will be doubled and checkouts will
+    /// start to be dropped if that target is surpassed.
+    queue_target: Int,
+    /// (default: 1000)
+    queue_interval: Int,
+    /// (default: 1000): The database is pinged every idle_interval when the
+    /// connection is idle.
+    idle_interval: Int,
+    /// trace (default: False): pgo is instrumented with [OpenCensus][1] and
+    /// when this option is true a span will be created (if sampled).
+    ///
+    /// [1]: https://opencensus.io/
+    trace: Bool,
+    /// (default: Ipv4) Which internet protocol to use for this connection
+    ip_version: IpVersion,
+    /// (default: False) By default, pgo will return a n-tuple, in the order of the query.
+    /// By setting `rows_as_map` to `True`, the result will be `Dict`.
+    rows_as_map: Bool,
+  )
+}
+
+pub type Ssl {
+  /// Enable SSL connection, and check CA certificate. It is the most secured
+  /// option to use SSL and should be always used by default.
+  /// Never ignore CA certificate checking _unless you know exactly what you are
+  /// doing_.
+  SslVerified
+  /// Enable SSL connection, but don't check CA certificate.
+  /// `SslVerified` should always be prioritized upon `SslUnverified`.
+  /// As it implies, that option enables SSL, but as it is unverified, the
+  /// connection can be unsafe. _Use this option only if you know what you're
+  /// doing._ In case `pog` can not find the proper CA certificate, take a look
+  /// at the README to get some help to inject the CA certificate in your OS.
+  SslUnverified
+  /// Disable SSL connection completely. Using this option will let the
+  /// connection unsecured, and should be avoided in production environment.
+  SslDisabled
+}
+
+/// Database server hostname.
+///
+/// (default: 127.0.0.1)
+pub fn host(config: Config, host: String) -> Config {
+  Config(..config, host:)
+}
+
+/// Port the server is listening on.
+///
+/// (default: 5432)
+pub fn port(config: Config, port: Int) -> Config {
+  Config(..config, port:)
+}
+
+/// Name of database to use.
+pub fn database(config: Config, database: String) -> Config {
+  Config(..config, database:)
+}
+
+/// Username to connect to database as.
+pub fn user(config: Config, user: String) -> Config {
+  Config(..config, user:)
+}
+
+/// Password for the user.
+pub fn password(config: Config, password: Option(String)) -> Config {
+  Config(..config, password:)
+}
+
+/// Whether to use SSL or not.
+///
+/// (default: False)
+pub fn ssl(config: Config, ssl: Ssl) -> Config {
+  Config(..config, ssl:)
+}
+
+/// Any Postgres connection parameter here, such as
+/// `"application_name: myappname"` and `"timezone: GMT"`
+pub fn connection_parameter(
+  config: Config,
+  name name: String,
+  value value: String,
+) -> Config {
+  Config(..config, connection_parameters: [
+    #(name, value),
+    ..config.connection_parameters
+  ])
+}
+
+/// Number of connections to keep open with the database
+///
+/// default: 10
+pub fn pool_size(config: Config, pool_size: Int) -> Config {
+  Config(..config, pool_size:)
+}
+
+/// Checking out connections is handled through a queue. If it
+/// takes longer than queue_target to get out of the queue for longer than
+/// queue_interval then the queue_target will be doubled and checkouts will
+/// start to be dropped if that target is surpassed.
+///
+/// default: 50
+pub fn queue_target(config: Config, queue_target: Int) -> Config {
+  Config(..config, queue_target:)
+}
+
+/// Checking out connections is handled through a queue. If it
+/// takes longer than queue_target to get out of the queue for longer than
+/// queue_interval then the queue_target will be doubled and checkouts will
+/// start to be dropped if that target is surpassed.
+///
+/// default: 1000
+pub fn queue_interval(config: Config, queue_interval: Int) -> Config {
+  Config(..config, queue_interval:)
+}
+
+/// The database is pinged every idle_interval when the connection is idle.
+///
+/// default: 1000
+pub fn idle_interval(config: Config, idle_interval: Int) -> Config {
+  Config(..config, idle_interval:)
+}
+
+/// Trace pgo is instrumented with [OpenTelemetry][1] and
+/// when this option is true a span will be created (if sampled).
+///
+/// default: False
+///
+/// [1]: https://opentelemetry.io
+pub fn trace(config: Config, trace: Bool) -> Config {
+  Config(..config, trace:)
+}
+
+/// Which internet protocol to use for this connection
+pub fn ip_version(config: Config, ip_version: IpVersion) -> Config {
+  Config(..config, ip_version:)
+}
+
+/// By default, pgo will return a n-tuple, in the order of the query.
+/// By setting `rows_as_map` to `True`, the result will be `Dict`.
+pub fn rows_as_map(config: Config, rows_as_map: Bool) -> Config {
+  Config(..config, rows_as_map:)
+}
+
+/// The internet protocol version to use.
+pub type IpVersion {
+  /// Internet Protocol version 4 (IPv4)
+  Ipv4
+  /// Internet Protocol version 6 (IPv6)
+  Ipv6
+}
+
+/// The default configuration for a connection pool, with a single connection.
+/// You will likely want to increase the size of the pool for your application.
+///
+pub fn default_config(pool_name pool_name: Name(Message)) -> Config {
+  Config(
+    pool_name:,
+    host: "127.0.0.1",
+    port: default_port,
+    database: "postgres",
+    user: "postgres",
+    password: None,
+    ssl: SslDisabled,
+    connection_parameters: [],
+    pool_size: 10,
+    queue_target: 50,
+    queue_interval: 1000,
+    idle_interval: 1000,
+    trace: False,
+    ip_version: Ipv4,
+    rows_as_map: False,
+  )
+}
+
+/// Parse a database url into configuration that can be used to start a pool.
+pub fn url_config(
+  name: Name(Message),
+  database_url: String,
+) -> Result(Config, Nil) {
+  use uri <- result.try(uri.parse(database_url))
+  let uri = case uri.port {
+    Some(_) -> uri
+    None -> Uri(..uri, port: Some(default_port))
+  }
+  use #(userinfo, host, path, db_port, query) <- result.try(case uri {
+    Uri(
+      scheme: Some(scheme),
+      userinfo: Some(userinfo),
+      host: Some(host),
+      port: Some(db_port),
+      path: path,
+[0m
+[0m$ [0mgrep -n "pub fn\|pub type\|pub opaque" /tmp/pog.gleam | sed -n '1,200p'
+27:pub opaque type Connection {
+34:pub type Message
+41:pub fn named_connection(name: Name(Message)) -> Connection {
+46:pub type Config {
+91:pub type Ssl {
+112:pub fn host(config: Config, host: String) -> Config {
+119:pub fn port(config: Config, port: Int) -> Config {
+124:pub fn database(config: Config, database: String) -> Config {
+129:pub fn user(config: Config, user: String) -> Config {
+134:pub fn password(config: Config, password: Option(String)) -> Config {
+141:pub fn ssl(config: Config, ssl: Ssl) -> Config {
+147:pub fn connection_parameter(
+161:pub fn pool_size(config: Config, pool_size: Int) -> Config {
+171:pub fn queue_target(config: Config, queue_target: Int) -> Config {
+181:pub fn queue_interval(config: Config, queue_interval: Int) -> Config {
+188:pub fn idle_interval(config: Config, idle_interval: Int) -> Config {
+198:pub fn trace(config: Config, trace: Bool) -> Config {
+203:pub fn ip_version(config: Config, ip_version: IpVersion) -> Config {
+209:pub fn rows_as_map(config: Config, rows_as_map: Bool) -> Config {
+214:pub type IpVersion {
+224:pub fn default_config(pool_name pool_name: Name(Message)) -> Config {
+245:pub fn url_config(
+336:pub fn start(config: Config) -> actor.StartResult(Connection) {
+357:pub fn supervised(config: Config) -> supervision.ChildSpecification(Connection) {
+363:pub type Value
+366:pub fn null() -> Value
+369:pub fn bool(a: Bool) -> Value
+372:pub fn int(a: Int) -> Value
+375:pub fn float(a: Float) -> Value
+378:pub fn text(a: String) -> Value
+381:pub fn bytea(a: BitArray) -> Value
+383:pub fn array(converter: fn(a) -> Value, values: List(a)) -> Value {
+388:pub fn timestamp(timestamp: Timestamp) -> Value {
+394:pub fn timestamp_decoder() -> decode.Decoder(Timestamp) {
+401:pub fn calendar_date(date: Date) -> Value {
+406:pub fn calendar_time_of_day(time: TimeOfDay) -> Value {
+415:pub type TransactionError(error) {
+426:pub fn transaction(
+489:pub fn nullable(inner_type: fn(a) -> Value, value: Option(a)) -> Value {
+497:pub type Returned(t) {
+515:pub type QueryError {
+537:pub opaque type Query(row_type) {
+549:pub fn query(sql: String) -> Query(Nil) {
+560:pub fn returning(query: Query(t1), decoder: Decoder(t2)) -> Query(t2) {
+566:pub fn parameter(query: Query(t1), parameter: Value) -> Query(t1) {
+576:pub fn timeout(query: Query(t1), timeout: Int) -> Query(t1) {
+582:pub fn execute(
+608:pub fn error_code_name(error_code: String) -> Result(String, Nil) {
+873:pub fn calendar_date_decoder() -> decode.Decoder(Date) {
+884:pub fn calendar_time_of_day_decoder() -> decode.Decoder(TimeOfDay) {
+911:pub fn numeric_decoder() -> decode.Decoder(Float) {
+[0m
+[0m$ [0msed -n '415,640p' /tmp/pog.gleam
+pub type TransactionError(error) {
+  TransactionQueryError(QueryError)
+  TransactionRolledBack(error)
+}
+
+/// Runs a function within a PostgreSQL transaction.
+///
+/// If the function returns an `Ok` then the transaction is committed.
+///
+/// If the function returns an `Error` or panics then the transaction is rolled
+/// back.
+pub fn transaction(
+  pool: Connection,
+  callback: fn(Connection) -> Result(t, error),
+) -> Result(t, TransactionError(error)) {
+  case pool {
+    SingleConnection(conn) -> {
+      transaction_layer(conn, callback)
+    }
+    Pool(name) -> {
+      // Check out a single connection from the pool
+      use #(ref, conn) <- result.try(
+        checkout(name) |> result.map_error(TransactionQueryError),
+      )
+
+      // Make a best attempt to check back in the connection, even if this
+      // process crashes
+      use <- exception.defer(fn() { checkin(ref, conn) })
+
+      transaction_layer(conn, callback)
+    }
+  }
+}
+
+fn transaction_layer(
+  conn: SingleConnection,
+  callback: fn(Connection) -> Result(t, error),
+) -> Result(t, TransactionError(error)) {
+  let do = fn(conn, sql) {
+    run_query_extended(conn, sql)
+    |> result.map_error(TransactionQueryError)
+  }
+
+  // Start a transaction with the single connection
+  use _ <- result.try(do(conn, "begin"))
+
+  // When the callback crashes we want to roll back the transaction
+  use <- exception.on_crash(fn() {
+    let assert Ok(_) = do(conn, "rollback") as "rollback exec failed"
+  })
+
+  case callback(SingleConnection(conn)) {
+    // The callback was OK, commit the transaction
+    Ok(t) -> {
+      use _ <- result.try(do(conn, "commit"))
+      Ok(t)
+    }
+
+    Error(error) -> {
+      // The callback failed, roll-back the transaction
+      use _ <- result.try(do(conn, "rollback"))
+      Error(TransactionRolledBack(error))
+    }
+  }
+}
+
+@external(erlang, "pog_ffi", "checkout")
+fn checkout(
+  pool: Name(Message),
+) -> Result(#(Reference, SingleConnection), QueryError)
+
+@external(erlang, "pgo", "checkin")
+fn checkin(ref: Reference, conn: SingleConnection) -> Dynamic
+
+pub fn nullable(inner_type: fn(a) -> Value, value: Option(a)) -> Value {
+  case value {
+    Some(term) -> inner_type(term)
+    None -> null()
+  }
+}
+
+/// The rows and number of rows that are returned by a database query.
+pub type Returned(t) {
+  Returned(count: Int, rows: List(t))
+}
+
+@external(erlang, "pog_ffi", "query")
+fn run_query(
+  a: Connection,
+  b: String,
+  c: List(Value),
+  timeout: Int,
+) -> Result(#(Int, List(Dynamic)), QueryError)
+
+@external(erlang, "pog_ffi", "query_extended")
+fn run_query_extended(
+  connection: SingleConnection,
+  query: String,
+) -> Result(#(Int, List(Dynamic)), QueryError)
+
+pub type QueryError {
+  /// The query failed as a database constraint would have been violated by the
+  /// change.
+  ConstraintViolated(message: String, constraint: String, detail: String)
+  /// The query failed within the database.
+  /// https://www.postgresql.org/docs/current/errcodes-appendix.html
+  PostgresqlError(code: String, name: String, message: String)
+  // The number of arguments supplied did not match the number of parameters
+  // that the query has.
+  UnexpectedArgumentCount(expected: Int, got: Int)
+  /// One of the arguments supplied was not of the type that the query required.
+  UnexpectedArgumentType(expected: String, got: String)
+  /// The rows returned by the database could not be decoded using the supplied
+  /// dynamic decoder.
+  UnexpectedResultType(List(decode.DecodeError))
+  /// The query timed out.
+  QueryTimeout
+  /// No connection was available to execute the query. This may be due to
+  /// invalid connection details such as an invalid username or password.
+  ConnectionUnavailable
+}
+
+pub opaque type Query(row_type) {
+  Query(
+    sql: String,
+    parameters: List(Value),
+    row_decoder: Decoder(row_type),
+    timeout: Int,
+  )
+}
+
+/// Create a new query to use with the `execute`, `returning`, and `parameter`
+/// functions.
+///
+pub fn query(sql: String) -> Query(Nil) {
+  Query(sql:, parameters: [], row_decoder: decode.success(Nil), timeout: 5000)
+}
+
+/// Set the decoder to use for the type of row returned by executing this
+/// query.
+///
+/// If the decoder is unable to decode the row value then the query will return
+/// an error from the `exec` function, but the query will still have been run
+/// against the database.
+///
+pub fn returning(query: Query(t1), decoder: Decoder(t2)) -> Query(t2) {
+  let Query(sql:, parameters:, row_decoder: _, timeout:) = query
+  Query(sql:, parameters:, row_decoder: decoder, timeout:)
+}
+
+/// Push a new query parameter value for the query.
+pub fn parameter(query: Query(t1), parameter: Value) -> Query(t1) {
+  Query(..query, parameters: [parameter, ..query.parameters])
+}
+
+/// Use a custom timeout for the query, in milliseconds.
+/// the default connection timeout.
+///
+/// If this function is not used to give a timeout then default of 5000 ms is
+/// used.
+///
+pub fn timeout(query: Query(t1), timeout: Int) -> Query(t1) {
+  Query(..query, timeout:)
+}
+
+/// Run a query against a PostgreSQL database.
+///
+pub fn execute(
+  query query: Query(t),
+  on pool: Connection,
+) -> Result(Returned(t), QueryError) {
+  let parameters = list.reverse(query.parameters)
+  use #(count, rows) <- result.try(run_query(
+    pool,
+    query.sql,
+    parameters,
+    query.timeout,
+  ))
+  use rows <- result.try(
+    list.try_map(over: rows, with: decode.run(_, query.row_decoder))
+    |> result.map_error(UnexpectedResultType),
+  )
+  Ok(Returned(count, rows))
+}
+
+/// Get the name for a PostgreSQL error code.
+///
+/// ```gleam
+/// > error_code_name("01007")
+/// Ok("privilege_not_granted")
+/// ```
+///
+/// https://www.postgresql.org/docs/current/errcodes-appendix.html
+pub fn error_code_name(error_code: String) -> Result(String, Nil) {
+  case error_code {
+    "00000" -> Ok("successful_completion")
+    "01000" -> Ok("warning")
+    "0100C" -> Ok("dynamic_result_sets_returned")
+    "01008" -> Ok("implicit_zero_bit_padding")
+    "01003" -> Ok("null_value_eliminated_in_set_function")
+    "01007" -> Ok("privilege_not_granted")
+    "01006" -> Ok("privilege_not_revoked")
+    "01004" -> Ok("string_data_right_truncation")
+    "01P01" -> Ok("deprecated_feature")
+    "02000" -> Ok("no_data")
+    "02001" -> Ok("no_additional_dynamic_result_sets_returned")
+    "03000" -> Ok("sql_statement_not_yet_complete")
+    "08000" -> Ok("connection_exception")
+    "08003" -> Ok("connection_does_not_exist")
+    "08006" -> Ok("connection_failure")
+    "08001" -> Ok("sqlclient_unable_to_establish_sqlconnection")
+    "08004" -> Ok("sqlserver_rejected_establishment_of_sqlconnection")
+    "08007" -> Ok("transaction_resolution_unknown")
+    "08P01" -> Ok("protocol_violation")
+    "09000" -> Ok("triggered_action_exception")
+    "0A000" -> Ok("feature_not_supported")
+    "0B000" -> Ok("invalid_transaction_initiation")
+    "0F000" -> Ok("locator_exception")
+    "0F001" -> Ok("invalid_locator_specification")
+    "0L000" -> Ok("invalid_grantor")
+    "0LP01" -> Ok("invalid_grant_operation")
+    "0P000" -> Ok("invalid_role_specification")
+    "0Z000" -> Ok("diagnostics_exception")
+    "0Z002" -> Ok("stacked_diagnostics_accessed_without_active_handler")
+    "20000" -> Ok("case_not_found")
+    "21000" -> Ok("cardinality_violation")
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'ls build/packages/gleam_crypto/src && sed -n "1,160p" build/packages/gleam_crypto/src/gleam/crypto.gleam'
+gleam
+gleam@crypto.erl
+gleam_crypto.app.src
+gleam_crypto_ffi.erl
+gleam_crypto_ffi.mjs
+//// Set of cryptographic functions.
+
+import gleam/bit_array
+import gleam/int
+import gleam/result
+import gleam/string
+
+/// Generates a specified number of bytes randomly uniform 0..255, and returns
+/// the result in a binary.
+///
+/// On Erlang this uses a cryptographically secure prng seeded and periodically
+/// mixed with / operating system provided entropy. By default this is the
+/// RAND_bytes method from OpenSSL.
+/// <https://erlang.org/doc/man/crypto.html#strong_rand_bytes-1>
+///
+/// On JavaScript the WebCrypto API is used.
+///
+@external(erlang, "crypto", "strong_rand_bytes")
+@external(javascript, "../gleam_crypto_ffi.mjs", "strongRandomBytes")
+pub fn strong_random_bytes(a: Int) -> BitArray
+
+pub type HashAlgorithm {
+  Sha224
+  Sha256
+  Sha384
+  Sha512
+  /// The MD5 hash algorithm is considered weak and should not be used for
+  /// security purposes. It may still be useful for non-security purposes or for
+  /// compatibility with existing systems.
+  Md5
+  /// The SHA1 hash algorithm is considered weak and should not be used for
+  /// security purposes. It may still be useful for non-security purposes or for
+  /// compatibility with existing systems.
+  Sha1
+}
+
+pub type Hasher
+
+/// Computes a digest of the input bit string.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let digest = hash(Sha256, <<"a":utf8>>)
+/// ```
+/// If you wish to to hash content in multiple chunks rather than all at once
+/// see the `new_hasher` function.
+///
+pub fn hash(algorithm: HashAlgorithm, data: BitArray) -> BitArray {
+  new_hasher(algorithm)
+  |> hash_chunk(data)
+  |> digest
+}
+
+/// Initializes the state for a streaming hash digest calculation.
+/// Then you can add data into the digest algorithm using `hash_update` function.
+/// Finally you use `hash_final` to retrieve the digest.
+///
+/// It is useful for hashing streams of data or
+/// large amount of it without the need to load it all to the memory.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let hash =
+///   new_hasher(Sha512)
+///   |> hash_chunk(<<"data to hash":utf8>>)
+///   |> digest
+/// ```
+///
+@external(erlang, "gleam_crypto_ffi", "hash_init")
+@external(javascript, "../gleam_crypto_ffi.mjs", "hashInit")
+pub fn new_hasher(algorithm: HashAlgorithm) -> Hasher
+
+/// Adds data to a streaming digest calculation.
+///
+/// See `new_hasher` for more information and examples.
+///
+@external(erlang, "crypto", "hash_update")
+@external(javascript, "../gleam_crypto_ffi.mjs", "hashUpdate")
+pub fn hash_chunk(hasher: Hasher, chunk: BitArray) -> Hasher
+
+/// Finalizes a streaming hash calculation.
+///
+/// See `new_hasher` for more information and examples.
+///
+@external(erlang, "crypto", "hash_final")
+@external(javascript, "../gleam_crypto_ffi.mjs", "digest")
+pub fn digest(hasher: Hasher) -> BitArray
+
+/// Calculates the HMAC (hash-based message authentication code) for a bit
+/// string.
+///
+/// Based on the Erlang [`crypto:mac`](https://www.erlang.org/doc/man/crypto.html#mac-4)
+/// function, or the [`node:crypto.createHmac`](https://nodejs.org/api/crypto.html#cryptocreatehmacalgorithm-key-options)
+/// function on JavaScript.
+///
+@external(erlang, "gleam_crypto_ffi", "hmac")
+@external(javascript, "../gleam_crypto_ffi.mjs", "hmac")
+pub fn hmac(data: BitArray, algorithm: HashAlgorithm, key: BitArray) -> BitArray
+
+/// Compares the two binaries in constant-time to avoid timing attacks.
+///
+/// For more details see: http://codahale.com/a-lesson-in-timing-attacks/
+///
+pub fn secure_compare(left: BitArray, right: BitArray) -> Bool {
+  case bit_array.byte_size(left) == bit_array.byte_size(right) {
+    True -> do_secure_compare(left, right, 0)
+    False -> False
+  }
+}
+
+fn do_secure_compare(left: BitArray, right: BitArray, accumulator: Int) -> Bool {
+  case left, right {
+    <<x, left:bytes>>, <<y, right:bytes>> -> {
+      let accumulator =
+        int.bitwise_or(accumulator, int.bitwise_exclusive_or(x, y))
+      do_secure_compare(left, right, accumulator)
+    }
+    _, _ -> left == right && accumulator == 0
+  }
+}
+
+// Based off of https://github.com/elixir-plug/plug_crypto/blob/v1.2.1/lib/plug/crypto/message_verifier.ex#L1
+//
+/// Sign a message which can later be verified using the `verify_signed_message`
+/// function to detect if the message has been tampered with.
+///
+/// A web application could use this verifier to sign HTTP cookies. The data can
+/// be read by the user, but cannot be tampered with.
+///
+pub fn sign_message(
+  message: BitArray,
+  secret: BitArray,
+  digest_type: HashAlgorithm,
+) -> String {
+  let input = signing_input(digest_type, message)
+  let signature = hmac(<<input:utf8>>, digest_type, secret)
+
+  string.concat([input, ".", bit_array.base64_url_encode(signature, False)])
+}
+
+fn signing_input(digest_type: HashAlgorithm, message: BitArray) -> String {
+  let protected = case digest_type {
+    Sha224 -> "HS224"
+    Sha256 -> "HS256"
+    Sha384 -> "HS384"
+    Sha512 -> "HS512"
+    Sha1 -> "HS1"
+    Md5 -> "HMD5"
+  }
+  string.concat([
+    bit_array.base64_url_encode(<<protected:utf8>>, False),
+    ".",
+    bit_array.base64_url_encode(message, False),
+  ])
+}
+
+// Based off of https://github.com/elixir-plug/plug_crypto/blob/v1.2.1/lib/plug/crypto/message_verifier.ex#L1
+//
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -rn "pub fn" build/packages/wisp/src/wisp.gleam | sed -n "1,220p"'
+84:pub fn response(status: Int) -> Response {
+98:pub fn set_body(response: Response, body: Body) -> Response {
+128:pub fn file_download(
+165:pub fn file_download_from_memory(
+191:pub fn html_response(html: String, status: Int) -> Response {
+211:pub fn json_response(json: String, status: Int) -> Response {
+232:pub fn html_body(response: Response, html: String) -> Response {
+251:pub fn json_body(response: Response, json: String) -> Response {
+271:pub fn string_tree_body(response: Response, content: StringTree) -> Response {
+290:pub fn string_body(response: Response, content: String) -> Response {
+307:pub fn escape_html(content: String) -> String {
+324:pub fn method_not_allowed(allowed methods: List(Method)) -> Response {
+343:pub fn ok() -> Response {
+356:pub fn created() -> Response {
+369:pub fn accepted() -> Response {
+387:pub fn redirect(to url: String) -> Response {
+413:pub fn permanent_redirect(to url: String) -> Response {
+430:pub fn no_content() -> Response {
+443:pub fn not_found() -> Response {
+456:pub fn bad_request(detail: String) -> Response {
+473:pub fn content_too_large() -> Response {
+489:pub fn unsupported_media_type(accept acceptable: List(String)) -> Response {
+507:pub fn unprocessable_content() -> Response {
+520:pub fn internal_server_error() -> Response {
+597:pub fn set_max_body_size(request: Request, size: Int) -> Request {
+604:pub fn get_max_body_size(request: Request) -> Int {
+618:pub fn set_secret_key_base(request: Request, key: String) -> Request {
+629:pub fn get_secret_key_base(request: Request) -> String {
+643:pub fn set_max_files_size(request: Request, size: Int) -> Request {
+651:pub fn get_max_files_size(request: Request) -> Int {
+663:pub fn set_read_chunk_size(request: Request, size: Int) -> Request {
+671:pub fn get_read_chunk_size(request: Request) -> Int {
+693:pub fn require_method(
+738:pub fn get_query(request: Request) -> List(#(String, String)) {
+768:pub fn method_override(request: HttpRequest(a)) -> HttpRequest(a) {
+808:pub fn require_string_body(
+845:pub fn require_bit_array_body(
+871:pub fn read_body_bits(request: Request) -> Result(BitArray, Nil) {
+937:pub fn require_form(
+971:pub fn require_content_type(
+1013:pub fn require_json(request: Request, next: fn(Dynamic) -> Response) -> Response {
+1296:pub fn rescue_crashes(handler: fn() -> Response) -> Response {
+1361:pub fn log_request(req: Request, handler: fn() -> Response) -> Response {
+1416:pub fn serve_static(
+1489:pub fn parse_range_header(range_header: String) -> Result(Range, Nil) {
+1637:pub fn handle_head(
+1662:pub fn new_temporary_file(
+1678:pub fn delete_temporary_files(
+1713:pub fn configure_logger() -> Nil {
+1753:pub fn set_logger_level(log_level: LogLevel) -> Nil {
+1763:pub fn log_emergency(message: String) -> Nil {
+1773:pub fn log_alert(message: String) -> Nil {
+1783:pub fn log_critical(message: String) -> Nil {
+1793:pub fn log_error(message: String) -> Nil {
+1803:pub fn log_warning(message: String) -> Nil {
+1813:pub fn log_notice(message: String) -> Nil {
+1823:pub fn log_info(message: String) -> Nil {
+1833:pub fn log_debug(message: String) -> Nil {
+1846:pub fn random_string(length: Int) -> String {
+1859:pub fn sign_message(
+1875:pub fn verify_signed_message(
+1932:pub fn set_cookie(
+1985:pub fn get_cookie(
+2007:pub fn create_canned_connection(
+2056:pub fn csrf_known_header_protection(
+2165:pub fn content_security_policy_protection(
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'sed -n "1000,1060p" build/packages/wisp/src/wisp.gleam; echo ---; sed -n "730,900p" build/packages/wisp/src/wisp.gleam'
+/// the reading of the request body.
+///
+/// If the request does not have the `content-type` set to `application/json` a
+/// response with status code 415: Unsupported media type will be returned
+/// to the client.
+///
+/// If the request body is larger than the `max_body_size` or `max_files_size`
+/// limits then a response with status code 413: Content too large will be
+/// returned to the client.
+///
+/// If the body cannot be parsed successfully then a response with status
+/// code 400: Bad request will be returned to the client.
+///
+pub fn require_json(request: Request, next: fn(Dynamic) -> Response) -> Response {
+  use <- require_content_type(request, "application/json")
+  use body <- require_string_body(request)
+  case json.parse(body, decode.dynamic) {
+    Ok(json) -> next(json)
+    Error(_) -> bad_request(invalid_json)
+  }
+}
+
+fn require_urlencoded_form(
+  request: Request,
+  next: fn(FormData) -> Response,
+) -> Response {
+  use body <- require_string_body(request)
+  case uri.parse_query(body) {
+    Ok(pairs) -> {
+      let pairs = sort_keys(pairs)
+      next(FormData(values: pairs, files: []))
+    }
+    Error(_) -> bad_request(invalid_form)
+  }
+}
+
+fn require_multipart_form(
+  request: Request,
+  boundary: String,
+  next: fn(FormData) -> Response,
+) -> Response {
+  let quotas =
+    Quotas(files: request.body.max_files_size, body: request.body.max_body_size)
+  let reader = BufferedReader(request.body.reader, <<>>)
+
+  let result =
+    read_multipart(request, reader, boundary, quotas, FormData([], []))
+  case result {
+    Ok(form_data) -> next(form_data)
+    Error(response) -> response
+  }
+}
+
+fn read_multipart(
+  request: Request,
+  reader: BufferedReader,
+  boundary: String,
+  quotas: Quotas,
+  data: FormData,
+) -> Result(FormData, Response) {
+  let read_size = request.body.read_chunk_size
+---
+
+/// Parse the query parameters of a request into a list of key-value pairs. The
+/// `key_find` function in the `gleam/list` stdlib module may be useful for
+/// finding values in the list.
+///
+/// Query parameter names do not have to be unique and so may appear multiple
+/// times in the list.
+///
+pub fn get_query(request: Request) -> List(#(String, String)) {
+  request.get_query(request)
+  |> result.unwrap([])
+}
+
+/// This function overrides an incoming POST request with a method given in
+/// the request's `_method` query paramerter. This is useful as web browsers
+/// typically only support GET and POST requests, but our application may
+/// expect other HTTP methods that are more semantically correct.
+///
+/// The methods PUT, PATCH, and DELETE are accepted for overriding, all others
+/// are ignored.
+///
+/// The `_method` query paramerter can be specified in a HTML form like so:
+///
+/// ```html
+/// <form method="POST" action="/item/1?_method=DELETE">
+///   <button type="submit">Delete item</button>
+/// </form>
+/// ```
+///
+/// # Examples
+///
+/// ```gleam
+/// fn handle_request(request: Request) -> Response {
+///   let request = wisp.method_override(request)
+///   // The method has now been overridden if appropriate
+/// }
+/// ```
+///
+pub fn method_override(request: HttpRequest(a)) -> HttpRequest(a) {
+  use <- bool.guard(when: request.method != http.Post, return: request)
+  {
+    use query <- result.try(request.get_query(request))
+    use value <- result.try(list.key_find(query, "_method"))
+    use method <- result.map(http.parse_method(value))
+
+    case method {
+      http.Put | http.Patch | http.Delete -> request.set_method(request, method)
+      _ -> request
+    }
+  }
+  |> result.unwrap(request)
+}
+
+// TODO: don't always return content too large. Other errors are possible, such as
+// network errors.
+/// A middleware function which reads the entire body of the request as a string.
+///
+/// This function does not cache the body in any way, so if you call this
+/// function (or any other body reading function) more than once it may hang or
+/// return an incorrect value, depending on the underlying web server. It is the
+/// responsibility of the caller to cache the body if it is needed multiple
+/// times.
+///
+/// If the body is larger than the `max_body_size` limit then a response
+/// with status code 413: Content too large will be returned to the client.
+///
+/// If the body is found not to be valid UTF-8 then a response with
+/// status code 400: Bad request will be returned to the client.
+///
+/// # Examples
+///
+/// ```gleam
+/// fn handle_request(request: Request) -> Response {
+///   use body <- wisp.require_string_body(request)
+///   // ...
+/// }
+/// ```
+///
+pub fn require_string_body(
+  request: Request,
+  next: fn(String) -> Response,
+) -> Response {
+  case read_body_bits(request) {
+    Ok(body) ->
+      case bit_array.to_string(body) {
+        Ok(body) -> next(body)
+        Error(_) -> bad_request(invalid_utf8)
+      }
+    Error(_) -> content_too_large()
+  }
+}
+
+// TODO: don't always return content too large. Other errors are possible, such as
+// network errors.
+/// A middleware function which reads the entire body of the request as a bit
+/// string.
+///
+/// This function does not cache the body in any way, so if you call this
+/// function (or any other body reading function) more than once it may hang or
+/// return an incorrect value, depending on the underlying web server. It is the
+/// responsibility of the caller to cache the body if it is needed multiple
+/// times.
+///
+/// If the body is larger than the `max_body_size` limit then a response
+/// with status code 413: Content too large will be returned to the client.
+///
+/// # Examples
+///
+/// ```gleam
+/// fn handle_request(request: Request) -> Response {
+///   use body <- wisp.require_string_body(request)
+///   // ...
+/// }
+/// ```
+///
+pub fn require_bit_array_body(
+  request: Request,
+  next: fn(BitArray) -> Response,
+) -> Response {
+  case read_body_bits(request) {
+    Ok(body) -> next(body)
+    Error(_) -> content_too_large()
+  }
+}
+
+// TODO: don't always return content to large. Other errors are possible, such as
+// network errors.
+/// Read the entire body of the request as a bit array.
+///
+/// You may instead wish to use the `require_bit_array_body` or the
+/// `require_string_body` middleware functions instead.
+///
+/// This function does not cache the body in any way, so if you call this
+/// function (or any other body reading function) more than once it may hang or
+/// return an incorrect value, depending on the underlying web server. It is the
+/// responsibility of the caller to cache the body if it is needed multiple
+/// times.
+///
+/// If the body is larger than the `max_body_size` limit then a response
+/// with status code 413: Content too large will be returned to the client.
+///
+pub fn read_body_bits(request: Request) -> Result(BitArray, Nil) {
+  let connection = request.body
+  read_body_loop(
+    connection.reader,
+    connection.read_chunk_size,
+    connection.max_body_size,
+    <<>>,
+  )
+}
+
+fn read_body_loop(
+  reader: internal.Reader,
+  read_chunk_size: Int,
+  max_body_size: Int,
+  accumulator: BitArray,
+) -> Result(BitArray, Nil) {
+  use chunk <- result.try(reader(read_chunk_size))
+  case chunk {
+    internal.ReadingFinished -> Ok(accumulator)
+    internal.Chunk(chunk, next) -> {
+      let accumulator = bit_array.append(accumulator, chunk)
+      case bit_array.byte_size(accumulator) > max_body_size {
+        True -> Error(Nil)
+        False ->
+          read_body_loop(next, read_chunk_size, max_body_size, accumulator)
+      }
+    }
+  }
+}
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub fn\|pub type" build/packages/gleam_json/src/gleam/json.gleam | sed -n "1,160p"'
+10:pub type Json
+12:pub type DecodeError {
+39:pub fn parse(
+88:pub fn parse_bits(
+117:pub fn to_string(json: Json) -> String {
+140:pub fn to_string_tree(json: Json) -> StringTree
+151:pub fn string(input: String) -> Json {
+168:pub fn bool(input: Bool) -> Json {
+185:pub fn int(input: Int) -> Json {
+202:pub fn float(input: Float) -> Json {
+219:pub fn null() -> Json {
+241:pub fn nullable(from input: Option(a), of inner_type: fn(a) -> Json) -> Json {
+260:pub fn object(entries: List(#(String, Json))) -> Json {
+277:pub fn array(from entries: List(a), of inner_type: fn(a) -> Json) -> Json {
+292:pub fn preprocessed_array(from: List(Json)) -> Json {
+310:pub fn dict(
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'sed -n "1,120p" build/packages/gleam_json/src/gleam/json.gleam; echo ---DECODE---; grep -n "pub fn" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam | sed -n "1,120p"'
+import gleam/bit_array
+import gleam/dict.{type Dict}
+import gleam/dynamic.{type Dynamic}
+import gleam/dynamic/decode
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string_tree.{type StringTree}
+
+pub type Json
+
+pub type DecodeError {
+  UnexpectedEndOfInput
+  UnexpectedByte(String)
+  UnexpectedSequence(String)
+  UnableToDecode(List(decode.DecodeError))
+}
+
+/// Decode a JSON string into dynamically typed data which can be decoded into
+/// typed data with the `gleam/dynamic` module.
+///
+/// ## Examples
+///
+/// ```gleam
+/// > parse("[1,2,3]", decode.list(of: decode.int))
+/// Ok([1, 2, 3])
+/// ```
+///
+/// ```gleam
+/// > parse("[", decode.list(of: decode.int))
+/// Error(UnexpectedEndOfInput)
+/// ```
+///
+/// ```gleam
+/// > parse("1", decode.string)
+/// Error(UnableToDecode([decode.DecodeError("String", "Int", [])]))
+/// ```
+///
+pub fn parse(
+  from json: String,
+  using decoder: decode.Decoder(t),
+) -> Result(t, DecodeError) {
+  do_parse(from: json, using: decoder)
+}
+
+@target(erlang)
+fn do_parse(
+  from json: String,
+  using decoder: decode.Decoder(t),
+) -> Result(t, DecodeError) {
+  let bits = bit_array.from_string(json)
+  parse_bits(bits, decoder)
+}
+
+@target(javascript)
+fn do_parse(
+  from json: String,
+  using decoder: decode.Decoder(t),
+) -> Result(t, DecodeError) {
+  use dynamic_value <- result.try(decode_string(json))
+  decode.run(dynamic_value, decoder)
+  |> result.map_error(UnableToDecode)
+}
+
+@external(javascript, "../gleam_json_ffi.mjs", "decode")
+fn decode_string(a: String) -> Result(Dynamic, DecodeError)
+
+/// Decode a JSON bit string into dynamically typed data which can be decoded
+/// into typed data with the `gleam/dynamic` module.
+///
+/// ## Examples
+///
+/// ```gleam
+/// > parse_bits(<<"[1,2,3]">>, decode.list(of: decode.int))
+/// Ok([1, 2, 3])
+/// ```
+///
+/// ```gleam
+/// > parse_bits(<<"[">>, decode.list(of: decode.int))
+/// Error(UnexpectedEndOfInput)
+/// ```
+///
+/// ```gleam
+/// > parse_bits(<<"1">>, decode.string)
+/// Error(UnableToDecode([decode.DecodeError("String", "Int", [])])),
+/// ```
+///
+pub fn parse_bits(
+  from json: BitArray,
+  using decoder: decode.Decoder(t),
+) -> Result(t, DecodeError) {
+  use dynamic_value <- result.try(decode_to_dynamic(json))
+  decode.run(dynamic_value, decoder)
+  |> result.map_error(UnableToDecode)
+}
+
+@external(erlang, "gleam_json_ffi", "decode")
+fn decode_to_dynamic(json: BitArray) -> Result(Dynamic, DecodeError) {
+  case bit_array.to_string(json) {
+    Ok(string) -> decode_string(string)
+    Error(Nil) -> Error(UnexpectedByte(""))
+  }
+}
+
+/// Convert a JSON value into a string.
+///
+/// Where possible prefer the `to_string_tree` function as it is faster than
+/// this function, and BEAM VM IO is optimised for sending `StringTree` data.
+///
+/// ## Examples
+///
+/// ```gleam
+/// > to_string(array([1, 2, 3], of: int))
+/// "[1,2,3]"
+/// ```
+///
+pub fn to_string(json: Json) -> String {
+  do_to_string(json)
+}
+
+---DECODE---
+351:pub fn subfield(
+395:pub fn run(data: Dynamic, decoder: Decoder(t)) -> Result(t, List(DecodeError)) {
+434:pub fn at(path: List(segment), inner: Decoder(a)) -> Decoder(a) {
+509:pub fn success(data: t) -> Decoder(t) {
+515:pub fn decode_error(
+555:pub fn field(
+610:pub fn optional_field(
+646:pub fn optionally_at(
+831:pub fn list(of inner: Decoder(a)) -> Decoder(List(a)) {
+862:pub fn dict(
+910:pub fn optional(inner: Decoder(a)) -> Decoder(Option(a)) {
+933:pub fn map(decoder: Decoder(a), transformer: fn(a) -> b) -> Decoder(b) {
+942:pub fn map_errors(
+966:pub fn collapse_errors(decoder: Decoder(a), name: String) -> Decoder(a) {
+980:pub fn then(decoder: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+1010:pub fn one_of(
+1056:pub fn failure(placeholder: a, expected name: String) -> Decoder(a) {
+1080:/// pub fn int_decoder() -> Decoder(Int) {
+1099:pub fn new_primitive_decoder(
+1134:pub fn recursive(inner: fn() -> Decoder(a)) -> Decoder(a) {
+1153:pub fn identity(value: anything) -> anything {
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'sed -n "540,700p" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam; echo ---OPTION---; sed -n "900,940p" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam; echo ---ONE_OF---; sed -n "1000,1060p" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam'
+///   use name <- decode.field("name", string)
+///   use email <- decode.field("email", string)
+///   decode.success(SignUp(name: name, email: email))
+/// }
+///
+/// let result = decode.run(data, decoder)
+/// assert result == Ok(SignUp(name: "Lucy", email: "lucy@example.com"))
+/// ```
+///
+/// If you wish to decode a value that is more deeply nested within the dynamic
+/// data, see [`subfield`](#subfield) and [`at`](#at).
+///
+/// If you wish to return a default in the event that a field is not present,
+/// see [`optional_field`](#optional_field) and / [`optionally_at`](#optionally_at).
+///
+pub fn field(
+  field_name: name,
+  field_decoder: Decoder(t),
+  next: fn(t) -> Decoder(final),
+) -> Decoder(final) {
+  let decode_field = field_decoder.function
+
+  Decoder(function: fn(data) {
+    let lookup_error = fn(errors) {
+      let #(placeholder, _) = decode_field(data)
+      continue_with_errors(next, data, placeholder, errors)
+    }
+
+    case lookup_field(data, field_name) {
+      Found(child) ->
+        case decode_field(child) {
+          #(value, []) -> next(value).function(data)
+          #(value, errors) -> {
+            let errors = prefix_errors(field_name, errors)
+            continue_with_errors(next, data, value, errors)
+          }
+        }
+      Missing -> lookup_error(missing_field_error(field_name))
+      InvalidIndex -> lookup_error(decode_error("Indexable", data))
+      InvalidKey -> lookup_error(decode_error("Dict", data))
+    }
+  })
+}
+
+/// Run a decoder on a field of a `Dynamic` value, decoding the value if it is
+/// of the desired type, or returning errors. The given default value is
+/// returned if there is no field for the specified key.
+///
+/// This function will index into dictionaries with any key type, and if the key is
+/// an int then it'll also index into Erlang tuples and JavaScript arrays, and
+/// the first eight elements of Gleam lists.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let data =
+///   dynamic.properties([
+///     #(dynamic.string("name"), dynamic.string("Lucy")),
+///   ])
+///
+/// let decoder = {
+///   use name <- decode.field("name", string)
+///   use email <- decode.optional_field("email", "n/a", string)
+///   decode.success(SignUp(name: name, email: email))
+/// }
+///
+/// let result = decode.run(data, decoder)
+/// assert result == Ok(SignUp(name: "Lucy", email: "n/a"))
+/// ```
+///
+pub fn optional_field(
+  key: name,
+  default: t,
+  field_decoder: Decoder(t),
+  next: fn(t) -> Decoder(final),
+) -> Decoder(final) {
+  let decode_field = field_decoder.function
+
+  Decoder(function: fn(data) {
+    case optional_step(data, key, default, decode_field) {
+      #(value, []) -> next(value).function(data)
+      #(value, errors) -> continue_with_errors(next, data, value, errors)
+    }
+  })
+}
+
+/// A decoder that decodes a value that is nested within other values. For
+/// example, decoding a value that is within some deeply nested JSON objects.
+///
+/// This function will index into dictionaries with any key type, and if the key is
+/// an int then it'll also index into Erlang tuples and JavaScript arrays, and
+/// the first eight elements of Gleam lists.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let decoder = decode.optionally_at(["one", "two"], 100, decode.int)
+///
+/// let data =
+///   dynamic.properties([
+///     #(dynamic.string("one"), dynamic.properties([])),
+///   ])
+///
+/// assert decode.run(data, decoder) == Ok(100)
+/// ```
+///
+pub fn optionally_at(
+  path: List(segment),
+  default: a,
+  inner: Decoder(a),
+) -> Decoder(a) {
+  let function =
+    list.fold_right(over: path, from: inner.function, with: fn(inner, key) {
+      fn(data) { optional_step(data, key, default, inner) }
+    })
+
+  Decoder(function:)
+}
+
+fn optional_step(
+  data: Dynamic,
+  key: key,
+  default: a,
+  inner: fn(Dynamic) -> #(a, List(DecodeError)),
+) -> #(a, List(DecodeError)) {
+  case lookup_field(data, key) {
+    Found(child) ->
+      case inner(child) {
+        #(_, []) as result -> result
+        #(value, errors) -> #(value, prefix_errors(key, errors))
+      }
+    Missing -> #(default, [])
+    InvalidIndex -> #(default, decode_error("Indexable", data))
+    InvalidKey -> #(default, decode_error("Dict", data))
+  }
+}
+
+/// A decoder that decodes `String` values.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let result = decode.run(dynamic.string("Hello!"), decode.string)
+/// assert result == Ok("Hello!")
+/// ```
+///
+pub const string: Decoder(String) = Decoder(decode_string)
+
+fn decode_string(data: Dynamic) -> #(String, List(DecodeError)) {
+  case is_string(data) {
+    True -> #(unsafe_cast_from_dynamic(data), [])
+    False -> #("", decode_error("String", data))
+  }
+}
+
+@external(javascript, "../../gleam_stdlib.mjs", "is_string")
+fn is_string(data: Dynamic) -> Bool {
+  is_bit_array(data) && bit_array.is_utf8(unsafe_cast_from_dynamic(data))
+}
+
+/// A decoder that decodes `Bool` values.
+---OPTION---
+/// ```gleam
+/// let result = decode.run(dynamic.int(100), decode.optional(decode.int))
+/// assert result == Ok(option.Some(100))
+/// ```
+///
+/// ```gleam
+/// let result = decode.run(dynamic.nil(), decode.optional(decode.int))
+/// assert result == Ok(option.None)
+/// ```
+///
+pub fn optional(inner: Decoder(a)) -> Decoder(Option(a)) {
+  let decode_value = inner.function
+  Decoder(function: fn(data) {
+    case is_null(data) {
+      True -> #(option.None, [])
+      False -> {
+        let #(data, errors) = decode_value(data)
+        #(option.Some(data), errors)
+      }
+    }
+  })
+}
+
+/// Apply a transformation function to any value decoded by the decoder.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let decoder = decode.int |> decode.map(int.to_string)
+/// let result = decode.run(dynamic.int(1000), decoder)
+/// assert result == Ok("1000")
+/// ```
+///
+pub fn map(decoder: Decoder(a), transformer: fn(a) -> b) -> Decoder(b) {
+  Decoder(function: fn(d) {
+    let #(data, errors) = decoder.function(d)
+    #(transformer(data), errors)
+  })
+}
+
+/// Apply a transformation function to any errors returned by the decoder.
+---ONE_OF---
+///
+/// ```gleam
+/// let decoder =
+///   decode.one_of(decode.string, or: [
+///     decode.int |> decode.map(int.to_string),
+///     decode.float |> decode.map(float.to_string),
+///   ])
+/// assert decode.run(dynamic.int(1000), decoder) == Ok("1000")
+/// ```
+///
+pub fn one_of(
+  first: Decoder(a),
+  or alternatives: List(Decoder(a)),
+) -> Decoder(a) {
+  Decoder(function: fn(dynamic_data) {
+    let #(_, errors) as layer = first.function(dynamic_data)
+    case errors {
+      [] -> layer
+      [_, ..] -> run_decoders(dynamic_data, layer, alternatives)
+    }
+  })
+}
+
+fn run_decoders(
+  data: Dynamic,
+  failure: #(a, List(DecodeError)),
+  decoders: List(Decoder(a)),
+) -> #(a, List(DecodeError)) {
+  case decoders {
+    [] -> failure
+
+    [decoder, ..decoders] -> {
+      let #(_, errors) as layer = decoder.function(data)
+      case errors {
+        [] -> layer
+        [_, ..] -> run_decoders(data, failure, decoders)
+      }
+    }
+  }
+}
+
+/// Define a decoder that always fails.
+///
+/// The first parameter is a "placeholder" value, which is some default value that the
+/// decoder uses internally in place of the value that would have been produced
+/// if the decoder was successful. It doesn't matter what this value is, it is
+/// never returned by the decoder or shown to the user, so pick some arbitrary
+/// value. If it is an int you might pick `0`, if it is a list you might pick
+/// `[]`.
+///
+/// The second parameter is the name of the type that has failed to decode.
+///
+/// ```gleam
+/// decode.failure(User(name: "", score: 0, tags: []), expected: "User")
+/// ```
+///
+pub fn failure(placeholder: a, expected name: String) -> Decoder(a) {
+  Decoder(function: fn(d) { #(placeholder, decode_error(name, d)) })
+}
+
+/// Create a decoder for a new data type from a decoding function.
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'sed -n "1838,1885p" build/packages/wisp/src/wisp.gleam; echo ---MIST--- && grep -n "pub fn\|pub type" build/packages/mist/src/mist.gleam | head -60'
+// Cryptography
+//
+
+/// Generate a random string of the given length.
+///
+/// This string is URL safe and generated in a strong-random fashion, making it
+/// suitable for security purposes.
+///
+pub fn random_string(length: Int) -> String {
+  internal.random_string(length)
+}
+
+/// Sign a message which can later be verified using the `verify_signed_message`
+/// function to detect if the message has been tampered with.
+///
+/// Signed messages are not encrypted and can be read by anyone. They are not
+/// suitable for storing sensitive information.
+///
+/// This function uses the secret key base from the request. If the secret
+/// changes then the signature will no longer be verifiable.
+///
+pub fn sign_message(
+  request: Request,
+  message: BitArray,
+  algorithm: crypto.HashAlgorithm,
+) -> String {
+  crypto.sign_message(message, <<request.body.secret_key_base:utf8>>, algorithm)
+}
+
+/// Verify a signed message which was signed using the `sign_message` function.
+///
+/// Returns the content of the message if the signature is valid, otherwise
+/// returns an error.
+///
+/// This function uses the secret key base from the request. If the secret
+/// changes then the signature will no longer be verifiable.
+///
+pub fn verify_signed_message(
+  request: Request,
+  message: String,
+) -> Result(BitArray, Nil) {
+  crypto.verify_signed_message(message, <<request.body.secret_key_base:utf8>>)
+}
+
+//
+// Cookies
+//
+
+---MIST---
+44:pub type Connection =
+53:pub fn continue(state: state) -> Next(state, user_message) {
+57:pub fn with_selector(
+67:pub fn stop() -> Next(state, user_message) {
+71:pub fn stop_abnormal(reason: String) -> Next(state, user_message) {
+88:pub type IpAddress {
+95:pub fn ip_address_to_string(address: IpAddress) -> String {
+113:pub type ConnectionInfo {
+117:pub fn connection_info_to_string(connection_info: ConnectionInfo) -> String {
+139:pub fn get_connection_info(conn: Connection) -> Result(ConnectionInfo, Nil) {
+157:pub type ResponseData {
+168:pub type FileError {
+189:pub fn send_file(
+212:pub type ReadError {
+220:pub fn read_body(
+244:pub type Chunk {
+366:pub fn stream(
+422:pub fn new(handler: fn(Request(in)) -> Response(out)) -> Builder(in, out) {
+447:pub fn port(builder: Builder(in, out), port: Int) -> Builder(in, out) {
+454:pub fn read_request_body(
+470:pub fn after_start(
+481:pub fn bind(builder: Builder(in, out), interface: String) -> Builder(in, out) {
+490:pub fn with_ipv6(builder: Builder(in, out)) -> Builder(in, out) {
+495:pub fn with_tls(
+526:pub type Port {
+532:pub fn start(
+585:pub fn supervised(
+592:pub type WebsocketMessage(custom) {
+625:pub fn websocket(
+694:pub type WebsocketConnection =
+698:pub fn send_binary_frame(
+721:pub fn send_text_frame(
+764:pub fn event(data: StringTree) -> SSEEvent {
+769:pub fn event_id(event: SSEEvent, id: String) -> SSEEvent {
+774:pub fn event_name(event: SSEEvent, name: String) -> SSEEvent {
+779:pub fn event_retry(event: SSEEvent, retry: Int) -> SSEEvent {
+792:pub fn server_sent_events(
+859:pub fn send_event(conn: SSEConnection, event: SSEEvent) -> Result(Nil, Nil) {
+892:pub type ChunkNext(state) {
+898:pub fn chunked(
+961:pub fn send_chunk(connection: Connection, data: BitArray) -> Result(Nil, Nil) {
+975:pub fn chunk_continue(state: state) -> ChunkNext(state) {
+979:pub fn chunk_stop() -> ChunkNext(state) {
+983:pub fn chunk_stop_abnormal(reason: String) -> ChunkNext(state) {
+[0m
+[0m$ [0mgrep -n -A4 'name = "gleam_crypto"' manifest.toml; grep -n -A4 'name = "gleam_json"' manifest.toml; grep -n -A4 'name = "gleam_time"' manifest.toml
+10:  { name = "gleam_crypto", version = "1.6.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_crypto", source = "hex", outer_checksum = "2DE9E4EF53CF6FEE049D4F765731F7178F7A11AEFAE00EEE63BF7536B354AD3F" },
+11-  { name = "gleam_erlang", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_erlang", source = "hex", outer_checksum = "1124AD3AA21143E5AF0FC5CF3D9529F6DB8CA03E43A55711B60B6B7B3874375C" },
+12-  { name = "gleam_http", version = "4.5.0", build_tools = ["gleam"], requirements = ["gleam_stdlib", "splitter"], otp_app = "gleam_http", source = "hex", outer_checksum = "38D7E5698759D44F21436F365259F7015104F6FAFA23181CD0B2BB0E5B67BE2B" },
+13-  { name = "gleam_json", version = "3.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_json", source = "hex", outer_checksum = "44FDAA8847BE8FC48CA7A1C089706BD54BADCC4C45B237A992EDDF9F2CDB2836" },
+14-  { name = "gleam_otp", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_stdlib"], otp_app = "gleam_otp", source = "hex", outer_checksum = "DE4CA6850842F0266EE95317A25DD6A0A0F20CDFAB7C0ADC2E63251D7C3C72EC" },
+13:  { name = "gleam_json", version = "3.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_json", source = "hex", outer_checksum = "44FDAA8847BE8FC48CA7A1C089706BD54BADCC4C45B237A992EDDF9F2CDB2836" },
+14-  { name = "gleam_otp", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_stdlib"], otp_app = "gleam_otp", source = "hex", outer_checksum = "DE4CA6850842F0266EE95317A25DD6A0A0F20CDFAB7C0ADC2E63251D7C3C72EC" },
+15-  { name = "gleam_stdlib", version = "1.3.1", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "69D902D3C23D5559956C5C1A2FAFD5B33CFEC98BD0E9BDD9309A45F2BA9FBA7D" },
+16-  { name = "gleam_time", version = "1.12.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_time", source = "hex", outer_checksum = "1F9C6BA63410F75B31BA4762720EA81933CE9137EC35FFB9BB7CD32700CA8034" },
+17-  { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
+16:  { name = "gleam_time", version = "1.12.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_time", source = "hex", outer_checksum = "1F9C6BA63410F75B31BA4762720EA81933CE9137EC35FFB9BB7CD32700CA8034" },
+17-  { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
+18-  { name = "glisten", version = "9.0.1", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_otp", "gleam_stdlib", "logging"], otp_app = "glisten", source = "hex", outer_checksum = "7795AA50830656F3A0316A6B26595F893C83272DA901B3405E31339CAA31A10B" },
+19-  { name = "gramps", version = "6.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_http", "gleam_stdlib"], otp_app = "gramps", source = "hex", outer_checksum = "D55636072DEE173F6586A5679D3C02EC7A0DE3F8646B78C351B72908FF223DF7" },
+20-  { name = "houdini", version = "1.2.1", build_tools = ["gleam"], requirements = [], otp_app = "houdini", source = "hex", outer_checksum = "6F8AC2F12974567FB744BEA66AC93CEB76AAEA19AD28564623F76CDA9BC26A85" },
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub fn" build/packages/gleam_stdlib/src/gleam/bit_array.gleam | sed -n "1,120p"; echo ---INT---; grep -n "pub fn to_base\|pub fn parse" build/packages/gleam_stdlib/src/gleam/int.gleam'
+14:pub fn from_string(x: String) -> BitArray
+20:pub fn bit_size(x: BitArray) -> Int
+26:pub fn byte_size(x: BitArray) -> Int
+30:pub fn pad_to_bytes(data: BitArray) -> BitArray {
+52:pub fn append(to first: BitArray, suffix second: BitArray) -> BitArray {
+66:pub fn slice(
+73:pub fn is_utf8(bits: BitArray) -> Bool {
+181:pub fn to_string(bits: BitArray) -> Result(String, Nil) {
+205:pub fn concat(bit_arrays: List(BitArray)) -> BitArray
+214:pub fn base64_encode(input: BitArray, padding: Bool) -> String
+218:pub fn base64_decode(encoded: String) -> Result(BitArray, Nil) {
+236:pub fn base64_url_encode(input: BitArray, padding: Bool) -> String {
+246:pub fn base64_url_decode(encoded: String) -> Result(BitArray, Nil) {
+260:pub fn base16_encode(input: BitArray) -> String
+266:pub fn base16_decode(input: String) -> Result(BitArray, Nil)
+283:pub fn inspect(input: BitArray) -> String {
+329:pub fn compare(a: BitArray, with b: BitArray) -> order.Order {
+369:pub fn starts_with(bits: BitArray, prefix: BitArray) -> Bool {
+---INT---
+98:pub fn parse(string: String) -> Result(Int, Nil)
+177:pub fn to_base_string(x: Int, base: Int) -> Result(String, Nil) {
+196:pub fn to_base2(x: Int) -> String {
+208:pub fn to_base8(x: Int) -> String {
+220:pub fn to_base16(x: Int) -> String {
+232:pub fn to_base36(x: Int) -> String {
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub fn get_header\|pub fn method\|pub fn path_segments\|pub type Request" build/packages/wisp/src/wisp.gleam | head -30; sed -n "550,600p" build/packages/wisp/src/wisp.gleam; echo ---HTTP---; grep -n "pub fn parse_method\|pub type Method\|pub const post\|pub const get\|pub const put\|pub const delete" build/packages/gleam_http/src/gleam/http.gleam | head -40'
+324:pub fn method_not_allowed(allowed methods: List(Method)) -> Response {
+677:pub type Request =
+768:pub fn method_override(request: HttpRequest(a)) -> HttpRequest(a) {
+///
+pub type Connection =
+  internal.Connection
+
+type BufferedReader {
+  BufferedReader(reader: internal.Reader, buffer: BitArray)
+}
+
+type Quotas {
+  Quotas(body: Int, files: Int)
+}
+
+fn decrement_body_quota(quotas: Quotas, size: Int) -> Result(Quotas, Response) {
+  let quotas = Quotas(..quotas, body: quotas.body - size)
+  case quotas.body < 0 {
+    True -> Error(content_too_large())
+    False -> Ok(quotas)
+  }
+}
+
+fn decrement_quota(quota: Int, size: Int) -> Result(Int, Response) {
+  case quota - size {
+    quota if quota < 0 -> Error(content_too_large())
+    quota -> Ok(quota)
+  }
+}
+
+fn buffered_read(
+  reader: BufferedReader,
+  chunk_size: Int,
+) -> Result(internal.Read, Nil) {
+  case reader.buffer {
+    <<>> -> reader.reader(chunk_size)
+    _ -> Ok(internal.Chunk(reader.buffer, reader.reader))
+  }
+}
+
+/// Set the maximum permitted size of a request body of the request in bytes.
+///
+/// If a body is larger than this size attempting to read the body will result
+/// in a response with status code 413: Content too large will be returned to the
+/// client.
+///
+/// This limit only applies for headers and bodies that get read into memory.
+/// Part of a multipart body that contain files and so are streamed to disc
+/// instead use the `max_files_size` limit.
+///
+pub fn set_max_body_size(request: Request, size: Int) -> Request {
+  internal.Connection(..request.body, max_body_size: size)
+  |> request.set_body(request, _)
+}
+---HTTP---
+14:pub type Method {
+48:pub fn parse_method(method: String) -> Result(Method, Nil) {
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'sed -n "677,735p" build/packages/wisp/src/wisp.gleam; grep -n "pub fn" build/packages/wisp/src/wisp.gleam | sed -n "30,60p"; sed -n "1,70p" build/packages/gleam_http/src/gleam/http.gleam'
+pub type Request =
+  HttpRequest(internal.Connection)
+
+/// This middleware function ensures that the request has a specific HTTP
+/// method, returning a response with status code 405: Method not allowed
+/// if the method is not correct.
+///
+/// # Examples
+///
+/// ```gleam
+/// fn handle_request(request: Request) -> Response {
+///   use <- wisp.require_method(request, http.Patch)
+///   // ...
+/// }
+/// ```
+///
+pub fn require_method(
+  request: HttpRequest(t),
+  method: Method,
+  next: fn() -> Response,
+) -> Response {
+  case request.method == method {
+    True -> next()
+    False -> method_not_allowed(allowed: [method])
+  }
+}
+
+// TODO: re-export once Gleam has a syntax for that
+/// Return the non-empty segments of a request path.
+///
+/// # Examples
+///
+/// ```gleam
+/// > request.new()
+/// > |> request.set_path("/one/two/three")
+/// > |> wisp.path_segments
+/// ["one", "two", "three"]
+/// ```
+///
+pub const path_segments = request.path_segments
+
+// TODO: re-export once Gleam has a syntax for that
+/// Set a given header to a given value, replacing any existing value.
+///
+/// # Examples
+///
+/// ```gleam
+/// > wisp.ok()
+/// > |> wisp.set_header("content-type", "application/json")
+/// Request(200, [#("content-type", "application/json")], Text("OK"))
+/// ```
+///
+pub const set_header = response.set_header
+
+/// Parse the query parameters of a request into a list of key-value pairs. The
+/// `key_find` function in the `gleam/list` stdlib module may be useful for
+/// finding values in the list.
+///
+/// Query parameter names do not have to be unique and so may appear multiple
+651:pub fn get_max_files_size(request: Request) -> Int {
+663:pub fn set_read_chunk_size(request: Request, size: Int) -> Request {
+671:pub fn get_read_chunk_size(request: Request) -> Int {
+693:pub fn require_method(
+738:pub fn get_query(request: Request) -> List(#(String, String)) {
+768:pub fn method_override(request: HttpRequest(a)) -> HttpRequest(a) {
+808:pub fn require_string_body(
+845:pub fn require_bit_array_body(
+871:pub fn read_body_bits(request: Request) -> Result(BitArray, Nil) {
+937:pub fn require_form(
+971:pub fn require_content_type(
+1013:pub fn require_json(request: Request, next: fn(Dynamic) -> Response) -> Response {
+1296:pub fn rescue_crashes(handler: fn() -> Response) -> Response {
+1361:pub fn log_request(req: Request, handler: fn() -> Response) -> Response {
+1416:pub fn serve_static(
+1489:pub fn parse_range_header(range_header: String) -> Result(Range, Nil) {
+1637:pub fn handle_head(
+1662:pub fn new_temporary_file(
+1678:pub fn delete_temporary_files(
+1713:pub fn configure_logger() -> Nil {
+1753:pub fn set_logger_level(log_level: LogLevel) -> Nil {
+1763:pub fn log_emergency(message: String) -> Nil {
+1773:pub fn log_alert(message: String) -> Nil {
+1783:pub fn log_critical(message: String) -> Nil {
+1793:pub fn log_error(message: String) -> Nil {
+1803:pub fn log_warning(message: String) -> Nil {
+1813:pub fn log_notice(message: String) -> Nil {
+1823:pub fn log_info(message: String) -> Nil {
+1833:pub fn log_debug(message: String) -> Nil {
+1846:pub fn random_string(length: Int) -> String {
+1859:pub fn sign_message(
+//// Functions and types for working with HTTP Gleam.
+
+import gleam/bit_array
+import gleam/bool
+import gleam/list
+import gleam/result
+import gleam/string
+import gleam/uri
+import splitter
+
+/// HTTP standard methods as defined by [RFC 2616](https://tools.ietf.org/html/rfc2616),
+/// [RFC 5789](https://tools.ietf.org/html/rfc5789),
+/// and [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008.html).
+pub type Method {
+  /// GET requests a resource from a server. It is safe, idempotent, cachable,
+  /// and should not have a request body.
+  Get
+  /// POST sends data to a server.
+  Post
+  /// PATCH performs a partial update to a resource on a server.
+  Patch
+  /// PUT sends data to a server. It is idempotent.
+  Put
+  /// DELETE deletes a resource from a server. It should not have a request
+  /// body.
+  Delete
+  /// HEAD requests metadata about a resource from a server. It is safe,
+  /// idempotent, cachable, and should not have a request body.
+  Head
+  /// TRACE performs a message loop-back test along the path to the target
+  /// resource. It should not have a request body.
+  /// OPTIONS requests information about what requests are permitted to a
+  /// resource, i.e. HTTP methods and CORS.
+  Options
+  Trace
+  /// CONNECT requests that a proxy connects to a specified server and forward
+  /// data to and from it. It should not have a request body or a response
+  /// body.
+  ///
+  /// Proxies that support this should only do so for known trustworthy
+  /// clients.
+  Connect
+
+  /// Non-standard but valid HTTP methods.
+  Other(String)
+}
+
+pub fn parse_method(method: String) -> Result(Method, Nil) {
+  case method {
+    "CONNECT" -> Ok(Connect)
+    "DELETE" -> Ok(Delete)
+    "GET" -> Ok(Get)
+    "HEAD" -> Ok(Head)
+    "OPTIONS" -> Ok(Options)
+    "PATCH" -> Ok(Patch)
+    "POST" -> Ok(Post)
+    "PUT" -> Ok(Put)
+    "TRACE" -> Ok(Trace)
+    method ->
+      case is_valid_token(method) {
+        True -> Ok(Other(method))
+        False -> Error(Nil)
+      }
+  }
+}
+
+// A token is defined as:
+//
+//   token         = 1*tchar
+//
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub fn" build/packages/gleam_http/src/gleam/http/request.gleam | head -60; echo ---; grep -rn "get_header" build/packages/wisp/src/*.gleam | head'
+30:pub fn to_uri(request: Request(body)) -> Uri {
+44:pub fn from_uri(uri: Uri) -> Result(Request(String), Nil) {
+75:pub fn get_header(request: Request(body), key: String) -> Result(String, Nil) {
+86:pub fn set_header(
+103:pub fn prepend_header(
+114:pub fn set_body(req: Request(old_body), body: new_body) -> Request(new_body) {
+120:pub fn map(
+140:pub fn path_segments(request: Request(body)) -> List(String) {
+146:pub fn get_query(
+158:pub fn set_query(
+175:pub fn set_method(req: Request(body), method: Method) -> Request(body) {
+182:pub fn new() -> Request(String) {
+197:pub fn to(url: String) -> Result(Request(String), Nil) {
+205:pub fn set_scheme(req: Request(body), scheme: Scheme) -> Request(body) {
+211:pub fn set_host(req: Request(body), host: String) -> Request(body) {
+217:pub fn set_port(req: Request(body), port: Int) -> Request(body) {
+223:pub fn set_path(req: Request(body), path: String) -> Request(body) {
+234:pub fn set_cookie(
+257:pub fn get_cookies(req: Request(body)) -> List(#(String, String)) {
+272:pub fn remove_cookie(req: Request(body), name: String) -> Request(body) {
+---
+1536:      request.get_header(req, "range") |> result.replace_error(resp),
+1612:  case request.get_header(req, "if-none-match") {
+1942:      case request.get_header(request, "x-forwarded-proto") {
+2072:  let origin = case request.get_header(request, "origin") {
+2073:    Error(_) -> request.get_header(request, "referer")
+2080:  let host = request.get_header(request, "host")
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub const dynamic\|pub const string\|pub const int\|pub const bool\|pub const float" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam; grep -n "pub fn is_null" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam; grep -n "pub fn field\|pub fn optional_field" build/packages/gleam_stdlib/src/gleam/dynamic/decode.gleam | head'
+686:pub const string: Decoder(String) = Decoder(decode_string)
+709:pub const bool: Decoder(Bool) = Decoder(decode_bool)
+738:pub const int: Decoder(Int) = Decoder(decode_int)
+767:pub const float: Decoder(Float) = Decoder(decode_float)
+789:pub const dynamic: Decoder(Dynamic) = Decoder(decode_dynamic)
+555:pub fn field(
+610:pub fn optional_field(
+[0m
+[0m$ [0mdocker run --rm --entrypoint sh workspace-app -c 'grep -n "pub fn lowercase\|pub fn uppercase\|pub fn trim\|pub fn contains\|pub fn split\|pub fn length\|pub fn to_graphemes\|pub fn starts_with\|pub fn replace" build/packages/gleam_stdlib/src/gleam/string.gleam'
+62:pub fn length(string: String) -> Int
+95:pub fn replace(
+119:pub fn lowercase(string: String) -> String
+134:pub fn uppercase(string: String) -> String
+303:pub fn contains(does haystack: String, contain needle: String) -> Bool
+315:pub fn starts_with(string: String, prefix: String) -> Bool
+339:pub fn split(string: String, on substring: String) -> List(String) {
+365:pub fn split_once(
+572:pub fn trim(string: String) -> String {
+593:pub fn trim_start(string: String) -> String {
+606:pub fn trim_end(string: String) -> String {
+643:pub fn to_graphemes(string: String) -> List(String) {
+[0m
+[0m← [0mWrite priv/migrations/002_auth_clients.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/app/util.gleam
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/app/util.gleam
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app/util.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+@@ -2,9 +2,8 @@
+ import gleam/dynamic.{type Dynamic}
+ import gleam/dynamic/decode
+ import gleam/json
+ import gleam/option.{type Option}
+-import gleam/result
+ import gleam/string
+ import pog
+ import wisp
+ import wisp.{type Request, type Response}
+
+[0m
+[0m← [0mEdit src/app/util.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+@@ -86,8 +86,4 @@
+ 
+ pub fn non_blank(value: String) -> Bool {
+   value |> string.trim != ""
+ }
+-
+-pub fn ok_or_nil(result: Result(a, b)) -> Result(a, Nil) {
+-  result |> result.replace_error(Nil)
+-}
+
+[0m
+[0m← [0mWrite src/app/auth.gleam
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/app/clients.gleam
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app/clients.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/clients.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/clients.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/clients.gleam
+@@ -70,13 +70,12 @@
+     |> pog.parameter(pog.text(principal.organization_id))
+     |> pog.returning(client_decoder())
+     |> pog.execute(on: db)
+   {
+-    Ok(returned) ->
+-      returned.rows
+-      |> list.map(client_json)
+-      |> json.array(of: json.identity)
+-      |> util.json_ok(_, 200)
++    Ok(returned) -> {
++      let items = list.map(returned.rows, client_json)
++      util.json_ok(json.array(items, of: fn(item) { item }), 200)
++    }
+     Error(_) -> util.internal_error()
+   }
+ }
+ 
+
+[0m
+[0m← [0mWrite src/app/pages.gleam
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/app.gleam
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+@@ -42,31 +42,29 @@
+   case wisp.path_segments(req) {
+     ["health"] -> health(ctx)
+     ["login"] -> pages.login()
+     ["register"] -> pages.register()
+-    ["api", "auth", "register"] -> only_post(req, auth.register(req, ctx.db))
+-    ["api", "auth", "login"] -> only_post(req, auth.login(req, ctx.db))
+-    ["api", "auth", "me"] -> only_get(req, auth.me(req, ctx.db))
++    ["api", "auth", "register"] ->
++      case req.method {
++        http.Post -> auth.register(req, ctx.db)
++        _ -> wisp.method_not_allowed([http.Post])
++      }
++    ["api", "auth", "login"] ->
++      case req.method {
++        http.Post -> auth.login(req, ctx.db)
++        _ -> wisp.method_not_allowed([http.Post])
++      }
++    ["api", "auth", "me"] ->
++      case req.method {
++        http.Get -> auth.me(req, ctx.db)
++        _ -> wisp.method_not_allowed([http.Get])
++      }
+     ["api", "clients"] -> clients.handle_collection(req, ctx.db)
+     ["api", "clients", id] -> clients.handle_item(req, ctx.db, id)
+     _ -> wisp.not_found()
+   }
+ }
+ 
+-fn only_get(req: Request, response: Response) -> Response {
+-  case req.method {
+-    http.Get -> response
+-    _ -> wisp.method_not_allowed([http.Get])
+-  }
+-}
+-
+-fn only_post(req: Request, response: Response) -> Response {
+-  case req.method {
+-    http.Post -> response
+-    _ -> wisp.method_not_allowed([http.Post])
+-  }
+-}
+-
+ fn health(ctx: Context) -> Response {
+   case pog.query("select 1") |> pog.execute(on: ctx.db) {
+     Ok(_) -> wisp.json_response("{\"status\":\"ok\"}", 200)
+     Error(_) -> wisp.json_response("{\"status\":\"db_down\"}", 503)
+
+[0m
+[0m← [0mEdit gleam.toml
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/gleam.toml
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/gleam.toml
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/gleam.toml
+@@ -20,8 +20,9 @@
+ mist = ">= 6.0.3 and < 7.0.0"
+ gleam_erlang = ">= 1.3.0 and < 2.0.0"
+ gleam_http = ">= 4.5.0 and < 5.0.0"
+ gleam_json = ">= 3.1.0 and < 4.0.0"
++gleam_crypto = ">= 1.6.0 and < 2.0.0"
+ pog = ">= 4.1.0 and < 5.0.0"
+ lustre = ">= 5.8.0 and < 6.0.0"
+ 
+ [dev-dependencies]
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -80
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 767B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 57B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+#5 resolve ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 28.71kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apk add --no-cache postgresql-client
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY gleam.toml manifest.toml* ./
+#9 DONE 0.0s
+
+#10 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+#10 0.192   Resolving versions
+#10 1.556 Downloading packages
+#10 1.671  Downloaded 29 packages in 0.11s
+#10 DONE 1.8s
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+#12 0.171 error: These files have not been formatted
+#12 0.171 
+#12 0.171   - src/app/auth.gleam
+#12 0.171   - src/app/clients.gleam
+#12 0.171   - src/app/util.gleam
+#12 0.171 
+#12 0.171 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+0.171 error: These files have not been formatted
+0.171 
+0.171   - src/app/auth.gleam
+0.171   - src/app/clients.gleam
+0.171   - src/app/util.gleam
+0.171 
+0.171 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mdocker run --rm -v "$PWD":/app -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine gleam format src && echo formatted
+Unable to find image 'ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine' locally
+v1.14.0-erlang-alpine: Pulling from gleam-lang/gleam
+Digest: sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+Status: Downloaded newer image for ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+formatted
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -100
+#12 7.782    │
+#12 7.782 32 │ pub fn invalid_json() -> Response {
+#12 7.782    │                          ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:36:26
+#12 7.782    │
+#12 7.782 36 │ pub fn unauthorized() -> Response {
+#12 7.782    │                          ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:44:23
+#12 7.782    │
+#12 7.782 44 │ pub fn not_found() -> Response {
+#12 7.782    │                       ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:48:25
+#12 7.782    │
+#12 7.782 48 │ pub fn email_taken() -> Response {
+#12 7.782    │                         ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:52:33
+#12 7.782    │
+#12 7.782 52 │ pub fn invalid_credentials() -> Response {
+#12 7.782    │                                 ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:56:28
+#12 7.782    │
+#12 7.782 56 │ pub fn internal_error() -> Response {
+#12 7.782    │                            ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:60:23
+#12 7.782    │
+#12 7.782 60 │ pub fn read_json(req: Request) -> Result(Dynamic, Response) {
+#12 7.782    │                       ^^^^^^^
+#12 7.782 
+#12 7.782 The type `Request` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:60:51
+#12 7.782    │
+#12 7.782 60 │ pub fn read_json(req: Request) -> Result(Dynamic, Response) {
+#12 7.782    │                                                   ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 7.782 error: Unknown type
+#12 7.782    ┌─ /app/src/app/util.gleam:75:50
+#12 7.782    │
+#12 7.782 75 │ pub fn json_ok(value: json.Json, status: Int) -> Response {
+#12 7.782    │                                                  ^^^^^^^^
+#12 7.782 
+#12 7.782 The type `Response` is not defined or imported in this module.
+#12 7.782 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+7.782 The type `Response` is not defined or imported in this module.
+7.782 
+7.782 error: Unknown type
+7.782    ┌─ /app/src/app/util.gleam:75:50
+7.782    │
+7.782 75 │ pub fn json_ok(value: json.Json, status: Int) -> Response {
+7.782    │                                                  ^^^^^^^^
+7.782 
+7.782 The type `Response` is not defined or imported in this module.
+7.782 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0msed -n '1,20p' src/app/util.gleam; sed -n '1,30p' src/app/auth.gleam
+import gleam/bit_array
+import gleam/dynamic.{type Dynamic}
+import gleam/dynamic/decode
+import gleam/json
+import gleam/option.{type Option}
+import gleam/string
+import pog
+import wisp
+import wisp.{type Request, type Response}
+
+pub fn new_id() -> String {
+  wisp.random_string(24)
+}
+
+pub fn new_token() -> String {
+  wisp.random_string(48)
+}
+
+pub fn error_response(code: String, message: String, status: Int) -> Response {
+  json.object([
+import app/util
+import gleam/bit_array
+import gleam/crypto
+import gleam/dynamic/decode
+import gleam/http/request as http_request
+import gleam/json
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import pog
+import wisp.{type Request, type Response}
+
+pub type Principal {
+  Principal(
+    user_id: String,
+    email: String,
+    role: String,
+    organization_id: String,
+    organization_name: String,
+  )
+}
+
+type RegisterInput {
+  RegisterInput(email: String, password: String, organization_name: String)
+}
+
+type LoginInput {
+  LoginInput(email: String, password: String)
+}
+[0m
+[0m← [0mEdit src/app/util.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/util.gleam
+@@ -4,9 +4,8 @@
+ import gleam/json
+ import gleam/option.{type Option}
+ import gleam/string
+ import pog
+-import wisp
+ import wisp.{type Request, type Response}
+ 
+ pub fn new_id() -> String {
+   wisp.random_string(24)
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -120
+#12 7.701     ┌─ /app/src/app/clients.gleam:175:22
+#12 7.701     │
+#12 7.701 175 │     |> pog.returning(decode.field(0, decode.string))
+#12 7.701     │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Expected 3 arguments, got 2
+#12 7.701 
+#12 7.701 
+#12 7.701 error: Unknown variable
+#12 7.701     ┌─ /app/src/app/clients.gleam:204:23
+#12 7.701     │
+#12 7.701 204 │       [client, ..] -> Some(client)
+#12 7.701     │                       ^^^^
+#12 7.701 
+#12 7.701 The custom type variant constructor `Some` is not in scope here.
+#12 7.701 
+#12 7.701 error: Unknown variable
+#12 7.701     ┌─ /app/src/app/clients.gleam:263:5
+#12 7.701     │
+#12 7.701 263 │     Some(raw) -> {
+#12 7.701     │     ^^^^^^^^^
+#12 7.701 
+#12 7.701 The custom type variant constructor `Some` is not in scope here.
+#12 7.701 
+#12 7.701 error: Unknown variable
+#12 7.701     ┌─ /app/src/app/clients.gleam:269:24
+#12 7.701     │
+#12 7.701 269 │             True -> Ok(Some(value))
+#12 7.701     │                        ^^^^
+#12 7.701 
+#12 7.701 The custom type variant constructor `Some` is not in scope here.
+#12 7.701 
+#12 7.701 error: Type mismatch
+#12 7.701     ┌─ /app/src/app/clients.gleam:280:28
+#12 7.701     │
+#12 7.701 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.701     │                            ^^^^^^
+#12 7.701 
+#12 7.701 The >= operator expects arguments of this type:
+#12 7.701 
+#12 7.701     Int
+#12 7.701 
+#12 7.701 But this argument has this type:
+#12 7.701 
+#12 7.701     String
+#12 7.701 
+#12 7.701 
+#12 7.701 error: Type mismatch
+#12 7.701     ┌─ /app/src/app/clients.gleam:280:38
+#12 7.701     │
+#12 7.701 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.701     │                                      ^^^
+#12 7.701 
+#12 7.701 The >= operator expects arguments of this type:
+#12 7.701 
+#12 7.701     Int
+#12 7.701 
+#12 7.701 But this argument has this type:
+#12 7.701 
+#12 7.701     String
+#12 7.701 
+#12 7.701 
+#12 7.701 error: Type mismatch
+#12 7.701     ┌─ /app/src/app/clients.gleam:280:45
+#12 7.701     │
+#12 7.701 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.701     │                                             ^^^^^^
+#12 7.701 
+#12 7.701 The <= operator expects arguments of this type:
+#12 7.701 
+#12 7.701     Int
+#12 7.701 
+#12 7.701 But this argument has this type:
+#12 7.701 
+#12 7.701     String
+#12 7.701 
+#12 7.701 
+#12 7.701 error: Type mismatch
+#12 7.701     ┌─ /app/src/app/clients.gleam:280:55
+#12 7.701     │
+#12 7.701 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.701     │                                                       ^^^
+#12 7.701 
+#12 7.701 The <= operator expects arguments of this type:
+#12 7.701 
+#12 7.701     Int
+#12 7.701 
+#12 7.701 But this argument has this type:
+#12 7.701 
+#12 7.701     String
+#12 7.701 
+#12 7.701 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+7.701 
+7.701 The <= operator expects arguments of this type:
+7.701 
+7.701     Int
+7.701 
+7.701 But this argument has this type:
+7.701 
+7.701     String
+7.701 
+7.701 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0m./verify.sh > /tmp/verify.log 2>&1; echo EXIT:$?; grep -n "error:" /tmp/verify.log | head -50
+EXIT:1
+191:#12 7.603 error: Unknown variable
+199:#12 7.603 error: Incorrect arity
+206:#12 7.603 error: Unknown variable
+214:#12 7.603 error: Unknown variable
+222:#12 7.603 error: Unknown variable
+230:#12 7.603 error: Type mismatch
+245:#12 7.603 error: Type mismatch
+260:#12 7.603 error: Type mismatch
+275:#12 7.603 error: Type mismatch
+[0m
+[0m$ [0msed -n '160,290p' /tmp/verify.log
+#12 7.603 It was deprecated with this message: To get the size of a string in a
+#12 7.603 constant-time way use `code_unit_size`.
+#12 7.603 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 7.603 
+#12 7.603 warning: Deprecated value used
+#12 7.603      ┌─ /app/build/packages/wisp/src/wisp.gleam:1158:35
+#12 7.603      │
+#12 7.603 1158 │         True -> used - 4 - string.byte_size(boundary)
+#12 7.603      │                                   ^^^^^^^^^ This value has been deprecated
+#12 7.603 
+#12 7.603 It was deprecated with this message: To get the size of a string in a
+#12 7.603 constant-time way use `code_unit_size`.
+#12 7.603 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 7.603 
+#12 7.603 warning: Deprecated type used
+#12 7.603      ┌─ /app/build/packages/wisp/src/wisp.gleam:1195:17
+#12 7.603      │
+#12 7.603 1195 │   headers: List(http.Header),
+#12 7.603      │                 ^^^^^^^^^^^ This type has been deprecated
+#12 7.603 
+#12 7.603 It was deprecated with this message: Use #(String, String) instead
+#12 7.603 
+#12 7.603 warning: Deprecated type used
+#12 7.603      ┌─ /app/build/packages/wisp/src/wisp.gleam:1227:20
+#12 7.603      │
+#12 7.603 1227 │ ) -> Result(#(List(http.Header), BufferedReader, Quotas), Response) {
+#12 7.603      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 7.603 
+#12 7.603 It was deprecated with this message: Use #(String, String) instead
+#12 7.603 
+#12 7.603   Compiling app
+#12 7.603 error: Unknown variable
+#12 7.603    ┌─ /app/src/app/clients.gleam:88:8
+#12 7.603    │
+#12 7.603 88 │     Ok(Some(client)) -> util.json_ok(client_json(client), 200)
+#12 7.603    │        ^^^^^^^^^^^^
+#12 7.603 
+#12 7.603 The custom type variant constructor `Some` is not in scope here.
+#12 7.603 
+#12 7.603 error: Incorrect arity
+#12 7.603     ┌─ /app/src/app/clients.gleam:175:22
+#12 7.603     │
+#12 7.603 175 │     |> pog.returning(decode.field(0, decode.string))
+#12 7.603     │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Expected 3 arguments, got 2
+#12 7.603 
+#12 7.603 
+#12 7.603 error: Unknown variable
+#12 7.603     ┌─ /app/src/app/clients.gleam:204:23
+#12 7.603     │
+#12 7.603 204 │       [client, ..] -> Some(client)
+#12 7.603     │                       ^^^^
+#12 7.603 
+#12 7.603 The custom type variant constructor `Some` is not in scope here.
+#12 7.603 
+#12 7.603 error: Unknown variable
+#12 7.603     ┌─ /app/src/app/clients.gleam:263:5
+#12 7.603     │
+#12 7.603 263 │     Some(raw) -> {
+#12 7.603     │     ^^^^^^^^^
+#12 7.603 
+#12 7.603 The custom type variant constructor `Some` is not in scope here.
+#12 7.603 
+#12 7.603 error: Unknown variable
+#12 7.603     ┌─ /app/src/app/clients.gleam:269:24
+#12 7.603     │
+#12 7.603 269 │             True -> Ok(Some(value))
+#12 7.603     │                        ^^^^
+#12 7.603 
+#12 7.603 The custom type variant constructor `Some` is not in scope here.
+#12 7.603 
+#12 7.603 error: Type mismatch
+#12 7.603     ┌─ /app/src/app/clients.gleam:280:28
+#12 7.603     │
+#12 7.603 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.603     │                            ^^^^^^
+#12 7.603 
+#12 7.603 The >= operator expects arguments of this type:
+#12 7.603 
+#12 7.603     Int
+#12 7.603 
+#12 7.603 But this argument has this type:
+#12 7.603 
+#12 7.603     String
+#12 7.603 
+#12 7.603 
+#12 7.603 error: Type mismatch
+#12 7.603     ┌─ /app/src/app/clients.gleam:280:38
+#12 7.603     │
+#12 7.603 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.603     │                                      ^^^
+#12 7.603 
+#12 7.603 The >= operator expects arguments of this type:
+#12 7.603 
+#12 7.603     Int
+#12 7.603 
+#12 7.603 But this argument has this type:
+#12 7.603 
+#12 7.603     String
+#12 7.603 
+#12 7.603 
+#12 7.603 error: Type mismatch
+#12 7.603     ┌─ /app/src/app/clients.gleam:280:45
+#12 7.603     │
+#12 7.603 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.603     │                                             ^^^^^^
+#12 7.603 
+#12 7.603 The <= operator expects arguments of this type:
+#12 7.603 
+#12 7.603     Int
+#12 7.603 
+#12 7.603 But this argument has this type:
+#12 7.603 
+#12 7.603     String
+#12 7.603 
+#12 7.603 
+#12 7.603 error: Type mismatch
+#12 7.603     ┌─ /app/src/app/clients.gleam:280:55
+#12 7.603     │
+#12 7.603 280 │   |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+#12 7.603     │                                                       ^^^
+#12 7.603 
+#12 7.603 The <= operator expects arguments of this type:
+#12 7.603 
+#12 7.603     Int
+#12 7.603 
+#12 7.603 But this argument has this type:
+#12 7.603 
+#12 7.603     String
+#12 7.603 
+#12 7.603 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && sed -n '1,20p' src/app/clients.gleam && sed -n '165,182p' src/app/clients.gleam && sed -n '274,284p' src/app/clients.gleam
+import app/auth
+import app/util
+import gleam/dynamic/decode
+import gleam/http
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None}
+import gleam/result
+import gleam/string
+import pog
+import wisp.{type Request, type Response}
+
+pub type Client {
+  Client(
+    id: String,
+    name: String,
+    email: Option(String),
+    country: Option(String),
+    vat_number: Option(String),
+  )
+  db: pog.Connection,
+  principal: auth.Principal,
+  id: String,
+) -> Response {
+  case
+    pog.query(
+      "delete from clients where id = $1 and organization_id = $2 returning id",
+    )
+    |> pog.parameter(pog.text(id))
+    |> pog.parameter(pog.text(principal.organization_id))
+    |> pog.returning(decode.field(0, decode.string))
+    |> pog.execute(on: db)
+  {
+    Ok(returned) ->
+      case returned.rows {
+        [] -> util.not_found()
+        _ -> wisp.no_content()
+      }
+  }
+}
+
+fn valid_country_letters(value: String) -> Bool {
+  value
+  |> string.to_graphemes
+  |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })
+}
+
+fn client_decoder() -> decode.Decoder(Client) {
+  use id <- decode.field(0, decode.string)
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && python3 - <<'PY'
+import re
+p='src/app/clients.gleam'
+s=open(p).read()
+s=s.replace('import gleam/option.{type Option, None}','import gleam/option.{type Option, None, Some}')
+s=s.replace('    |> pog.returning(decode.field(0, decode.string))\n', '    |> pog.returning({\n      use deleted_id <- decode.field(0, decode.string)\n      decode.success(deleted_id)\n    })\n')
+s=s.replace('  |> list.all(fn(letter) { letter >= "A" && letter <= "Z" })','  |> list.all(fn(letter) { string.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", letter) })')
+open(p,'w').write(s)
+PY
+sed -n '1,12p' src/app/clients.gleam; sed -n '168,180p' src/app/clients.gleam; sed -n '278,285p' src/app/clients.gleam
+import app/auth
+import app/util
+import gleam/dynamic/decode
+import gleam/http
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import pog
+import wisp.{type Request, type Response}
+
+) -> Response {
+  case
+    pog.query(
+      "delete from clients where id = $1 and organization_id = $2 returning id",
+    )
+    |> pog.parameter(pog.text(id))
+    |> pog.parameter(pog.text(principal.organization_id))
+    |> pog.returning({
+      use deleted_id <- decode.field(0, decode.string)
+      decode.success(deleted_id)
+    })
+    |> pog.execute(on: db)
+  {
+}
+
+fn valid_country_letters(value: String) -> Bool {
+  value
+  |> string.to_graphemes
+  |> list.all(fn(letter) { string.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", letter) })
+}
+[0m
+[0m$ [0mdocker run --rm -v "$PWD":/app -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine gleam format src && ./verify.sh > /tmp/verify.log 2>&1; echo EXIT:$?; grep -n "error:\|warning:" /tmp/verify.log | grep -v "build/packages" | head -50; tail -20 /tmp/verify.log
+EXIT:1
+42:#12 0.861 error: Hex API failure
+54:0.861 error: Hex API failure
+0.861 
+0.861     the rate limit for the Hex API has been exceeded for this IP
+0.861 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && python3 - <<'PY'
+p='gleam.toml'
+s=open(p).read()
+s=s.replace('gleam_crypto = ">= 1.6.0 and < 2.0.0"\n','')
+open(p,'w').write(s)
+PY
+grep -n "gleam_crypto" gleam.toml || echo removed; ./verify.sh > /tmp/verify.log 2>&1; echo EXIT:$?; grep -n "error:\|warning:" /tmp/verify.log | grep -v "build/packages" | head -50; tail -15 /tmp/verify.log
+removed
+EXIT:1
+63:#12 7.128 warning: Deprecated type used
+71:#12 7.128 warning: Deprecated type used
+86:#12 7.128 warning: Deprecated type used
+94:#12 7.128 warning: Deprecated type used
+102:#12 7.128 warning: Deprecated type used
+110:#12 7.128 warning: Deprecated type used
+118:#12 7.128 warning: Deprecated type used
+126:#12 7.128 warning: Deprecated type used
+134:#12 7.128 warning: Deprecated type used
+154:#12 7.128 warning: Deprecated value used
+164:#12 7.128 warning: Deprecated value used
+174:#12 7.128 warning: Deprecated type used
+182:#12 7.128 warning: Deprecated type used
+191:#12 7.128 warning: Transitive dependency imported
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && sed -n '1,80p' manifest.toml && grep -n "gleam_crypto" manifest.toml
+# This file was generated by Gleam
+# You typically do not need to edit this file
+
+packages = [
+  { name = "backoff", version = "1.1.6", build_tools = ["rebar3"], requirements = [], otp_app = "backoff", source = "hex", outer_checksum = "CF0CFFF8995FB20562F822E5CC47D8CCF664C5ECDC26A684CBE85C225F9D7C39" },
+  { name = "directories", version = "1.2.0", build_tools = ["gleam"], requirements = ["envoy", "gleam_stdlib", "platform", "simplifile"], otp_app = "directories", source = "hex", outer_checksum = "D13090CFCDF6759B87217E8DDD73A75903A700148A82C1D33799F333E249BF9E" },
+  { name = "envoy", version = "1.2.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "envoy", source = "hex", outer_checksum = "9C6FBB6BFA02A52798BEEC5977A738CAD6E4A057F4B67FD0C8061AD2502C191A" },
+  { name = "exception", version = "2.1.1", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "exception", source = "hex", outer_checksum = "6BDEA95248093599391C3B5DF1835C5C6A86C353C2F99CE539B450E3432FE117" },
+  { name = "filepath", version = "1.1.2", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "filepath", source = "hex", outer_checksum = "B06A9AF0BF10E51401D64B98E4B627F1D2E48C154967DA7AF4D0914780A6D40A" },
+  { name = "gleam_crypto", version = "1.6.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_crypto", source = "hex", outer_checksum = "2DE9E4EF53CF6FEE049D4F765731F7178F7A11AEFAE00EEE63BF7536B354AD3F" },
+  { name = "gleam_erlang", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_erlang", source = "hex", outer_checksum = "1124AD3AA21143E5AF0FC5CF3D9529F6DB8CA03E43A55711B60B6B7B3874375C" },
+  { name = "gleam_http", version = "4.5.0", build_tools = ["gleam"], requirements = ["gleam_stdlib", "splitter"], otp_app = "gleam_http", source = "hex", outer_checksum = "38D7E5698759D44F21436F365259F7015104F6FAFA23181CD0B2BB0E5B67BE2B" },
+  { name = "gleam_json", version = "3.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_json", source = "hex", outer_checksum = "44FDAA8847BE8FC48CA7A1C089706BD54BADCC4C45B237A992EDDF9F2CDB2836" },
+  { name = "gleam_otp", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_stdlib"], otp_app = "gleam_otp", source = "hex", outer_checksum = "DE4CA6850842F0266EE95317A25DD6A0A0F20CDFAB7C0ADC2E63251D7C3C72EC" },
+  { name = "gleam_stdlib", version = "1.3.1", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "69D902D3C23D5559956C5C1A2FAFD5B33CFEC98BD0E9BDD9309A45F2BA9FBA7D" },
+  { name = "gleam_time", version = "1.12.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_time", source = "hex", outer_checksum = "1F9C6BA63410F75B31BA4762720EA81933CE9137EC35FFB9BB7CD32700CA8034" },
+  { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
+  { name = "glisten", version = "9.0.1", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_otp", "gleam_stdlib", "logging"], otp_app = "glisten", source = "hex", outer_checksum = "7795AA50830656F3A0316A6B26595F893C83272DA901B3405E31339CAA31A10B" },
+  { name = "gramps", version = "6.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_http", "gleam_stdlib"], otp_app = "gramps", source = "hex", outer_checksum = "D55636072DEE173F6586A5679D3C02EC7A0DE3F8646B78C351B72908FF223DF7" },
+  { name = "houdini", version = "1.2.1", build_tools = ["gleam"], requirements = [], otp_app = "houdini", source = "hex", outer_checksum = "6F8AC2F12974567FB744BEA66AC93CEB76AAEA19AD28564623F76CDA9BC26A85" },
+  { name = "hpack_erl", version = "0.3.0", build_tools = ["rebar3"], requirements = [], otp_app = "hpack", source = "hex", outer_checksum = "D6137D7079169D8C485C6962DFE261AF5B9EF60FBC557344511C1E65E3D95FB0" },
+  { name = "logging", version = "1.5.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "logging", source = "hex", outer_checksum = "BC5F18CE5DD9686100229FE5409BDC3DD5C46D5A7DF2F804AD2D8F0DD6C5060E" },
+  { name = "lustre", version = "5.8.0", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_json", "gleam_otp", "gleam_stdlib", "houdini"], otp_app = "lustre", source = "hex", outer_checksum = "185F61811A8796B93D28768CEB9D7CB67B4CCA8786CB8E5933E4998EE038356A" },
+  { name = "marceau", version = "1.3.0", build_tools = ["gleam"], requirements = [], otp_app = "marceau", source = "hex", outer_checksum = "2D1C27504BEF45005F5DFB18591F8610FB4BFA91744878210BDC464412EC44E9" },
+  { name = "mist", version = "6.0.3", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_http", "gleam_otp", "gleam_stdlib", "glisten", "gramps", "hpack_erl", "logging"], otp_app = "mist", source = "hex", outer_checksum = "1B07F321D5FA0CB162D81496F2DE96AEB6EF8980F4F38230A4CC3F849497E020" },
+  { name = "opentelemetry_api", version = "1.5.1", build_tools = ["rebar3", "mix"], requirements = [], otp_app = "opentelemetry_api", source = "hex", outer_checksum = "C9C5777BB00998927A5D8FAFAE7CD7825439B86880A5D1B8716E686BBC0F9043" },
+  { name = "pg_types", version = "0.6.0", build_tools = ["rebar3"], requirements = [], otp_app = "pg_types", source = "hex", outer_checksum = "9949A4849DD13408FA249AB7B745E0D2DFDB9532AEE2B9722326E33CD082A778" },
+  { name = "pgo", version = "0.20.0", build_tools = ["rebar3"], requirements = ["backoff", "opentelemetry_api", "pg_types"], otp_app = "pgo", source = "hex", outer_checksum = "2F11E6649CEB38E569EF56B16BE1D04874AE5B11A02867080A2817CE423C683B" },
+  { name = "platform", version = "1.0.0", build_tools = ["gleam"], requirements = [], otp_app = "platform", source = "hex", outer_checksum = "8339420A95AD89AAC0F82F4C3DB8DD401041742D6C3F46132A8739F6AEB75391" },
+  { name = "pog", version = "4.1.0", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_otp", "gleam_stdlib", "gleam_time", "pgo"], otp_app = "pog", source = "hex", outer_checksum = "E4AFBA39A5FAA2E77291836C9683ADE882E65A06AB28CA7D61AE7A3AD61EBBD5" },
+  { name = "simplifile", version = "2.7.0", build_tools = ["gleam"], requirements = ["filepath", "gleam_stdlib"], otp_app = "simplifile", source = "hex", outer_checksum = "A2727627B063E87351934C7F7F008F2D1FDB16F6DE0B8C79F9E46459CFC9C164" },
+  { name = "splitter", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "splitter", source = "hex", outer_checksum = "8F1485306E0D59168A39E12ED8844F9F616EC59C3C63AFCFDAE04DBD68690CBC" },
+  { name = "wisp", version = "2.2.2", build_tools = ["gleam"], requirements = ["directories", "exception", "filepath", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_json", "gleam_stdlib", "houdini", "logging", "marceau", "mist", "simplifile"], otp_app = "wisp", source = "hex", outer_checksum = "5FF5F1E288C3437252ABB93D8F9CF42FF652CE7AD54480CFE736038DC09C4F22" },
+]
+
+[requirements]
+envoy = { version = ">= 1.0.0 and < 2.0.0" }
+gleam_erlang = { version = ">= 1.3.0 and < 2.0.0" }
+gleam_http = { version = ">= 4.5.0 and < 5.0.0" }
+gleam_json = { version = ">= 3.1.0 and < 4.0.0" }
+gleam_stdlib = { version = ">= 0.44.0 and < 2.0.0" }
+gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
+lustre = { version = ">= 5.8.0 and < 6.0.0" }
+mist = { version = ">= 6.0.3 and < 7.0.0" }
+pog = { version = ">= 4.1.0 and < 5.0.0" }
+simplifile = { version = ">= 2.0.0 and < 3.0.0" }
+wisp = { version = ">= 2.2.2 and < 3.0.0" }
+10:  { name = "gleam_crypto", version = "1.6.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_crypto", source = "hex", outer_checksum = "2DE9E4EF53CF6FEE049D4F765731F7178F7A11AEFAE00EEE63BF7536B354AD3F" },
+19:  { name = "gramps", version = "6.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_http", "gleam_stdlib"], otp_app = "gramps", source = "hex", outer_checksum = "D55636072DEE173F6586A5679D3C02EC7A0DE3F8646B78C351B72908FF223DF7" },
+33:  { name = "wisp", version = "2.2.2", build_tools = ["gleam"], requirements = ["directories", "exception", "filepath", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_json", "gleam_stdlib", "houdini", "logging", "marceau", "mist", "simplifile"], otp_app = "wisp", source = "hex", outer_checksum = "5FF5F1E288C3437252ABB93D8F9CF42FF652CE7AD54480CFE736038DC09C4F22" },
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && python3 - <<'PY'
+p='gleam.toml'
+s=open(p).read()
+s=s.replace('gleam_json = ">= 3.1.0 and < 4.0.0"\n','gleam_json = ">= 3.1.0 and < 4.0.0"\ngleam_crypto = ">= 1.6.0 and < 2.0.0"\n')
+open(p,'w').write(s)
+p='manifest.toml'
+s=open(p).read()
+s=s.replace('gleam_http = { version = ">= 4.5.0 and < 5.0.0" }\n','gleam_crypto = { version = ">= 1.6.0 and < 2.0.0" }\ngleam_http = { version = ">= 4.5.0 and < 5.0.0" }\n')
+open(p,'w').write(s)
+PY
+grep -n "gleam_crypto" gleam.toml manifest.toml | tail -5
+gleam.toml:24:gleam_crypto = ">= 1.6.0 and < 2.0.0"
+manifest.toml:10:  { name = "gleam_crypto", version = "1.6.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleam_crypto", source = "hex", outer_checksum = "2DE9E4EF53CF6FEE049D4F765731F7178F7A11AEFAE00EEE63BF7536B354AD3F" },
+manifest.toml:19:  { name = "gramps", version = "6.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_http", "gleam_stdlib"], otp_app = "gramps", source = "hex", outer_checksum = "D55636072DEE173F6586A5679D3C02EC7A0DE3F8646B78C351B72908FF223DF7" },
+manifest.toml:33:  { name = "wisp", version = "2.2.2", build_tools = ["gleam"], requirements = ["directories", "exception", "filepath", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_json", "gleam_stdlib", "houdini", "logging", "marceau", "mist", "simplifile"], otp_app = "wisp", source = "hex", outer_checksum = "5FF5F1E288C3437252ABB93D8F9CF42FF652CE7AD54480CFE736038DC09C4F22" },
+manifest.toml:39:gleam_crypto = { version = ">= 1.6.0 and < 2.0.0" }
+[0m
+[0m$ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && ./verify.sh > /tmp/verify.log 2>&1; echo EXIT:$?; grep -n "error:\|warning:" /tmp/verify.log | grep -v "build/packages" | head -50; tail -25 /tmp/verify.log
+EXIT:0
+68:#12 7.133 warning: Deprecated type used
+76:#12 7.133 warning: Deprecated type used
+91:#12 7.133 warning: Deprecated type used
+99:#12 7.133 warning: Deprecated type used
+107:#12 7.133 warning: Deprecated type used
+115:#12 7.133 warning: Deprecated type used
+123:#12 7.133 warning: Deprecated type used
+131:#12 7.133 warning: Deprecated type used
+139:#12 7.133 warning: Deprecated type used
+159:#12 7.133 warning: Deprecated value used
+169:#12 7.133 warning: Deprecated value used
+179:#12 7.133 warning: Deprecated type used
+187:#12 7.133 warning: Deprecated type used
+#12 7.133      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 7.133 
+#12 7.133 It was deprecated with this message: Use #(String, String) instead
+#12 7.133 
+#12 7.133   Compiling app
+#12 7.133    Compiled in 6.93s
+#12 DONE 7.2s
+
+#13 exporting to image
+#13 exporting layers
+#13 exporting layers 0.4s done
+#13 exporting manifest sha256:c993458fceb1aa35adbc9dca436aa4e120fae80f50d40bac79ef190dacd8882b 0.0s done
+#13 exporting config sha256:dc4ce77410167e7c30911049385c27791dc44308b5aeb9716ab6dfcf1a5a5c02 done
+#13 exporting attestation manifest sha256:ab49646c41ffa0fd8b6ee79bef9821f37802fdb10573fec21bb1eda14a3cab01 0.0s done
+#13 exporting manifest list sha256:3289f6c506ec95174b91827ea6f002ee88877b675eb43a83c93d8d14ccd7839e 0.1s done
+#13 naming to docker.io/library/workspace-app:latest
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest
+#13 unpacking to docker.io/library/workspace-app:latest 0.5s done
+#13 DONE 1.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m✗ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && docker compose up -d --build 2>&1 | tail -25 && sleep 3 && curl -s -o /tmp/health.out -w "%{http_code}\n" http://localhost:3000/health && cat /tmp/health.out failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m✗ [0mcd /tmp/nexus-work/gleam-wisp-lustre/workspace && docker compose up -d --build 2>&1 | tail -25 && sleep 3 && curl -s -o /tmp/opencode/health.out -w "%{http_code}\n" http://localhost:3000/health && cat /tmp/opencode/health.out failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build
+Image postgres:16-alpine Pulling 
+ aaf58bcf4530 Pulling fs layer 0B
+ 0f410340a957 Pulling fs layer 0B
+ 27d27886f93b Pulling fs layer 0B
+ 572487191001 Pulling fs layer 0B
+ 23754c26a4ad Pulling fs layer 0B
+ e2a854d6d25e Pulling fs layer 0B
+ 916b0eb93fde Pulling fs layer 0B
+ 9097855ad67b Pulling fs layer 0B
+ 500db269cc2e Pulling fs layer 0B
+ 898651e0ce15 Pulling fs layer 0B
+ 27d27886f93b Downloading 9.437MB
+ aaf58bcf4530 Download complete 0B
+ 0f410340a957 Download complete 0B
+ 23754c26a4ad Download complete 0B
+ 500db269cc2e Download complete 0B
+ 898651e0ce15 Download complete 0B
+ 27d27886f93b Downloading 45.09MB
+ 572487191001 Download complete 0B
+ e2a854d6d25e Download complete 0B
+ 916b0eb93fde Downloading 3.87MB
+ 9097855ad67b Downloading 901.1kB
+ 27d27886f93b Downloading 78.64MB
+ 916b0eb93fde Download complete 0B
+ 9097855ad67b Download complete 0B
+ 916b0eb93fde Extracting 1B
+ 27d27886f93b Downloading 112.2MB
+ eb872e918173 Download complete 0B
+ 11c1972e35d8 Download complete 0B
+ 0f410340a957 Pull complete 0B
+ 500db269cc2e Pull complete 0B
+ 898651e0ce15 Pull complete 0B
+ 916b0eb93fde Pull complete 0B
+ 9097855ad67b Pull complete 0B
+ 27d27886f93b Downloading 114.2MB
+ 27d27886f93b Downloading 114.2MB
+ 27d27886f93b Downloading 114.2MB
+ 27d27886f93b Downloading 114.2MB
+ 27d27886f93b Downloading 114.2MB
+ 27d27886f93b Download complete 0B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 1B
+ 27d27886f93b Extracting 2B
+ 27d27886f93b Extracting 2B
+ aaf58bcf4530 Pull complete 0B
+ 23754c26a4ad Pull complete 0B
+ 572487191001 Pull complete 0B
+ e2a854d6d25e Pull complete 0B
+ 27d27886f93b Pull complete 0B
+ Image postgres:16-alpine Pulled 
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 767B done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 11)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 57B done
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 DONE 0.0s
+
+#6 [1/7] FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+#6 resolve ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4 0.1s done
+#6 DONE 0.1s
+
+#5 [internal] load build context
+#5 transferring context: 724B done
+#5 DONE 0.1s
+
+#7 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+#7 CACHED
+
+#8 [2/7] RUN apk add --no-cache postgresql-client
+#8 CACHED
+
+#9 [6/7] COPY . .
+#9 CACHED
+
+#10 [3/7] WORKDIR /app
+#10 CACHED
+
+#11 [4/7] COPY gleam.toml manifest.toml* ./
+#11 CACHED
+
+#12 [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:c993458fceb1aa35adbc9dca436aa4e120fae80f50d40bac79ef190dacd8882b 0.0s done
+#13 exporting config sha256:dc4ce77410167e7c30911049385c27791dc44308b5aeb9716ab6dfcf1a5a5c02 done
+#13 exporting attestation manifest sha256:dc47beb99587d14e066451ef6a1a924b63f21ebfc09eb8ac0762b05f4c79730f done
+#13 exporting manifest list sha256:6e262418411e19237a141c527bc9d47a434def172e34dedacfd35320e7d78d68
+#13 exporting manifest list sha256:6e262418411e19237a141c527bc9d47a434def172e34dedacfd35320e7d78d68 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Volume workspace_dbdata Creating 
+ Volume workspace_dbdata Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started
+[0m
+[0m$ [0msleep 2; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; echo '---login page---'; curl -s http://localhost:3000/login | grep -o 'data-testid="[^"]*"' | sort -u; echo '---register page---'; curl -s http://localhost:3000/register | grep -o 'data-testid="[^"]*"' | sort -u
+{"status":"ok"}
+200
+---login page---
+data-testid="login-email"
+data-testid="login-form"
+data-testid="login-password"
+data-testid="login-submit"
+---register page---
+data-testid="register-email"
+data-testid="register-form"
+data-testid="register-organization-name"
+data-testid="register-password"
+data-testid="register-submit"
+[0m
+[0m$ [0mset -e
+BASE=http://localhost:3000
+R1=$(curl -s -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"owner1@example.com","password":"password1","organization_name":"Acme"}')
+echo "REG1: $R1"
+T1=$(printf '%s' "$R1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+echo "TOKEN1 len ${#T1}"
+echo "ME: $(curl -s $BASE/api/auth/me -H "Authorization: Bearer $T1")"
+echo "CREATE: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":" Client A ","email":"a@b.com","country":"fr","vat_number":"FR123"}')"
+CID=$(curl -s -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":"Client B"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "CID=$CID"
+echo "LIST: $(curl -s $BASE/api/clients -H "Authorization: Bearer $T1")"
+echo "GET: $(curl -s -w ' [%{http_code}]' $BASE/api/clients/$CID -H "Authorization: Bearer $T1")"
+echo "PUT: $(curl -s -w ' [%{http_code}]' -X PUT $BASE/api/clients/$CID -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":"Client B2","email":null,"country":"US","vat_number":null}')"
+echo "DELETE: $(curl -s -o /dev/null -w '%{http_code}' -X DELETE $BASE/api/clients/$CID -H "Authorization: Bearer $T1")"
+echo "GET deleted: $(curl -s -w ' [%{http_code}]' $BASE/api/clients/$CID -H "Authorization: Bearer $T1")"
+REG1: {"token":"V6XO94tFcDQiPMtmjMI0_sqJt6BgyUm4Lnd16kVrl_YrtfTy","user":{"id":"BFurxhZ2XnEJp9puSdJ7I8O8","email":"owner1@example.com","role":"owner"},"organization":{"id":"NjTtPCbU-kSxHsIMp7yC3P6p","name":"Acme"}}
+TOKEN1 len 48
+ME: {"user":{"id":"BFurxhZ2XnEJp9puSdJ7I8O8","email":"owner1@example.com","role":"owner"},"organization":{"id":"NjTtPCbU-kSxHsIMp7yC3P6p","name":"Acme"}}
+CREATE: {"id":"TX1eky2mjR5Vxmn71gPmzPb2","name":"Client A","email":"a@b.com","country":"FR","vat_number":"FR123"} [201]
+CID=2wkt2Vrt2weUCt5au2snAub_
+LIST: [{"id":"TX1eky2mjR5Vxmn71gPmzPb2","name":"Client A","email":"a@b.com","country":"FR","vat_number":"FR123"},{"id":"2wkt2Vrt2weUCt5au2snAub_","name":"Client B","email":null,"country":null,"vat_number":null}]
+GET: {"id":"2wkt2Vrt2weUCt5au2snAub_","name":"Client B","email":null,"country":null,"vat_number":null} [200]
+PUT: {"id":"2wkt2Vrt2weUCt5au2snAub_","name":"Client B2","email":null,"country":"US","vat_number":null} [200]
+DELETE: 204
+GET deleted: {"error":"not_found","message":"The requested resource was not found."} [404]
+[0m
+[0m$ [0mset -e
+BASE=http://localhost:3000
+R1=$(curl -s -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"iso1@example.com","password":"password1","organization_name":"Org One"}')
+T1=$(printf '%s' "$R1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+R2=$(curl -s -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"iso2@example.com","password":"password2","organization_name":"Org Two"}')
+T2=$(printf '%s' "$R2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+CID=$(curl -s -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":"Secret"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "other get: $(curl -s -w ' [%{http_code}]' $BASE/api/clients/$CID -H "Authorization: Bearer $T2")"
+echo "other put: $(curl -s -w ' [%{http_code}]' -X PUT $BASE/api/clients/$CID -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' -d '{"name":"Hack"}')"
+echo "other del: $(curl -s -o /dev/null -w '%{http_code}' -X DELETE $BASE/api/clients/$CID -H "Authorization: Bearer $T2")"
+echo "no token: $(curl -s -o /dev/null -w '%{http_code}' $BASE/api/clients)"
+echo "bad token: $(curl -s -o /dev/null -w '%{http_code}' $BASE/api/clients -H 'Authorization: Bearer nope')"
+echo "bad json: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{oops')"
+echo "dup email: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"iso1@example.com","password":"password1","organization_name":"X"}')"
+echo "bad email: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"nope","password":"password1","organization_name":"X"}')"
+echo "short pw: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"x@y.com","password":"short","organization_name":"X"}')"
+echo "missing org: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/register -H 'Content-Type: application/json' -d '{"email":"x@y.com","password":"password1"}')"
+echo "wrong login: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"email":"iso1@example.com","password":"wrongpass"}')"
+echo "good login: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"email":"iso1@example.com","password":"password1"}')"
+echo "client blank name: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":"   "}')"
+echo "client wrong type: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":123}')"
+echo "client bad country: $(curl -s -w ' [%{http_code}]' -X POST $BASE/api/clients -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' -d '{"name":"Ok","country":"FRA"}')"
+other get: {"error":"not_found","message":"The requested resource was not found."} [404]
+other put: {"error":"not_found","message":"The requested resource was not found."} [404]
+other del: 404
+no token: 401
+bad token: 401
+bad json: {"error":"invalid_json","message":"The request body is not valid JSON."} [400]
+dup email: {"error":"email_taken","message":"This email address is already in use."} [409]
+bad email: {"error":"validation_error","message":"The request is invalid."} [422]
+short pw: {"error":"validation_error","message":"The request is invalid."} [422]
+missing org: {"error":"validation_error","message":"The request is invalid."} [422]
+wrong login: {"error":"invalid_credentials","message":"Wrong email or password."} [401]
+good login: {"token":"aZO8Ef23SjxpyoYfiV_AuJsKHprfQ8yHXo7TZua76-cOlPnx","user":{"id":"OiiidFlXb62siY0e7sjLfHwn","email":"iso1@example.com","role":"owner"},"organization":{"id":"nmyQpi8fCjw7h0pcF0N8mKRr","name":"Org One"}} [200]
+client blank name: {"error":"validation_error","message":"The request is invalid."} [422]
+client wrong type: {"error":"validation_error","message":"The request is invalid."} [422]
+client bad country: {"error":"validation_error","message":"The request is invalid."} [422]
+[0m
+[0m$ [0mdocker compose restart app >/dev/null 2>&1; sleep 3; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; T=$(curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: application/json' -d '{"email":"iso1@example.com","password":"password1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])'); echo "me after restart: $(curl -s -w ' [%{http_code}]' http://localhost:3000/api/auth/me -H "Authorization: Bearer $T")"
+{"status":"ok"}
+200
+me after restart: {"user":{"id":"OiiidFlXb62siY0e7sjLfHwn","email":"iso1@example.com","role":"owner"},"organization":{"id":"nmyQpi8fCjw7h0pcF0N8mKRr","name":"Org One"}} [200]
+[0m
+[0m$ [0mgit status --short && echo '---' && git diff --stat
+M gleam.toml
+ M manifest.toml
+ M src/app.gleam
+?? priv/migrations/002_auth_clients.sql
+?? specs/steps/
+?? src/app/auth.gleam
+?? src/app/clients.gleam
+?? src/app/pages.gleam
+?? src/app/util.gleam
+---
+ gleam.toml    |  1 +
+ manifest.toml |  1 +
+ src/app.gleam | 23 +++++++++++++++++++++++
+ 3 files changed, 25 insertions(+)
+[0m
+[0m$ [0mgrep -n "deps download\|Downloading packages\|CACHED\|Resolving versions\|Hex API" /tmp/verify.log | head -30
+30:#7 CACHED
+33:#8 CACHED
+38:#10 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+39:#10 0.158 Downloading packages
+[0m
+[0m$ [0msed -n '1,50p' /tmp/verify.log
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 767B 0.0s done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 11)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 57B done
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 DONE 0.0s
+
+#6 [1/7] FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+#6 resolve ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4 done
+#6 DONE 0.0s
+
+#5 [internal] load build context
+#5 transferring context: 9.31kB done
+#5 DONE 0.0s
+
+#7 [2/7] RUN apk add --no-cache postgresql-client
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY gleam.toml manifest.toml* ./
+#9 DONE 0.0s
+
+#10 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+#10 0.158 Downloading packages
+#10 0.276  Downloaded 29 packages in 0.12s
+#10 DONE 0.3s
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+#12 7.133   Compiling backoff
+#12 7.133 ===> Analyzing applications...
+#12 7.133 ===> Compiling backoff
+#12 7.133   Compiling gleam_stdlib
+[0m
+[0m$ [0mdocker compose exec -T db psql -U app -d app -c "delete from tokens; delete from clients; delete from users; delete from organizations;" && curl -s -w '\n%{http_code}\n' http://localhost:3000/health
+DELETE 5
+DELETE 2
+DELETE 3
+DELETE 3
+{"status":"ok"}
+200
+[0m
+[0m$ [0mcat >> src/app/pages.gleam <<'EOF'
+
+pub fn clients() -> Response {
+  wisp.html_response(
+    "<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+  <title>Clients</title>
+</head>
+<body>
+  <main>
+    <h1>Clients</h1>
+    <button data-testid=\"clients-create-button\" type=\"button\">New client</button>
+    <table data-testid=\"clients-table\">
+      <thead>
+        <tr><th>Name</th><th>Email</th><th>Country</th><th>VAT number</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </main>
+</body>
+</html>",
+    200,
+  )
+}
+EOF
+python3 - <<'PY'
+p='src/app.gleam'
+s=open(p).read()
+s=s.replace('    ["register"] -> pages.register()\n', '    ["register"] -> pages.register()\n    ["clients"] -> pages.clients()\n')
+open(p,'w').write(s)
+PY
+docker run --rm -v "$PWD":/app -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine gleam format src && ./verify.sh > /tmp/verify.log 2>&1; echo EXIT:$?; tail -5 /tmp/verify.log
+EXIT:0
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build >/tmp/up.log 2>&1; echo UP:$?; sleep 2; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; curl -s http://localhost:3000/clients | grep -o 'data-testid="[^"]*"' | sort -u; docker compose exec -T db psql -U app -d app -c "select count(*) from users;"
+UP:0
+{"status":"ok"}
+200
+data-testid="clients-create-button"
+data-testid="clients-table"
+ count 
+-------
+     0
+(1 row)
+[0m
+Implemented step 1 and verified it end-to-end.
+
+- Added automatic migration `002_auth_clients.sql` for organizations, users, bearer tokens, and clients.
+- Added multi-tenant auth (`/api/auth/register`, `/api/auth/login`, `/api/auth/me`) and client CRUD with validation, isolation, and contract error codes.
+- Added server-rendered `/login`, `/register`, and `/clients` pages with required `data-testid` hooks.
+- `./verify.sh` exits `0`; app is running on port 3000, `/health` returns `200`, and all endpoints were exercised with curl (including restart persistence and cross-organization isolation).
