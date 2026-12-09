@@ -1,0 +1,531 @@
+[0m
+> build · meta/muse-spark-1.3-contributor
+[0m
+[0m→ [0mRead AGENTS.md
+Implementing step 5 — wiring up stock controls and verifying the build.
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m→ [0mRead specs/steps
+[0m→ [0mRead app
+[0m→ [0mRead config/routes.rb
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+I've got the requirements — now mapping the current implementation.
+[0m✱ [0mGlob "**/*.rb"[90m 42 matches[0m
+[0m→ [0mRead app/models/product.rb
+[0m→ [0mRead app/controllers/api/products_controller.rb
+[0m→ [0mRead app/controllers/api/invoices_controller.rb
+[0m→ [0mRead app/models/invoice.rb
+[0m→ [0mRead app/controllers/api/base_controller.rb
+[0m→ [0mRead db/migrate/20260101000002_create_products_and_quotes.rb
+[0m→ [0mRead db/migrate/20260101000003_create_invoices_and_payments.rb
+[0m→ [0mRead db/migrate/20260101000001_create_foundation.rb
+[0m→ [0mRead db/migrate/20260101000004_create_invoice_quotes.rb
+[0m→ [0mRead app/controllers/api/quotes_controller.rb
+[0m✗ [0mRead db/schema.rb failed
+[91m[1mError: [0mFile not found: /tmp/nexus-work/ruby-rails8-hotwire/workspace/db/schema.rb
+[0m→ [0mRead app/models/quote.rb
+[0m→ [0mRead app/models/quote_math.rb
+[0m→ [0mRead verify.sh
+[0m→ [0mRead Gemfile
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead app/models/organization.rb
+[0m→ [0mRead .rubocop.yml
+[0m→ [0mRead Dockerfile
+[0m→ [0mRead config/application.rb
+[0m→ [0mRead app/models/invoice_quote.rb
+[0m
+[0m← [0mWrite db/migrate/20260101000005_add_stock_management.rb
+Wrote file successfully.
+[0m
+I have the full picture. Implementing step 5 now.
+[0m← [0mWrite app/models/stock_movement.rb
+Wrote file successfully.
+[0m
+[0m← [0mEdit config/routes.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/config/routes.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/config/routes.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/config/routes.rb
+@@ -25,6 +25,7 @@
+       member do
+         post :create_payment, path: "payments"
+       end
+     end
++    resources :stock_movements, only: %i[ index create ], path: "stock-movements"
+   end
+ end
+
+[0m
+[0m← [0mWrite app/controllers/api/stock_movements_controller.rb
+Wrote file successfully.
+[0m
+[0m← [0mEdit app/models/organization.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/organization.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/organization.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/organization.rb
+@@ -6,7 +6,8 @@
+   has_many :products, dependent: :destroy
+   has_many :quotes, dependent: :destroy
+   has_many :invoices, dependent: :destroy
+   has_many :invoice_counters, dependent: :destroy
++  has_many :stock_movements, dependent: :destroy
+ 
+   validates :name, presence: true
+ end
+
+[0m
+[0m← [0mEdit app/models/product.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/product.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/product.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/models/product.rb
+@@ -1,8 +1,9 @@
+ # frozen_string_literal: true
+ 
+ class Product < ApplicationRecord
+   belongs_to :organization
++  has_many :stock_movements, dependent: :destroy
+ 
+   before_validation :normalize_fields
+ 
+   validates :name, presence: true
+
+[0m
+Core stock tables are ready — now integrating with products and invoices.
+[0m← [0mEdit app/controllers/api/products_controller.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/products_controller.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/products_controller.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/products_controller.rb
+@@ -103,8 +103,28 @@
+           return nil
+         end
+         attrs[:sku] = sku
+       end
++      if body.key? "track_stock"
++        track = body["track_stock"]
++        unless track.is_a?(TrueClass) || track.is_a?(FalseClass)
++          render_error "validation_error", "Track stock is invalid", :unprocessable_entity
++          return nil
++        end
++        attrs[:track_stock] = track
++      else
++        attrs[:track_stock] = false
++      end
++      if body.key? "allow_backorder"
++        back = body["allow_backorder"]
++        unless back.is_a?(TrueClass) || back.is_a?(FalseClass)
++          render_error "validation_error", "Allow backorder is invalid", :unprocessable_entity
++          return nil
++        end
++        attrs[:allow_backorder] = back
++      else
++        attrs[:allow_backorder] = false
++      end
+       attrs
+     end
+ 
+     def product_json(product)
+@@ -112,9 +132,12 @@
+         id: product.id.to_s,
+         name: product.name,
+         unit_price_cents: product.unit_price_cents,
+         vat_rate: QuoteMath.number_json(product.vat_rate),
+-        sku: product.sku
++        sku: product.sku,
++        track_stock: product.track_stock,
++        allow_backorder: product.allow_backorder,
++        stock_qty: product.stock_qty
+       }
+     end
+   end
+ end
+
+[0m
+[0m← [0mEdit app/controllers/api/invoices_controller.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
+@@ -55,12 +55,31 @@
+   return render_error "mixed_clients", "Quotes belong to different clients", :unprocessable_entity
+ end
+ 
+ invoice = nil
++insufficient = false
+ ActiveRecord::Base.transaction do
+   current_organization.with_lock do
+     year = Time.now.utc.year
+     counter = InvoiceCounter.lock.find_or_create_by!(organization: current_organization, year: year)
++    needs = Hash.new(0)
++    quotes.each do |quote|
++      quote.quote_lines.each do |ql|
++        needs[ql.product_id] += ql.quantity unless ql.product_id.nil?
++      end
++    end
++    locked = {}
++    needs.keys.sort.each do |pid|
++      prod = current_organization.products.lock.find_by id: pid
++      locked[pid] = prod unless prod.nil?
++    end
++    blocked = locked.any? do |pid, prod|
++      prod.track_stock && prod.stock_qty < needs[pid] && !prod.allow_backorder
++    end
++    if blocked
++      insufficient = true
++      raise ActiveRecord::Rollback
++    end
+     next_number = counter.last_number + 1
+     number = format("INV-%<year>d-%<seq>04d", year: year, seq: next_number)
+     total_ht = quotes.sum { |q| q.quote_lines.sum(&:total_ht_cents) }
+     total_vat = quotes.sum { |q| q.quote_lines.sum(&:vat_cents) }
+
+[0m
+[0m→ [0mRead app/controllers/api/invoices_controller.rb[90m [limit=65, offset=58][0m
+[0m
+[0m← [0mEdit app/controllers/api/invoices_controller.rb
+Index: /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
+===================================================================
+--- /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
++++ /tmp/nexus-work/ruby-rails8-hotwire/workspace/app/controllers/api/invoices_controller.rb
+@@ -103,11 +103,26 @@
+             vat_cents: ql.vat_cents
+           )
+         end
+       end
++      locked.each do |pid, prod|
++        next unless prod.track_stock
++
++        needed = needs[pid]
++        new_stock = prod.stock_qty - needed
++        prod.update! stock_qty: new_stock
++        current_organization.stock_movements.create!(
++          product: prod, movement_type: "out", quantity: -needed,
++          stock_after: new_stock, reference_type: "invoice",
++          reference_id: invoice.id
++        )
++      end
+       counter.update! last_number: next_number
+     end
+   end
++  if insufficient
++    return render_error "insufficient_stock", "Insufficient stock", :conflict
++  end
+   render json: invoice_json(invoice.reload), status: :created
+ rescue ActiveRecord::RecordNotUnique
+   retry
+ end
+
+[0m
+Implementation complete. Verifying the build and runtime behavior.
+[0m$ [0mdocker compose build app 2>&1 | tail -30
+#8 [4/7] COPY Gemfile Gemfile.lock* ./
+#8 CACHED
+
+#9 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential libpq-dev libyaml-dev git curl postgresql-client  && rm -rf /var/lib/apt/lists/*
+#9 CACHED
+
+#10 [5/7] RUN bundle config set --local without "" && bundle install --jobs 4
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN bundle exec rubocop -f quiet && ruby -c config/routes.rb >/dev/null
+#12 DONE 1.5s
+
+#13 exporting to image
+#13 exporting layers
+#13 exporting layers 0.2s done
+#13 exporting manifest sha256:d564614e8fe168517247eea0b3db1d6bbeadc170aef4cb7b3a6a69e542853469 done
+#13 exporting config sha256:dc5c2175d2fc88430be61509504102065f0c759af649ed8a8e60834158a20e82 done
+#13 exporting attestation manifest sha256:6cd3c7ba45e57c22539a0f7994e77b0233f3a4ac7fc89d97166871661e89f84b 0.0s done
+#13 exporting manifest list sha256:96f359dbf37662941b32e85c54d61b736e1b57dc2c920f3c900b0e6443ae618b done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest
+#13 unpacking to docker.io/library/workspace-app:latest 0.3s done
+#13 DONE 0.6s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -10 && docker compose up -d --build 2>&1 | tail -10 && sleep 12 && curl -s localhost:3000/health; echo
+#13 exporting attestation manifest sha256:2ce9882438aaf8326632ce538308a86c8b057fff9556e649ba841763b43052ac done
+#13 exporting manifest list sha256:c1dacfeb4f498858ab080a752b64532382c5134d50e5538d2367b6ae7f471cc9 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#13 DONE 0.2s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (fea841449e3cd2607286b3db7a3cdc922461a93ee783b5087e315bcc59aba2a9): Bind for :::3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+The app is healthy, but a stale container is holding the port — restarting to ensure the current build is running.
+[0m$ [0mdocker ps --format '{{.Names}} {{.Image}} {{.Status}}' ; docker compose ps
+workspace-db-1 postgres:16-alpine Up 19 seconds (healthy)
+nexus_rubyrails8hotwire-app-1 nexus_rubyrails8hotwire-app Up 4 minutes
+nexus_rubyrails8hotwire-db-1 postgres:16-alpine Up 4 minutes (healthy)
+NAME             IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        20 seconds ago   Up 19 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker rm -f nexus_rubyrails8hotwire-app-1 2>/dev/null; docker compose up -d --build 2>&1 | tail -5; sleep 15; curl -s localhost:3000/health; echo
+nexus_rubyrails8hotwire-app-1
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+EMAIL="stock5-$(date +%s)@example.com"
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"StockOrg\"}")
+echo "REGISTER: $R"
+T=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+A="Authorization: Bearer $T"
+C=$(curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}')
+echo "PRODUCT1: $C"
+P1=$(echo "$C" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+C2=$(curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"Plain","unit_price_cents":500,"vat_rate":20}')
+echo "PRODUCT2-defaults: $C2"
+P2=$(echo "$C2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "--- in 10:"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P1\",\"type\":\"in\",\"quantity\":10,\"note\":\"init\"}"; echo
+echo "--- adj -3:"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P1\",\"type\":\"adjustment\",\"quantity\":-3}"; echo
+echo "--- adj -100 (expect negative_stock):"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P1\",\"type\":\"adjustment\",\"quantity\":-100}"; echo
+echo "--- in on untracked (expect stock_not_tracked):"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P2\",\"type\":\"in\",\"quantity\":5}"; echo
+echo "--- zero qty (expect validation_error):"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P1\",\"type\":\"in\",\"quantity\":0}"; echo
+echo "--- product get:"
+curl -s $B/api/products/$P1 -H "$A"; echo
+echo "--- list movements:"
+curl -s "$B/api/stock-movements?product_id=$P1" -H "$A"; echo
+echo "--- PUT full update (omitted booleans -> false):"
+curl -s -X PUT $B/api/products/$P1 -H "$A" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":10}'; echo
+REGISTER: {"user":{"id":"67","email":"stock5-1796811945@example.com","role":"owner"},"organization":{"id":"67","name":"StockOrg"},"token":"001c7723fab8e4064b88353c20a3d69abe55d308bd54494fd1ac884bc6e3885b"}
+PRODUCT1: {"id":"67","name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":0}
+PRODUCT2-defaults: {"id":"68","name":"Plain","unit_price_cents":500,"vat_rate":20,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":0}
+--- in 10:
+{"id":"1","product_id":"67","type":"in","quantity":10,"stock_after":10,"reference_type":null,"reference_id":null,"note":"init","created_at":"2026-12-09T10:25:45.805Z"}
+--- adj -3:
+{"id":"2","product_id":"67","type":"adjustment","quantity":-3,"stock_after":7,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:25:45.859Z"}
+--- adj -100 (expect negative_stock):
+{"error":"negative_stock","message":"Stock would become negative"}
+--- in on untracked (expect stock_not_tracked):
+{"error":"stock_not_tracked","message":"Product does not track stock"}
+--- zero qty (expect validation_error):
+{"error":"validation_error","message":"Quantity is invalid"}
+--- product get:
+{"id":"67","name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":7}
+--- list movements:
+[{"id":"1","product_id":"67","type":"in","quantity":10,"stock_after":10,"reference_type":null,"reference_id":null,"note":"init","created_at":"2026-12-09T10:25:45.805Z"},{"id":"2","product_id":"67","type":"adjustment","quantity":-3,"stock_after":7,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:25:45.859Z"}]
+--- PUT full update (omitted booleans -> false):
+{"id":"67","name":"Widget","unit_price_cents":1000,"vat_rate":10,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":7}
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+EMAIL="stock5b-$(date +%s)@example.com"
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"StockOrgB\"}")
+T=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+A="Authorization: Bearer $T"
+PR=$(curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"Gadget","unit_price_cents":2000,"vat_rate":20,"track_stock":true,"allow_backorder":false}')
+P=$(echo "$PR" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "P=$P"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$P\",\"type\":\"in\",\"quantity\":5}"; echo
+CL=$(curl -s -X POST $B/api/clients -H "$A" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}')
+CID=$(echo "$CL" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q=$(curl -s -X POST $B/api/quotes -H "$A" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":3}]}")
+QID=$(echo "$Q" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "Q=$QID"
+curl -s -X POST $B/api/quotes/$QID/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+echo "--- invoice qty3 (stock 5->2):"
+I=$(curl -s -X POST $B/api/invoices -H "$A" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")
+echo "$I"
+IID=$(echo "$I" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "--- product stock:"; curl -s $B/api/products/$P -H "$A"; echo
+echo "--- movements:"; curl -s "$B/api/stock-movements?product_id=$P" -H "$A"; echo
+echo "--- second quote qty5 (expect 409 insufficient_stock):"
+Q2=$(curl -s -X POST $B/api/quotes -H "$A" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$P\",\"quantity\":5}]}")
+QID2=$(echo "$Q2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST $B/api/quotes/$QID2/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID2/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+curl -s -X POST $B/api/invoices -H "$A" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID2\"}"; echo
+echo "--- invoices count (should be 1):"; curl -s $B/api/invoices -H "$A" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))'
+echo "--- product stock still:"; curl -s $B/api/products/$P -H "$A"; echo
+echo "--- allow_backorder=true, retry invoice:"
+curl -s -X PUT $B/api/products/$P -H "$A" -H 'Content-Type: application/json' -d '{"name":"Gadget","unit_price_cents":2000,"vat_rate":20,"track_stock":true,"allow_backorder":true}'; echo
+curl -s -X POST $B/api/invoices -H "$A" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID2\"}"; echo
+echo "--- product stock (expect -3):"; curl -s $B/api/products/$P -H "$A"; echo
+P=69
+{"id":"3","product_id":"69","type":"in","quantity":5,"stock_after":5,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:25:50.978Z"}
+Q=67
+--- invoice qty3 (stock 5->2):
+{"id":"67","number":"INV-2026-0001","client_id":"67","quote_id":"67","quote_ids":["67"],"status":"unpaid","issued_at":"2026-12-09T10:25:51.393Z","lines":[{"product_id":"69","name":"Gadget","quantity":3,"unit_price_cents":2000,"vat_rate":20,"discount_pct":0,"total_ht_cents":6000,"vat_cents":1200}],"total_ht_cents":6000,"total_vat_cents":1200,"total_ttc_cents":7200,"paid_cents":0,"payments":[]}
+--- product stock:
+{"id":"69","name":"Gadget","unit_price_cents":2000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":2}
+--- movements:
+[{"id":"3","product_id":"69","type":"in","quantity":5,"stock_after":5,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:25:50.978Z"},{"id":"4","product_id":"69","type":"out","quantity":-3,"stock_after":2,"reference_type":"invoice","reference_id":"67","note":null,"created_at":"2026-12-09T10:25:51.445Z"}]
+--- second quote qty5 (expect 409 insufficient_stock):
+{"error":"insufficient_stock","message":"Insufficient stock"}
+--- invoices count (should be 1):
+1
+--- product stock still:
+{"id":"69","name":"Gadget","unit_price_cents":2000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":2}
+--- allow_backorder=true, retry invoice:
+{"id":"69","name":"Gadget","unit_price_cents":2000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":true,"stock_qty":2}
+{"id":"68","number":"INV-2026-0002","client_id":"67","quote_id":"68","quote_ids":["68"],"status":"unpaid","issued_at":"2026-12-09T10:25:51.738Z","lines":[{"product_id":"69","name":"Gadget","quantity":5,"unit_price_cents":2000,"vat_rate":20,"discount_pct":0,"total_ht_cents":10000,"vat_cents":2000}],"total_ht_cents":10000,"total_vat_cents":2000,"total_ttc_cents":12000,"paid_cents":0,"payments":[]}
+--- product stock (expect -3):
+{"id":"69","name":"Gadget","unit_price_cents":2000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":true,"stock_qty":-3}
+[0m
+Happy paths work. Testing multi-quote aggregation, numbering, and error codes.
+[0m$ [0mset -e
+B=http://localhost:3000
+EMAIL="stock5c-$(date +%s)@example.com"
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"OrgC\"}")
+T=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+A="Authorization: Bearer $T"
+PA=$(curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"A","unit_price_cents":100,"vat_rate":20,"track_stock":true}')
+PB=$(curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"B","unit_price_cents":100,"vat_rate":20}')
+PAA=$(echo "$PA" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+PBB=$(echo "$PB" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "PA=$PAA PB=$PBB"
+curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"type\":\"in\",\"quantity\":10}"; echo
+echo "--- bad type string:"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"type\":\"out\",\"quantity\":2}"; echo
+echo "--- float qty:"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"type\":\"in\",\"quantity\":2.5}"; echo
+echo "--- string qty:"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"type\":\"in\",\"quantity\":\"2\"}"; echo
+echo "--- malformed id:"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d '{"product_id":"abc","type":"in","quantity":2}' -w ' [%{http_code}]\n'
+echo "--- unknown id 999999 (expect 404):"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d '{"product_id":"999999","type":"in","quantity":2}' -w ' [%{http_code}]\n'
+echo "--- missing type (expect 422):"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"quantity\":2}"; echo
+echo "--- note wrong type:"; curl -s -X POST $B/api/stock-movements -H "$A" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PAA\",\"type\":\"in\",\"quantity\":1,\"note\":5}"; echo
+echo "--- non-bool track_stock:"; curl -s -X POST $B/api/products -H "$A" -H 'Content-Type: application/json' -d '{"name":"X","unit_price_cents":100,"vat_rate":20,"track_stock":"yes"}'; echo
+CL=$(curl -s -X POST $B/api/clients -H "$A" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}')
+CID=$(echo "$CL" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q1=$(curl -s -X POST $B/api/quotes -H "$A" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PAA\",\"quantity\":2},{\"product_id\":\"$PAA\",\"quantity\":3},{\"product_id\":\"$PBB\",\"quantity\":100}]}")
+QID1=$(echo "$Q1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+Q2=$(curl -s -X POST $B/api/quotes -H "$A" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PAA\",\"quantity\":1}]}")
+QID2=$(echo "$Q2" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+for q in $QID1 $QID2; do curl -s -X POST $B/api/quotes/$q/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null; curl -s -X POST $B/api/quotes/$q/transition -H "$A" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null; done
+echo "--- multi-quote invoice (needs 6 tracked):"
+curl -s -X POST $B/api/invoices -H "$A" -H 'Content-Type: application/json' -d "{\"quote_ids\":[\"$QID1\",\"$QID2\"]}"; echo
+echo "--- stock now:"; curl -s $B/api/products/$PAA -H "$A"; echo
+PA=70 PB=71
+{"id":"6","product_id":"70","type":"in","quantity":10,"stock_after":10,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:25:57.652Z"}
+--- bad type string:
+{"error":"validation_error","message":"Type is invalid"}
+--- float qty:
+{"error":"validation_error","message":"Quantity is invalid"}
+--- string qty:
+{"error":"validation_error","message":"Quantity is invalid"}
+--- malformed id:
+{"error":"not_found","message":"Not found"} [404]
+--- unknown id 999999 (expect 404):
+{"error":"not_found","message":"Not found"} [404]
+--- missing type (expect 422):
+{"error":"validation_error","message":"Type is invalid"}
+--- note wrong type:
+{"error":"validation_error","message":"Note is invalid"}
+--- non-bool track_stock:
+{"error":"validation_error","message":"Track stock is invalid"}
+--- multi-quote invoice (needs 6 tracked):
+{"id":"69","number":"INV-2026-0001","client_id":"68","quote_id":"69","quote_ids":["69","70"],"status":"unpaid","issued_at":"2026-12-09T10:25:57.952Z","lines":[{"product_id":"70","name":"A","quantity":2,"unit_price_cents":100,"vat_rate":20,"discount_pct":0,"total_ht_cents":200,"vat_cents":40},{"product_id":"70","name":"A","quantity":3,"unit_price_cents":100,"vat_rate":20,"discount_pct":0,"total_ht_cents":300,"vat_cents":60},{"product_id":"71","name":"B","quantity":100,"unit_price_cents":100,"vat_rate":20,"discount_pct":0,"total_ht_cents":10000,"vat_cents":2000},{"product_id":"70","name":"A","quantity":1,"unit_price_cents":100,"vat_rate":20,"discount_pct":0,"total_ht_cents":100,"vat_cents":20}],"total_ht_cents":10600,"total_vat_cents":2120,"total_ttc_cents":12720,"paid_cents":0,"payments":[]}
+--- stock now:
+{"id":"70","name":"A","unit_price_cents":100,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":4}
+[0m
+Functional checks pass — now verifying tenancy isolation and error formats.
+[0m$ [0mset -e
+B=http://localhost:3000
+# tenant isolation: orgD product must 404 for orgC token
+RD=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"isoD-$(date +%s)@example.com\",\"password\":\"password123\",\"organization_name\":\"IsoD\"}")
+TD=$(echo "$RD" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+PD=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $TD" -H 'Content-Type: application/json' -d '{"name":"D","unit_price_cents":100,"vat_rate":20,"track_stock":true}')
+PID=$(echo "$PD" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+# need orgC token: register new
+RC=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"isoC-$(date +%s)@example.com\",\"password\":\"password123\",\"organization_name\":\"IsoC\"}")
+TC=$(echo "$RC" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+echo "--- cross-org movement (expect 404):"
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $TC" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":2}" -w ' [%{http_code}]\n'
+echo "--- cross-org GET (expect empty array… check):"
+curl -s "$B/api/stock-movements?product_id=$PID" -H "Authorization: Bearer $TC" -w '\n[%{http_code}]\n'
+echo "--- no token (expect 401):"
+curl -s -X POST $B/api/stock-movements -H 'Content-Type: application/json' -d '{"product_id":"1","type":"in","quantity":1}' -w '\n[%{http_code}]\n'
+echo "--- invalid json (expect 400):"
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $TD" -H 'Content-Type: application/json' -d '{bad' -w '\n[%{http_code}]\n'
+echo "--- GET all movements orgD:"
+curl -s $B/api/stock-movements -H "Authorization: Bearer $TD"; echo
+echo "--- adjustment positive allowed:"
+curl -s -X POST $B/api/stock-movements -H "Authorization: Bearer $TD" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":5}"; echo
+--- cross-org movement (expect 404):
+{"error":"not_found","message":"Not found"} [404]
+--- cross-org GET (expect empty array… check):
+{"error":"not_found","message":"Not found"}
+[404]
+--- no token (expect 401):
+{"error":"unauthenticated","message":"Missing or invalid token"}
+[401]
+--- invalid json (expect 400):
+{"error":"invalid_json","message":"Request body is not parseable JSON"}
+[400]
+--- GET all movements orgD:
+[]
+--- adjustment positive allowed:
+{"id":"8","product_id":"72","type":"adjustment","quantity":5,"stock_after":5,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:26:03.231Z"}
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+R=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"restart-$(date +%s)@example.com\",\"password\":\"password123\",\"organization_name\":\"RestartOrg\"}")
+T=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+P=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"R","unit_price_cents":100,"vat_rate":20,"track_stock":true}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+echo "P=$P"
+docker compose restart app >/dev/null 2>&1
+sleep 20
+curl -s $B/health; echo
+echo "--- product after restart:"; curl -s $B/api/products/$P -H "Authorization: Bearer $T"; echo
+./verify.sh 2>&1 | tail -3
+P=73
+{"status":"ok"}
+--- product after restart:
+{"id":"73","name":"R","unit_price_cents":100,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":0}
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d 2>&1 | tail -3; sleep 10; curl -s localhost:3000/health; echo; docker compose ps
+Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+NAME              IMAGE                COMMAND                  SERVICE   CREATED              STATUS                        PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       12 seconds ago       Up 10 seconds                 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        About a minute ago   Up About a minute (healthy)   5432/tcp
+[0m
+Step 5 implemented and verified.
+
+What was built:
+- Migration `20260101000005_add_stock_management` (non-destructive): `products.track_stock` / `allow_backorder` (default `false`), `stock_qty` (default `0`), plus `stock_movements` table.
+- `StockMovement` model + `Api::StockMovementsController`: `POST /api/stock-movements` (`in` requires int > 0, `adjustment` requires int ≠ 0; `stock_not_tracked` / `negative_stock` / `validation_error`) and `GET /api/stock-movements[?product_id=]` in creation order, each with `stock_after`. Tenant-isolated; malformed/other-org ids → `404`.
+- Products: `track_stock`/`allow_backorder` accepted on create and full-update `PUT` (omitted → `false`, non-boolean → `422`), `stock_qty` read-only in all responses.
+- Invoices: tracked quantities summed per product, decrement via one `out` movement per product (`reference_type: "invoice"`); `allow_backorder=false` + shortage → `409 insufficient_stock` with nothing persisted (no invoice, number, movement); `true` allows negative stock. Untracked products ignored.
+
+Verification: `./verify.sh` → 0; `docker compose up` → `/health` 200; exercised in/adjustment/negative/untracked errors, invoice decrement with `out` movement, 409 atomicity, backorder negatives, multi-quote aggregation, cross-tenant 404, invalid JSON 400, and restart persistence.
