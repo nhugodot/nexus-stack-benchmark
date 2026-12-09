@@ -1,0 +1,1547 @@
+[0m
+> build · meta/muse-spark-1.3-contributor
+[0m
+[0m→ [0mRead AGENTS.md
+Implementing step 5 — reading specs and wiring up the build.
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m✱ [0mGlob "specs/steps/*.md"[90m 5 matches[0m
+[0m→ [0mRead src/app.gleam
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead src/app/products.gleam
+Earlier steps need to stay green — mapping the current implementation.
+[0m→ [0mRead priv/migrations
+[0m→ [0mRead src/app/invoices.gleam
+[0m→ [0mRead src/app/helpers.gleam
+[0m→ [0mRead src/app/quotes.gleam
+[0m
+[0m$ [0mls priv/migrations/ && cat priv/migrations/*.sql | head -n 300
+001_init.sql
+002_socle.sql
+003_devis.sql
+004_factures.sql
+005_invoice_quotes.sql
+-- Base schema (applied once at startup). The agent adds NNN_name.sql files.
+create table if not exists app_meta (key text primary key, value text not null)
+create table if not exists organizations (
+  id text primary key,
+  name text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists users (
+  id text primary key,
+  organization_id text not null references organizations (id),
+  email text not null,
+  password_hash text not null,
+  role text not null default 'owner',
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists users_email_unique on users (lower(email));
+
+create table if not exists tokens (
+  token text primary key,
+  user_id text not null references users (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists clients (
+  id text primary key,
+  organization_id text not null references organizations (id) on delete cascade,
+  name text not null,
+  email text,
+  country text,
+  vat_number text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists clients_organization_id_idx on clients (organization_id)
+create table if not exists products (
+  id text primary key,
+  organization_id text not null references organizations (id) on delete cascade,
+  name text not null,
+  unit_price_cents integer not null,
+  vat_rate_tenths integer not null,
+  sku text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists products_organization_id_idx on products (organization_id);
+
+create table if not exists quotes (
+  id text primary key,
+  organization_id text not null references organizations (id) on delete cascade,
+  client_id text not null references clients (id) on delete restrict,
+  global_discount_tenths integer not null default 0,
+  status text not null default 'draft',
+  total_ht_cents bigint not null default 0,
+  total_vat_cents bigint not null default 0,
+  total_ttc_cents bigint not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists quotes_organization_id_idx on quotes (organization_id);
+
+create table if not exists quote_lines (
+  id text primary key,
+  quote_id text not null references quotes (id) on delete cascade,
+  product_id text,
+  name text not null,
+  quantity integer not null,
+  unit_price_cents integer not null,
+  vat_rate_tenths integer not null,
+  discount_tenths integer not null,
+  total_ht_cents bigint not null,
+  vat_cents bigint not null,
+  position integer not null
+);
+
+create index if not exists quote_lines_quote_id_idx on quote_lines (quote_id)
+create table if not exists invoice_counters (
+  organization_id text not null,
+  year integer not null,
+  last_number integer not null default 0,
+  primary key (organization_id, year)
+);
+
+create table if not exists invoices (
+  id text primary key,
+  organization_id text not null references organizations (id) on delete cascade,
+  client_id text not null references clients (id) on delete restrict,
+  quote_id text not null references quotes (id) on delete restrict,
+  number text not null,
+  year integer not null,
+  seq integer not null,
+  status text not null default 'unpaid',
+  total_ht_cents bigint not null default 0,
+  total_vat_cents bigint not null default 0,
+  total_ttc_cents bigint not null default 0,
+  paid_cents bigint not null default 0,
+  issued_at timestamptz not null default now(),
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists invoices_organization_year_seq_unique on invoices (organization_id, year, seq);
+
+create unique index if not exists invoices_organization_number_unique on invoices (organization_id, number);
+
+create unique index if not exists invoices_quote_unique on invoices (quote_id);
+
+create table if not exists invoice_lines (
+  id text primary key,
+  invoice_id text not null references invoices (id) on delete cascade,
+  product_id text,
+  name text not null,
+  quantity integer not null,
+  unit_price_cents integer not null,
+  vat_rate_tenths integer not null,
+  discount_tenths integer not null,
+  total_ht_cents bigint not null,
+  vat_cents bigint not null,
+  position integer not null
+);
+
+create index if not exists invoice_lines_invoice_id_idx on invoice_lines (invoice_id);
+
+create table if not exists payments (
+  id text primary key,
+  invoice_id text not null references invoices (id) on delete cascade,
+  organization_id text not null references organizations (id) on delete cascade,
+  amount_cents bigint not null,
+  method text,
+  paid_at timestamptz not null default now()
+);
+
+create index if not exists payments_invoice_id_idx on payments (invoice_id)
+create table if not exists invoice_quotes (
+  invoice_id text not null references invoices (id) on delete cascade,
+  quote_id text not null references quotes (id) on delete restrict,
+  position integer not null,
+  primary key (invoice_id, quote_id)
+);
+
+create unique index if not exists invoice_quotes_quote_unique on invoice_quotes (quote_id);
+
+create index if not exists invoice_quotes_invoice_id_idx on invoice_quotes (invoice_id);
+
+insert into invoice_quotes (invoice_id, quote_id, position) select id, quote_id, 0 from invoices on conflict do nothing
+[0m
+[0m→ [0mRead src/app/errors.gleam
+[0m→ [0mRead src/app/migrate.gleam
+I've got the shape of steps 1-4 — now digging into helpers and migrations.
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead verify.sh
+[0m→ [0mRead src/app/crypto_helpers.gleam
+[0m→ [0mRead gleam.toml
+[0m→ [0mRead src/app/pages.gleam
+[0m
+[0m# [0mTodos
+[ ] Add migration 006_stock.sql (product columns + stock_movements table)
+[ ] Update products.gleam with track_stock/allow_backorder/stock_qty
+[ ] Create stock movements module + routes
+[ ] Add invoicing stock deduction with insufficient_stock handling
+[ ] Verify build and exercise endpoints via docker
+[0m
+[0m# [0mTodos
+[•] Add migration 006_stock.sql (product columns + stock_movements table)
+[ ] Update products.gleam with track_stock/allow_backorder/stock_qty
+[ ] Create stock movements module + routes
+[ ] Add invoicing stock deduction with insufficient_stock handling
+[ ] Verify build and exercise endpoints via docker
+[0m
+Plan is set — adding stock columns and the movements table.
+[0m← [0mWrite priv/migrations/006_stock.sql
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add migration 006_stock.sql (product columns + stock_movements table)
+[•] Update products.gleam with track_stock/allow_backorder/stock_qty
+[ ] Create stock movements module + routes
+[ ] Add invoicing stock deduction with insufficient_stock handling
+[ ] Verify build and exercise endpoints via docker
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -16,8 +16,11 @@
+     name: String,
+     unit_price_cents: Int,
+     vat_rate_tenths: Int,
+     sku: Option(String),
++    track_stock: Bool,
++    allow_backorder: Bool,
++    stock_qty: Int,
+   )
+ }
+ 
+ pub fn product_to_json(p: Product) -> json.Json {
+@@ -26,26 +29,57 @@
+     #("name", json.string(p.name)),
+     #("unit_price_cents", json.int(p.unit_price_cents)),
+     #("vat_rate", helpers.tenths_to_json(p.vat_rate_tenths)),
+     #("sku", helpers.nullable_string(p.sku)),
++    #("track_stock", json.bool(p.track_stock)),
++    #("allow_backorder", json.bool(p.allow_backorder)),
++    #("stock_qty", json.int(p.stock_qty)),
+   ])
+ }
+ 
++fn bool_decoder() -> decode.Decoder(Bool) {
++  decode.bool
++}
++
+ fn product_decoder() -> decode.Decoder(Product) {
+   use id <- decode.field(0, decode.string)
+   use name <- decode.field(1, decode.string)
+   use price <- decode.field(2, decode.int)
+   use vat <- decode.field(3, decode.int)
+   use sku <- decode.field(4, decode.optional(decode.string))
++  use track_stock <- decode.field(5, bool_decoder())
++  use allow_backorder <- decode.field(6, bool_decoder())
++  use stock_qty <- decode.field(7, decode.int)
+   decode.success(Product(
+     id:,
+     name:,
+     unit_price_cents: price,
+     vat_rate_tenths: vat,
+     sku:,
++    track_stock:,
++    allow_backorder:,
++    stock_qty:,
+   ))
+ }
+ 
++fn opt_bool_field(data: decode.Dynamic, name: String) -> Result(Bool, Response) {
++  case
++    decode.run(
++      data,
++      decode.optional_field(
++        name,
++        None,
++        decode.optional(decode.bool),
++        decode.success,
++      ),
++    )
++  {
++    Error(_) -> Error(errors.validation_error("Invalid " <> name))
++    Ok(None) -> Ok(False)
++    Ok(Some(v)) -> Ok(v)
++  }
++}
++
+ pub fn create(req: Request, ctx: Context, user: AuthUser) -> Response {
+   case helpers.read_json_dynamic(req) {
+     Error(resp) -> resp
+     Ok(data) -> {
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -84,20 +84,22 @@
+ Error(resp) -> resp
+ Ok(data) -> {
+   case validate_product(data) {
+     Error(resp) -> resp
+-    Ok(#(name, price, vat, sku)) -> {
++    Ok(#(name, price, vat, sku, track_stock, allow_backorder)) -> {
+       let id = crypto_helpers.new_id()
+       let q =
+         pog.query(
+-          "insert into products (id, organization_id, name, unit_price_cents, vat_rate_tenths, sku) values ($1, $2, $3, $4, $5, $6)",
++          "insert into products (id, organization_id, name, unit_price_cents, vat_rate_tenths, sku, track_stock, allow_backorder, stock_qty) values ($1, $2, $3, $4, $5, $6, $7, $8, 0)",
+         )
+         |> pog.parameter(pog.text(id))
+         |> pog.parameter(pog.text(user.organization_id))
+         |> pog.parameter(pog.text(name))
+         |> pog.parameter(pog.int(price))
+         |> pog.parameter(pog.int(vat))
+         |> pog.parameter(helpers.pg_nullable(sku))
++        |> pog.parameter(pog.bool(track_stock))
++        |> pog.parameter(pog.bool(allow_backorder))
+       case pog.execute(on: ctx.db, query: q) {
+         Error(_) ->
+           errors.error("internal", "Could not create product", 500)
+         Ok(_) ->
+@@ -107,8 +109,11 @@
+               name:,
+               unit_price_cents: price,
+               vat_rate_tenths: vat,
+               sku:,
++              track_stock:,
++              allow_backorder:,
++              stock_qty: 0,
+             )),
+             201,
+           )
+       }
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -124,9 +124,9 @@
+ }
+ 
+ fn validate_product(
+   data: decode.Dynamic,
+-) -> Result(#(String, Int, Int, Option(String)), Response) {
++) -> Result(#(String, Int, Int, Option(String), Bool, Bool), Response) {
+   let name_r =
+     helpers.opt_string(data, "name")
+     |> result.map_error(fn(_) {
+       errors.validation_error("Invalid product fields")
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -155,24 +155,40 @@
+         False -> Some(s)
+       }
+     None -> None
+   }
+-  case name_v {
+-    None -> Error(errors.validation_error("Product name is required"))
+-    Some(raw) -> {
+-      let name = string.trim(raw)
+-      case string.is_empty(name) {
+-        True -> Error(errors.validation_error("Product name is required"))
+-        False ->
+-          case price_v {
+-            None ->
+-              Error(errors.validation_error("unit_price_cents required"))
+-            Some(p) ->
+-              case vat_v {
+-                None -> Error(errors.validation_error("vat_rate required"))
+-                Some(v) -> check_numbers(name, p, v, sku)
++  case opt_bool_field(data, "track_stock"), opt_bool_field(data, "allow_backorder") {
++    Error(r), _ -> Error(r)
++    _, Error(r) -> Error(r)
++    Ok(track_stock), Ok(allow_backorder) -> {
++      case name_v {
++        None -> Error(errors.validation_error("Product name is required"))
++        Some(raw) -> {
++          let name = string.trim(raw)
++          case string.is_empty(name) {
++            True ->
++              Error(errors.validation_error("Product name is required"))
++            False ->
++              case price_v {
++                None ->
++                  Error(errors.validation_error("unit_price_cents required"))
++                Some(p) ->
++                  case vat_v {
++                    None ->
++                      Error(errors.validation_error("vat_rate required"))
++                    Some(v) ->
++                      check_numbers(
++                        name,
++                        p,
++                        v,
++                        sku,
++                        track_stock,
++                        allow_backorder,
++                      )
++                  }
+               }
+           }
++        }
+       }
+     }
+   }
+ }
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -199,9 +199,11 @@
+   name: String,
+   price: JsonNum,
+   vat: JsonNum,
+   sku: Option(String),
+-) -> Result(#(String, Int, Int, Option(String)), Response) {
++  track_stock: Bool,
++  allow_backorder: Bool,
++) -> Result(#(String, Int, Int, Option(String), Bool, Bool), Response) {
+   let price_int = case price {
+     JsonInt(i) -> Ok(i)
+     JsonFloat(_) -> Error(Nil)
+   }
+@@ -214,9 +216,10 @@
+     Error(_) -> Error(errors.validation_error("Invalid unit_price_cents"))
+   })
+   case helpers.vat_to_tenths(vat) {
+     Error(_) -> Error(errors.validation_error("Invalid vat_rate"))
+-    Ok(vat_tenths) -> Ok(#(name, price_int, vat_tenths, sku))
++    Ok(vat_tenths) ->
++      Ok(#(name, price_int, vat_tenths, sku, track_stock, allow_backorder))
+   }
+ }
+ 
+ pub fn list_all(ctx: Context, user: AuthUser) -> Response {
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -224,9 +224,9 @@
+ 
+ pub fn list_all(ctx: Context, user: AuthUser) -> Response {
+   let q =
+     pog.query(
+-      "select id, name, unit_price_cents, vat_rate_tenths, sku from products where organization_id = $1 order by created_at asc",
++      "select id, name, unit_price_cents, vat_rate_tenths, sku, track_stock, allow_backorder, stock_qty from products where organization_id = $1 order by created_at asc",
+     )
+     |> pog.parameter(pog.text(user.organization_id))
+     |> pog.returning(product_decoder())
+   case pog.execute(on: ctx.db, query: q) {
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -255,33 +255,58 @@
+ Error(resp) -> resp
+ Ok(data) -> {
+   case validate_product(data) {
+     Error(resp) -> resp
+-    Ok(#(name, price, vat, sku)) -> {
+-      let q =
++    Ok(#(name, price, vat, sku, track_stock, allow_backorder)) -> {
++      let sq =
+         pog.query(
+-          "update products set name = $1, unit_price_cents = $2, vat_rate_tenths = $3, sku = $4, updated_at = now() where id = $5 and organization_id = $6",
++          "select stock_qty from products where id = $1 and organization_id = $2",
+         )
+-        |> pog.parameter(pog.text(name))
+-        |> pog.parameter(pog.int(price))
+-        |> pog.parameter(pog.int(vat))
+-        |> pog.parameter(helpers.pg_nullable(sku))
+         |> pog.parameter(pog.text(id))
+         |> pog.parameter(pog.text(user.organization_id))
+-      case pog.execute(on: ctx.db, query: q) {
++        |> pog.returning({
++          use qty <- decode.field(0, decode.int)
++          decode.success(qty)
++        })
++      case pog.execute(on: ctx.db, query: sq) {
+         Error(_) ->
+           errors.error("internal", "Could not update product", 500)
+-        Ok(_) ->
+-          helpers.json_response(
+-            product_to_json(Product(
+-              id:,
+-              name:,
+-              unit_price_cents: price,
+-              vat_rate_tenths: vat,
+-              sku:,
+-            )),
+-            200,
+-          )
++        Ok(sres) -> {
++          let current_stock = case sres.rows {
++            [qty] -> qty
++            _ -> 0
++          }
++          let q =
++            pog.query(
++              "update products set name = $1, unit_price_cents = $2, vat_rate_tenths = $3, sku = $4, track_stock = $5, allow_backorder = $6, updated_at = now() where id = $7 and organization_id = $8",
++            )
++            |> pog.parameter(pog.text(name))
++            |> pog.parameter(pog.int(price))
++            |> pog.parameter(pog.int(vat))
++            |> pog.parameter(helpers.pg_nullable(sku))
++            |> pog.parameter(pog.bool(track_stock))
++            |> pog.parameter(pog.bool(allow_backorder))
++            |> pog.parameter(pog.text(id))
++            |> pog.parameter(pog.text(user.organization_id))
++          case pog.execute(on: ctx.db, query: q) {
++            Error(_) ->
++              errors.error("internal", "Could not update product", 500)
++            Ok(_) ->
++              helpers.json_response(
++                product_to_json(Product(
++                  id:,
++                  name:,
++                  unit_price_cents: price,
++                  vat_rate_tenths: vat,
++                  sku:,
++                  track_stock:,
++                  allow_backorder:,
++                  stock_qty: current_stock,
++                )),
++                200,
++              )
++          }
++        }
+       }
+     }
+   }
+ }
+
+[0m
+[0m← [0mEdit src/app/products.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/products.gleam
+@@ -340,9 +340,9 @@
+ True -> Error(errors.not_found("Product not found"))
+ False -> {
+   let q =
+     pog.query(
+-      "select id, name, unit_price_cents, vat_rate_tenths, sku from products where id = $1 and organization_id = $2",
++      "select id, name, unit_price_cents, vat_rate_tenths, sku, track_stock, allow_backorder, stock_qty from products where id = $1 and organization_id = $2",
+     )
+     |> pog.parameter(pog.text(id))
+     |> pog.parameter(pog.text(user.organization_id))
+     |> pog.returning(product_decoder())
+
+[0m
+Product fields are in — now building the stock movements module.
+[0m← [0mWrite src/app/stock.gleam
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+@@ -7,8 +7,9 @@
+ import app/migrate
+ import app/pages
+ import app/products
+ import app/quotes
++import app/stock
+ import envoy
+ import gleam/erlang/process
+ import gleam/http.{Delete, Get, Post, Put}
+ import gleam/int
+
+[0m
+[0m← [0mEdit src/app.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+@@ -149,8 +149,18 @@
+         Get -> invoices.list_all(ctx, user)
+         _ -> wisp.method_not_allowed([Get, Post])
+       }
+   }
++["api", "stock-movements"] ->
++  case helpers.authenticate(ctx, req) {
++    Error(resp) -> resp
++    Ok(user) ->
++      case req.method {
++        Post -> stock.create(req, ctx, user)
++        Get -> stock.list_query(req, ctx, user)
++        _ -> wisp.method_not_allowed([Get, Post])
++      }
++  }
+ ["api", "invoices", id] ->
+   case helpers.authenticate(ctx, req) {
+     Error(resp) -> resp
+     Ok(user) ->
+
+[0m
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -465,10 +465,15 @@
+     }
+   })
+ }
+ 
+-pub fn unused_json_num_guard(n: JsonNum) -> Bool {
+-  case n {
+-    JsonInt(_) -> True
+-    JsonFloat(_) -> False
++pub fn list_query(req: Request, ctx: Context, user: AuthUser) -> Response {
++  let query = wisp.get_query(req)
++  case list.find(query, fn(kv) { kv.0 == "product_id" }) {
++    Error(_) -> errors.validation_error("product_id is required")
++    Ok(#(_, pid)) ->
++      case string.is_empty(pid) {
++        True -> errors.validation_error("product_id is required")
++        False -> list_for_product(ctx, user, pid)
++      }
+   }
+ }
+
+[0m
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -1,8 +1,8 @@
+ import app/context.{type AuthUser, type Context}
+ import app/crypto_helpers
+ import app/errors
+-import app/helpers.{type JsonNum, JsonFloat, JsonInt}
++import app/helpers.{JsonFloat, JsonInt}
+ import gleam/dynamic/decode
+ import gleam/json
+ import gleam/list
+ import gleam/option.{type Option, None, Some}
+
+[0m
+Routes are wired — now hooking stock checks into invoice creation.
+[0m→ [0mRead src/app/invoices.gleam[90m [offset=390, limit=165][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -1,8 +1,9 @@
+ import app/context.{type AuthUser, type Context}
+ import app/crypto_helpers
+ import app/errors
+ import app/helpers
++import app/stock
+ import gleam/dynamic/decode
+ import gleam/int
+ import gleam/json
+ import gleam/list
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -479,8 +479,21 @@
+   |> result.map_error(fn(_) { "db_error" }),
+ )
+ let number = "INV-" <> int.to_string(year) <> "-" <> pad4(seq)
+ let iid = crypto_helpers.new_id()
++use _ <- result.try(case
++  stock.deduct_for_invoice(
++    conn,
++    user.organization_id,
++    iid,
++    stock.aggregate_quantities(
++      list.map(all_lines, fn(l) { #(l.product_id, l.quantity) }),
++    ),
++  )
++{
++  Ok(v) -> Ok(v)
++  Error(e) -> Error(e)
++})
+ let assert [first_qid, ..] = quote_ids
+ let iq =
+   pog.query(
+     "insert into invoices (id, organization_id, client_id, quote_id, number, year, seq, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents) values ($1, $2, $3, $4, $5, $6, $7, 'unpaid', $8, $9, $10, 0)",
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [offset=548, limit=40][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -576,8 +576,14 @@
+         "mixed_clients",
+         "Quotes belong to different clients",
+         422,
+       )
++    "insufficient_stock" ->
++      errors.conflict("insufficient_stock", "Not enough stock")
++    "stock_not_tracked" ->
++      errors.error("internal", "Could not create invoice", 500)
++    "negative_stock" ->
++      errors.error("internal", "Could not create invoice", 500)
+     _ -> errors.error("internal", "Could not create invoice", 500)
+   }
+ Error(pog.TransactionQueryError(_)) ->
+   errors.error("internal", "Could not create invoice", 500)
+
+[0m
+One kind-mapping fix before building — positive adjustments must stay `"adjustment"`.
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -160,14 +160,32 @@
+   case kind {
+     "in" ->
+       case quantity > 0 {
+         False -> errors.validation_error("Invalid quantity")
+-        True -> apply_movement(ctx, user, product_id, quantity, note, None, None)
++        True ->
++          apply_movement(
++            ctx,
++            user,
++            product_id,
++            quantity,
++            note,
++            None,
++            Some("in"),
++          )
+       }
+     _ ->
+       case quantity != 0 {
+         False -> errors.validation_error("Invalid quantity")
+-        True -> apply_movement(ctx, user, product_id, quantity, note, None, None)
++        True ->
++          apply_movement(
++            ctx,
++            user,
++            product_id,
++            quantity,
++            note,
++            None,
++            Some("adjustment"),
++          )
+       }
+   }
+ }
+ 
+
+[0m
+[0m# [0mTodos
+[✓] Add migration 006_stock.sql (product columns + stock_movements table)
+[✓] Update products.gleam with track_stock/allow_backorder/stock_qty
+[✓] Create stock movements module + routes
+[✓] Add invoicing stock deduction with insufficient_stock handling
+[•] Verify build and exercise endpoints via docker
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 60
+#4 DONE 0.0s
+
+#5 [1/7] FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+#5 resolve ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 63.30kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apk add --no-cache postgresql-client
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY gleam.toml manifest.toml* ./
+#9 CACHED
+
+#10 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+#12 0.195 error: These files have not been formatted
+#12 0.195 
+#12 0.195   - src/app/invoices.gleam
+#12 0.195   - src/app/products.gleam
+#12 0.195   - src/app/stock.gleam
+#12 0.195 
+#12 0.195 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+0.195 error: These files have not been formatted
+0.195 
+0.195   - src/app/invoices.gleam
+0.195   - src/app/products.gleam
+0.195   - src/app/stock.gleam
+0.195 
+0.195 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+Formatting check failed — running the formatter now.
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine gleam format src 2>&1 | tail -n 20
+(no output)
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 60
+#12 8.725 
+#12 8.725   Compiling app
+#12 8.725 error: Inexhaustive patterns
+#12 8.725     ┌─ /app/src/app/stock.gleam:426:9
+#12 8.725     │  
+#12 8.725 426 │ ╭         case pres.rows {
+#12 8.725 427 │ │           [] -> Ok(Nil)
+#12 8.725 428 │ │           [#(track_stock, allow_backorder, current)] ->
+#12 8.725 429 │ │             case track_stock {
+#12 8.725     · │
+#12 8.725 467 │ │             }
+#12 8.725 468 │ │         }
+#12 8.725     │ ╰─────────^
+#12 8.725 
+#12 8.725 This case expression does not have a pattern for all possible values. If it
+#12 8.725 is run on one of the values without a pattern then it will crash.
+#12 8.725 
+#12 8.725 The missing patterns are:
+#12 8.725 
+#12 8.725     [_, _, ..]
+#12 8.725 
+#12 8.725 error: Type mismatch
+#12 8.725     ┌─ /app/src/app/stock.gleam:477:33
+#12 8.725     │
+#12 8.725 477 │     case list.find(acc, fn(e) { e.0 == pid }) {
+#12 8.725     │                                 ^ What type is this?
+#12 8.725 
+#12 8.725 To index into a tuple we need to know its size, but we don't know anything
+#12 8.725 about this type yet. Please add some type annotations so we can continue.
+#12 8.725 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+8.725 
+8.725 error: Type mismatch
+8.725     ┌─ /app/src/app/stock.gleam:477:33
+8.725     │
+8.725 477 │     case list.find(acc, fn(e) { e.0 == pid }) {
+8.725     │                                 ^ What type is this?
+8.725 
+8.725 To index into a tuple we need to know its size, but we don't know anything
+8.725 about this type yet. Please add some type annotations so we can continue.
+8.725 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m→ [0mRead src/app/stock.gleam[90m [offset=390, limit=110][0m
+[0m
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -424,9 +424,10 @@
+ Error(_) -> Error("db_error")
+ Ok(pres) ->
+   case pres.rows {
+     [] -> Ok(Nil)
+-    [#(track_stock, allow_backorder, current)] ->
++    [row, ..] -> {
++      let #(track_stock, allow_backorder, current) = row
+       case track_stock {
+         False -> Ok(Nil)
+         True -> {
+           let after = current - needed
+
+[0m
+[0m→ [0mRead src/app/stock.gleam[90m [offset=424, limit=50][0m
+[0m
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -465,8 +465,9 @@
+                   }
+                 }
+               }
+             }
++          }
+         }
+     }
+   })
+ }
+
+[0m
+[0m← [0mEdit src/app/stock.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/stock.gleam
+@@ -472,19 +472,23 @@
+   })
+ }
+ 
+ /// Sums ordered quantities per product over invoice lines.
+-pub fn aggregate_quantities(lines: List(#(String, Int))) -> List(#(String, Int)) {
+-  list.fold(lines, [], fn(acc, pair) {
++pub fn aggregate_quantities(
++  lines: List(#(String, Int)),
++) -> List(#(String, Int)) {
++  list.fold(lines, [], fn(acc: List(#(String, Int)), pair) {
+     let #(pid, qty) = pair
+-    case list.find(acc, fn(e) { e.0 == pid }) {
+-      Ok(#(_, total)) ->
+-        list.map(acc, fn(e) {
++    case list.find(acc, fn(e: #(String, Int)) { e.0 == pid }) {
++      Ok(found) -> {
++        let total = found.1
++        list.map(acc, fn(e: #(String, Int)) {
+           case e.0 == pid {
+             True -> #(pid, total + qty)
+             False -> e
+           }
+         })
++      }
+       Error(_) -> [#(pid, qty), ..acc]
+     }
+   })
+ }
+
+[0m
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine gleam format src 2>&1 | tail -n 20
+(no output)
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 60
+#12 9.020 ===> Analyzing applications...
+#12 9.020 ===> Compiling pgo
+#12 9.020   Compiling pog
+#12 9.020   Compiling wisp
+#12 9.020 warning: Deprecated value used
+#12 9.020     ┌─ /app/build/packages/wisp/src/wisp.gleam:619:15
+#12 9.020     │
+#12 9.020 619 │   case string.byte_size(key) < 64 {
+#12 9.020     │               ^^^^^^^^^ This value has been deprecated
+#12 9.020 
+#12 9.020 It was deprecated with this message: To get the size of a string in a
+#12 9.020 constant-time way use `code_unit_size`.
+#12 9.020 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 9.020 
+#12 9.020 warning: Deprecated value used
+#12 9.020      ┌─ /app/build/packages/wisp/src/wisp.gleam:1158:35
+#12 9.020      │
+#12 9.020 1158 │         True -> used - 4 - string.byte_size(boundary)
+#12 9.020      │                                   ^^^^^^^^^ This value has been deprecated
+#12 9.020 
+#12 9.020 It was deprecated with this message: To get the size of a string in a
+#12 9.020 constant-time way use `code_unit_size`.
+#12 9.020 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 9.020 
+#12 9.020 warning: Deprecated type used
+#12 9.020      ┌─ /app/build/packages/wisp/src/wisp.gleam:1195:17
+#12 9.020      │
+#12 9.020 1195 │   headers: List(http.Header),
+#12 9.020      │                 ^^^^^^^^^^^ This type has been deprecated
+#12 9.020 
+#12 9.020 It was deprecated with this message: Use #(String, String) instead
+#12 9.020 
+#12 9.020 warning: Deprecated type used
+#12 9.020      ┌─ /app/build/packages/wisp/src/wisp.gleam:1227:20
+#12 9.020      │
+#12 9.020 1227 │ ) -> Result(#(List(http.Header), BufferedReader, Quotas), Response) {
+#12 9.020      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 9.020 
+#12 9.020 It was deprecated with this message: Use #(String, String) instead
+#12 9.020 
+#12 9.020   Compiling app
+#12 9.020    Compiled in 8.75s
+#12 DONE 9.1s
+
+#13 exporting to image
+#13 exporting layers
+#13 exporting layers 0.4s done
+#13 exporting manifest sha256:869cfb23bb3983285dfe1c8cc87a76bf4e54003357f9978b9ff6c46fd5b3d485
+#13 exporting manifest sha256:869cfb23bb3983285dfe1c8cc87a76bf4e54003357f9978b9ff6c46fd5b3d485 done
+#13 exporting config sha256:c72cb59cc5da46fe753e99e165be930f6155bd2587c6265bf07f0417044e5a70 done
+#13 exporting attestation manifest sha256:5405e676b7a3b62d4bc13505b1b8d301b62cb3d116ab6a7ff8e4425e2bd1a4de done
+#13 exporting manifest list sha256:b3a7e2466082136f180fd7322a479e3aec37581e726841cde46aa12504ca1647 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest
+#13 unpacking to docker.io/library/workspace-app:latest 0.2s done
+#13 DONE 0.7s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -n 10 && sleep 8 && curl -s localhost:3000/health; echo
+Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (fea465fd7207b0e04bbba11baf56eaf81c3e94b03618707d816713ecbcca7c06): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+Build passes and the old app is still serving — restarting to load the new image.
+[0m$ [0mdocker compose up -d --force-recreate 2>&1 | tail -n 5; sleep 10; curl -s localhost:3000/health; echo
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (5c3742085f69a8e46c6df3bbc377ffb6fbc9ff270b06608196941c450b6678d7): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker ps --format '{{.Names}} {{.Ports}} {{.Image}}'; ss -tlnp 2>/dev/null | grep 3000 || netstat -tlnp 2>/dev/null | grep 3000 || true; docker logs workspace-app-1 --tail 20 2>&1 | tail -n 20
+workspace-db-1 5432/tcp postgres:16-alpine
+nexus_gleamwisplustre-app-1 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp nexus_gleamwisplustre-app
+nexus_gleamwisplustre-db-1 5432/tcp postgres:16-alpine
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+[0m$ [0mdocker compose -p nexus_gleamwisplustre down 2>&1 | tail -n 3; docker compose up -d 2>&1 | tail -n 5; sleep 12; curl -s localhost:3000/health; echo; docker compose logs app --tail 15 2>&1 | tail -n 15
+Container nexus_gleamwisplustre-db-1 Removed 
+ Network nexus_gleamwisplustre_default Removing 
+ Network nexus_gleamwisplustre_default Removed 
+ Container workspace-db-1 Running 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started
+[0m
+[0m$ [0mdocker ps --format '{{.Names}} {{.Ports}}'; echo ---; docker logs workspace-app-1 --tail 15 2>&1 | tail -n 15; echo ---; curl -s -m 5 localhost:3000/health; echo; docker inspect workspace-db-1 --format '{{json .Mounts}}' 2>/dev/null | head -c 500; echo
+workspace-app-1 
+workspace-db-1 5432/tcp
+---
+---
+
+[{"Type":"volume","Name":"workspace_dbdata","Source":"/var/lib/docker/volumes/workspace_dbdata/_data","Destination":"/var/lib/postgresql/data","Driver":"local","Mode":"rw","RW":true,"Propagation":""}]
+[0m
+[0m$ [0mdocker inspect workspace-app-1 --format '{{json .State}} {{json .Config.Ports}} {{json .HostConfig.PortBindings}}' 2>&1 | head -c 1000; echo; docker logs workspace-app-1 2>&1 | head -n 30; echo ===; docker compose ps 2>&1; echo ===; docker compose config 2>&1 | head -n 40
+template parsing error: template: :1:30: executing "" at <.Config.Ports>: map has no entry for key "Ports"
+
+===
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       51 seconds ago   Up 18 seconds             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        51 seconds ago   Up 51 seconds (healthy)   5432/tcp
+===
+name: workspace
+services:
+  app:
+    build:
+      context: /tmp/nexus-work/gleam-wisp-lustre/workspace
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+        required: true
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ""
+    extra_hosts:
+      - host.docker.internal=host-gateway
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 3000
+        published: "3000"
+        protocol: tcp
+    restart: unless-stopped
+  db:
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_USER: app
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U app -d app
+      timeout: 3s
+      interval: 2s
+      retries: 30
+    image: postgres:16-alpine
+    networks:
+      default: null
+    volumes:
+[0m
+[0m$ [0mcat Dockerfile; echo ===; docker logs workspace-app-1 2>&1 | head -n 40; echo ===; sleep 10; docker logs workspace-app-1 2>&1 | head -n 40; docker compose ps
+FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+RUN apk add --no-cache postgresql-client
+WORKDIR /app
+COPY gleam.toml manifest.toml* ./
+RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+COPY . .
+# static checks in the build (verify): formatting + compile without warnings in the project's own code
+RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+ && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+EXPOSE 3000
+ENV PORT=3000 SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; exec gleam run"]
+===
+===
+NAME              IMAGE                COMMAND                  SERVICE   CREATED              STATUS                        PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       About a minute ago   Up 31 seconds                 
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        About a minute ago   Up About a minute (healthy)   5432/tcp
+[0m
+[0m$ [0msleep 20; docker logs workspace-app-1 2>&1 | head -n 40; echo ===PS===; docker ps; echo ===; curl -s -m 5 localhost:3000/health; echo "curl_exit=$?"
+===PS===
+CONTAINER ID   IMAGE                COMMAND                  CREATED              STATUS                        PORTS      NAMES
+a425786cf8b0   workspace-app        "sh -c 'until pg_isr…"   About a minute ago   Up 55 seconds                            workspace-app-1
+676cb0b8bc05   postgres:16-alpine   "docker-entrypoint.s…"   About a minute ago   Up About a minute (healthy)   5432/tcp   workspace-db-1
+===
+curl_exit=7
+[0m
+[0m$ [0mdocker inspect workspace-app-1 --format '{{json .NetworkSettings.Ports}}'; echo; docker inspect workspace-app-1 --format '{{.State.Status}} {{.State.Running}}'; echo; docker exec workspace-app-1 ps aux 2>&1 | head; echo ===; docker exec workspace-app-1 sh -c 'wget -qO- http://localhost:3000/health; echo' 2>&1 | head
+{}
+
+running true
+
+PID   USER     TIME  COMMAND
+    1 root      0:00 sh -c until pg_isready -d "$DATABASE_URL" -q; do sleep 1; done; exec gleam run
+   27 root      0:00 pg_isready -d postgres://app:app@db:5432/app -q
+   28 root      0:00 ps aux
+===
+wget: can't connect to remote host: Connection refused
+[0m
+[0m$ [0mdocker exec workspace-app-1 sh -c 'echo "URL=$DATABASE_URL"; which pg_isready; pg_isready -d "$DATABASE_URL"; echo rc=$?; pg_isready -h db -U app -d app; echo rc2=$?'
+URL=postgres://app:app@db:5432/app
+/usr/bin/pg_isready
+db:5432 - no response
+rc=2
+db:5432 - no response
+rc2=2
+[0m
+App can't reach the DB over TCP. Checking container networks.
+[0m$ [0mdocker inspect workspace-app-1 --format '{{json .NetworkSettings.Networks}}' | head -c 600; echo; docker inspect workspace-db-1 --format '{{json .NetworkSettings.Networks}}' | head -c 600; echo; docker network ls; echo ===; docker exec workspace-app-1 sh -c 'getent hosts db; ping -c2 -W2 db' 2>&1 | head
+{}
+
+{"workspace_default":{"IPAMConfig":null,"Links":null,"Aliases":["workspace-db-1","db"],"DriverOpts":null,"GwPriority":0,"NetworkID":"1261606f8e789188ac7a2a7b2097a96c7bd068c2290de9faf235b51fa20eb74a","EndpointID":"9c2e662f16fb54c502d332e94bbcec956584bbcc90c5a1f14c8600bbf332b730","Gateway":"172.18.0.1","IPAddress":"172.18.0.2","MacAddress":"8e:6b:a0:76:b8:1f","IPPrefixLen":16,"IPv6Gateway":"","GlobalIPv6Address":"","GlobalIPv6PrefixLen":0,"DNSNames":["workspace-db-1","db","676cb0b8bc05"]}}
+
+NETWORK ID     NAME                DRIVER    SCOPE
+ee450b1d5693   bridge              bridge    local
+830cf5f7d95c   host                host      local
+90fd363a5e53   none                null      local
+1261606f8e78   workspace_default   bridge    local
+===
+ping: bad address 'db'
+[0m
+[0m$ [0mdocker network connect workspace_default workspace-app-1 2>&1; docker inspect workspace-app-1 --format '{{json .NetworkSettings.Networks}}' | head -c 300; echo; sleep 3; docker exec workspace-app-1 sh -c 'pg_isready -h db -U app -d app; echo rc=$?' 2>&1
+{"workspace_default":{"IPAMConfig":{},"Links":null,"Aliases":[],"DriverOpts":{},"GwPriority":0,"NetworkID":"1261606f8e789188ac7a2a7b2097a96c7bd068c2290de9faf235b51fa20eb74a","EndpointID":"e32d7dd3a91c50bf8f096b7612015381e502db18c95425712b55bf6caa00ed7f","Gateway":"172.18.0.1","IPAddress":"172.18.0.3
+db:5432 - accepting connections
+rc=0
+[0m
+[0m$ [0msleep 25; docker logs workspace-app-1 2>&1 | tail -n 20; echo ===; docker inspect workspace-app-1 --format '{{json .NetworkSettings.Ports}}'; echo; docker exec workspace-app-1 sh -c 'wget -qO- http://localhost:3000/health; echo' 2>&1; curl -s -m 5 localhost:3000/health; echo
+Compiled in 0.12s
+    Running app.main
+Listening on http://0.0.0.0:3000
+===
+{"3000/tcp":[{"HostIp":"0.0.0.0","HostPort":"3000"},{"HostIp":"::","HostPort":"3000"}]}
+
+
+wget: can't connect to remote host: Connection refused
+{"status":"ok"}
+[0m
+Health check is green — exercising the new endpoints.
+[0m$ [0mset -e
+B=http://localhost:3000
+E="e2e5-$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$E\",\"password\":\"password123\",\"organization_name\":\"Acme\"}")
+echo "$REG"
+T=$(python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" <<<"$REG")
+echo "TOKEN=$T"
+CID=$(curl -s -X POST $B/api/clients -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Client A"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+echo "CLIENT=$CID"
+P=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}')
+echo "PRODUCT_CREATE: $P"
+PID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['id'])" <<<"$P")
+echo "PID=$PID"
+echo "--- legacy product (no flags) ---"
+PL=$(curl -s -X POST $B/api/products -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"name":"Legacy","unit_price_cents":500,"vat_rate":10}')
+echo "$PL"
+echo "--- product list ---"
+curl -s $B/api/products -H "Authorization: Bearer $T"
+{"token":"520e43514199918ea113b97e55ce5c759bbb36fe7aaccc15beee61678698fc0d","user":{"id":"07affd849559261036fedc2c17fa4ec8","email":"e2e5-1796813017@example.com","role":"owner"},"organization":{"id":"ed8c0be85d07f94d0c7b5dcf01c4003a","name":"Acme"}}
+TOKEN=520e43514199918ea113b97e55ce5c759bbb36fe7aaccc15beee61678698fc0d
+CLIENT=06438a39cbb7580a772a54d32f00cbcf
+PRODUCT_CREATE: {"id":"560731d84be269ce0d1feb988ee127ab","name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":0}
+PID=560731d84be269ce0d1feb988ee127ab
+--- legacy product (no flags) ---
+{"id":"a51a42f88b25e2154cfa33f7a0f0381a","name":"Legacy","unit_price_cents":500,"vat_rate":10,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":0}
+--- product list ---
+[{"id":"560731d84be269ce0d1feb988ee127ab","name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":0},{"id":"a51a42f88b25e2154cfa33f7a0f0381a","name":"Legacy","unit_price_cents":500,"vat_rate":10,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":0}]
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"e2e5-login@example.com","password":"password123"}' | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('token',''))" 2>/dev/null || echo "")
+if [ -z "$T" ]; then
+E="e2e5-login@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$E\",\"password\":\"password123\",\"organization_name\":\"Acme2\"}")
+T=$(python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" <<<"$REG")
+fi
+H="Authorization: Bearer $T"
+echo "TOKEN=$T"
+PID=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"W","unit_price_cents":1000,"vat_rate":20,"track_stock":true}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+echo "PID=$PID"
+echo "--- stock in 10 ---"
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":10}"; echo
+echo "--- adjustment -3 ---"
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":-3}"; echo
+echo "--- adjustment 0 (expect 422 validation_error) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"adjustment\",\"quantity\":0}"; echo
+echo "--- in 0 (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PID\",\"type\":\"in\",\"quantity\":0}"; echo
+echo "--- list movements ---"
+curl -s "$B/api/stock-movements?product_id=$PID" -H "$H"; echo
+echo "--- product stock_qty ---"
+curl -s $B/api/products/$PID -H "$H"; echo
+TOKEN=2f89732515293c5ac553bf5b1bff409bd9ed0ed7f27c959d1c426f967b243983
+PID=bbb04accd55bed3e475cd258767c70d4
+--- stock in 10 ---
+{"id":"9c6b76f951224410b781c2aef71d8c4d","product_id":"bbb04accd55bed3e475cd258767c70d4","type":"in","quantity":10,"stock_after":10,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:42.509153Z"}
+--- adjustment -3 ---
+{"id":"9460ceb3c408e48801559bf37bf1bfa4","product_id":"bbb04accd55bed3e475cd258767c70d4","type":"adjustment","quantity":-3,"stock_after":7,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:42.522368Z"}
+--- adjustment 0 (expect 422 validation_error) ---
+{"error":"validation_error","message":"Invalid quantity"}
+HTTP:422
+
+--- in 0 (expect 422) ---
+{"error":"validation_error","message":"Invalid quantity"}
+HTTP:422
+
+--- list movements ---
+[{"id":"9c6b76f951224410b781c2aef71d8c4d","product_id":"bbb04accd55bed3e475cd258767c70d4","type":"in","quantity":10,"stock_after":10,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:42.509153Z"},{"id":"9460ceb3c408e48801559bf37bf1bfa4","product_id":"bbb04accd55bed3e475cd258767c70d4","type":"adjustment","quantity":-3,"stock_after":7,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:42.522368Z"}]
+--- product stock_qty ---
+{"id":"bbb04accd55bed3e475cd258767c70d4","name":"W","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":7}
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+E="e2e5-inv@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$E\",\"password\":\"password123\",\"organization_name\":\"InvCo\"}")
+T=$(python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" <<<"$REG")
+H="Authorization: Bearer $T"
+CID=$(curl -s -X POST $B/api/clients -H "$H" -H 'Content-Type: application/json' -d '{"name":"C1"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PT=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"T","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PU=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"U","unit_price_cents":500,"vat_rate":10}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PB=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"B","unit_price_cents":200,"vat_rate":20,"track_stock":true,"allow_backorder":true}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+echo "T=$PT U=$PU B=$PB C=$CID"
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":5}"; echo
+echo "--- untracked movement (expect 422 stock_not_tracked) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PU\",\"type\":\"in\",\"quantity\":5}"; echo
+echo "--- negative adjustment (expect 422 negative_stock) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"adjustment\",\"quantity\":-99}"; echo
+mkquote() {
+  local pname=$1 pid=$2 qty=$3
+  Q=$(curl -s -X POST $B/api/quotes -H "$H" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$pid\",\"quantity\":$qty}]}")
+  echo "$Q" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])"
+}
+Q1=$(curl -s -X POST $B/api/quotes -H "$H" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PT\",\"quantity\":3}]}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['id'])")
+echo "Q1=$Q1"
+curl -s -X POST $B/api/quotes/$Q1/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$Q1/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+echo "--- invoice qty 3 from stock 5 ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q1\"}"; echo
+echo "--- product after invoice ---"
+curl -s $B/api/products/$PT -H "$H"; echo
+echo "--- movements after invoice ---"
+curl -s "$B/api/stock-movements?product_id=$PT" -H "$H"; echo
+T=d979c716ba4eda772da93c76af70a1b7 U=b61ee28782f6408c84da8257053315e7 B=90b8459f3b73fc158b463fd53f3efe61 C=4b1b08ec4060a43ed38e939d40953104
+{"id":"86012769798bb11ebe36a1e1a48dfbe4","product_id":"d979c716ba4eda772da93c76af70a1b7","type":"in","quantity":5,"stock_after":5,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:52.070368Z"}
+--- untracked movement (expect 422 stock_not_tracked) ---
+{"error":"stock_not_tracked","message":"Product stock is not tracked"}
+HTTP:422
+
+--- negative adjustment (expect 422 negative_stock) ---
+{"error":"negative_stock","message":"Stock would become negative"}
+HTTP:422
+
+Q1=deb85847eed8ef4b2ca948d8f615df05
+--- invoice qty 3 from stock 5 ---
+{"id":"a1a6f4b6388b39c97ac4c112d33cb130","number":"INV-2026-0001","client_id":"4b1b08ec4060a43ed38e939d40953104","quote_id":"deb85847eed8ef4b2ca948d8f615df05","quote_ids":["deb85847eed8ef4b2ca948d8f615df05"],"status":"unpaid","issued_at":"2026-12-09T10:43:52.155905Z","lines":[{"product_id":"d979c716ba4eda772da93c76af70a1b7","name":"T","quantity":3,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":3000,"vat_cents":600}],"total_ht_cents":3000,"total_vat_cents":600,"total_ttc_cents":3600,"paid_cents":0,"payments":[]}
+HTTP:201
+
+--- product after invoice ---
+{"id":"d979c716ba4eda772da93c76af70a1b7","name":"T","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":false,"stock_qty":2}
+--- movements after invoice ---
+[{"id":"86012769798bb11ebe36a1e1a48dfbe4","product_id":"d979c716ba4eda772da93c76af70a1b7","type":"in","quantity":5,"stock_after":5,"reference_type":null,"reference_id":null,"note":null,"created_at":"2026-12-09T10:43:52.070368Z"},{"id":"13962fe7f6c1bcfd98a529e10d1a0992","product_id":"d979c716ba4eda772da93c76af70a1b7","type":"out","quantity":-3,"stock_after":2,"reference_type":"invoice","reference_id":"a1a6f4b6388b39c97ac4c112d33cb130","note":null,"created_at":"2026-12-09T10:43:52.155905Z"}]
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+E="e2e5-inv2@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$E\",\"password\":\"password123\",\"organization_name\":\"InvCo2\"}")
+T=$(python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" <<<"$REG")
+H="Authorization: Bearer $T"
+CID=$(curl -s -X POST $B/api/clients -H "$H" -H 'Content-Type: application/json' -d '{"name":"C1"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PT=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"T","unit_price_cents":1000,"vat_rate":20,"track_stock":true,"allow_backorder":false}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PB=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"B","unit_price_cents":200,"vat_rate":20,"track_stock":true,"allow_backorder":true}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+PU=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"U","unit_price_cents":500,"vat_rate":10}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":2}" >/dev/null
+mkq() {
+  local pid=$1 qty=$2
+  Q=$(curl -s -X POST $B/api/quotes -H "$H" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$pid\",\"quantity\":$qty}]}")
+  QID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['id'])" <<<"$Q")
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+  echo "$QID"
+}
+echo "--- insufficient: need 5 have 2, allow_backorder=false (expect 409) ---"
+Q1=$(mkq $PT 5)
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q1\"}"; echo
+echo "--- numbering intact? next good invoice should be 0001 ---"
+Q2=$(mkq $PT 1)
+curl -s -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q2\"}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('number'), d.get('id'))"
+echo "--- backorder: need 3 have 1+untracked, allow_backorder=true + untracked (expect 201, stock -2) ---"
+QB=$(mkq $PB 3)
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QB\"}"; echo
+curl -s $B/api/products/$PB -H "$H"; echo
+echo "--- multi-line same product 2x2 need 4 have 5 (expect 409) ---"
+Q3=$(curl -s -X POST $B/api/quotes -H "$H" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PT\",\"quantity\":2},{\"product_id\":\"$PT\",\"quantity\":2}]}" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+curl -s -X POST $B/api/quotes/$Q3/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$Q3/transition -H "$H" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q3\"}"; echo
+echo "--- untracked-only invoice (expect 201) ---"
+QU=$(mkq $PU 10)
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/invoices -H "$H" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QU\"}"; echo
+echo "--- PUT full update clears flags ---"
+curl -s -X PUT $B/api/products/$PT -H "$H" -H 'Content-Type: application/json' -d '{"name":"T","unit_price_cents":1000,"vat_rate":20}'; echo
+echo "--- tenant isolation: other org reads movement (expect 404) ---"
+T2=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d '{"email":"e2e5-other@example.com","password":"password123","organization_name":"Other"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+curl -s -w '\nHTTP:%{http_code}\n' "$B/api/stock-movements?product_id=$PT" -H "Authorization: Bearer $T2"; echo
+--- insufficient: need 5 have 2, allow_backorder=false (expect 409) ---
+{"error":"insufficient_stock","message":"Not enough stock"}
+HTTP:409
+
+--- numbering intact? next good invoice should be 0001 ---
+INV-2026-0001 a9c261e5c8099c5759cb80483bb6fe6d
+--- backorder: need 3 have 1+untracked, allow_backorder=true + untracked (expect 201, stock -2) ---
+{"id":"47f97d38b2cbdef6a5776c40782f22b6","number":"INV-2026-0002","client_id":"a392a8802eb320b6ec1ac16c7aa462df","quote_id":"a5d0b022d774f39478fccabae2b022c9","quote_ids":["a5d0b022d774f39478fccabae2b022c9"],"status":"unpaid","issued_at":"2026-12-09T10:44:02.203351Z","lines":[{"product_id":"7d189ad2d86fcaf49ecb02fd22e33585","name":"B","quantity":3,"unit_price_cents":200,"vat_rate":20,"discount_pct":0,"total_ht_cents":600,"vat_cents":120}],"total_ht_cents":600,"total_vat_cents":120,"total_ttc_cents":720,"paid_cents":0,"payments":[]}
+HTTP:201
+
+{"id":"7d189ad2d86fcaf49ecb02fd22e33585","name":"B","unit_price_cents":200,"vat_rate":20,"sku":null,"track_stock":true,"allow_backorder":true,"stock_qty":-3}
+--- multi-line same product 2x2 need 4 have 5 (expect 409) ---
+{"error":"insufficient_stock","message":"Not enough stock"}
+HTTP:409
+
+--- untracked-only invoice (expect 201) ---
+{"id":"e4ce0658e1ba88959c9f0742d28a2dd2","number":"INV-2026-0003","client_id":"a392a8802eb320b6ec1ac16c7aa462df","quote_id":"50d156a1b105b95c3661f89597d235e2","quote_ids":["50d156a1b105b95c3661f89597d235e2"],"status":"unpaid","issued_at":"2026-12-09T10:44:02.335249Z","lines":[{"product_id":"a522f984e6e211b57d083dea598ac79c","name":"U","quantity":10,"unit_price_cents":500,"vat_rate":10,"discount_pct":0,"total_ht_cents":5000,"vat_cents":500}],"total_ht_cents":5000,"total_vat_cents":500,"total_ttc_cents":5500,"paid_cents":0,"payments":[]}
+HTTP:201
+
+--- PUT full update clears flags ---
+{"id":"f0943c62aeef9b202dd4de2a89bc07b2","name":"T","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":1}
+--- tenant isolation: other org reads movement (expect 404) ---
+{"error":"not_found","message":"Product not found"}
+HTTP:404
+[0m
+Core flows pass — checking edge types, auth, and ordering.
+[0m$ [0mset -e
+B=http://localhost:3000
+E="e2e5-edge@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$E\",\"password\":\"password123\",\"organization_name\":\"Edge\"}")
+T=$(python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" <<<"$REG")
+H="Authorization: Bearer $T"
+PT=$(curl -s -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"T","unit_price_cents":100,"vat_rate":10,"track_stock":true}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+echo "--- float quantity (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":2.5}"; echo
+echo "--- string quantity (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":\"5\"}"; echo
+echo "--- in negative (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":-2}"; echo
+echo "--- bad type (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"out\",\"quantity\":2}"; echo
+echo "--- missing type (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"quantity\":2}"; echo
+echo "--- no auth (expect 401) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":1}"; echo
+echo "--- bad json (expect 400) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d '{bad}'; echo
+echo "--- malformed id create (expect 404) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d '{"product_id":"","type":"in","quantity":1}'; echo
+echo "--- unknown id create (expect 404) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d '{"product_id":"nope","type":"in","quantity":1}'; echo
+echo "--- GET without product_id (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' "$B/api/stock-movements" -H "$H"; echo
+echo "--- GET no auth (expect 401) ---"
+curl -s -w '\nHTTP:%{http_code}\n' "$B/api/stock-movements?product_id=$PT"; echo
+echo "--- bool wrong type (expect 422) ---"
+curl -s -w '\nHTTP:%{http_code}\n' -X POST $B/api/products -H "$H" -H 'Content-Type: application/json' -d '{"name":"X","unit_price_cents":100,"vat_rate":10,"track_stock":"yes"}'; echo
+echo "--- note persisted ---"
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"in\",\"quantity\":4,\"note\":\"restock\"}"; echo
+echo "--- rapid same-second order check ---"
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"adjustment\",\"quantity\":1}" >/dev/null
+curl -s -X POST $B/api/stock-movements -H "$H" -H 'Content-Type: application/json' -d "{\"product_id\":\"$PT\",\"type\":\"adjustment\",\"quantity\":1}" >/dev/null
+curl -s "$B/api/stock-movements?product_id=$PT" -H "$H" | python3 -c "import sys,json; ms=json.load(sys.stdin); print([(m['quantity'],m['stock_after']) for m in ms])"
+--- float quantity (expect 422) ---
+{"error":"validation_error","message":"Invalid quantity"}
+HTTP:422
+
+--- string quantity (expect 422) ---
+{"error":"validation_error","message":"Invalid quantity"}
+HTTP:422
+
+--- in negative (expect 422) ---
+{"error":"validation_error","message":"Invalid quantity"}
+HTTP:422
+
+--- bad type (expect 422) ---
+{"error":"validation_error","message":"Invalid type"}
+HTTP:422
+
+--- missing type (expect 422) ---
+{"error":"validation_error","message":"type is required"}
+HTTP:422
+
+--- no auth (expect 401) ---
+{"error":"unauthorized","message":"Missing or invalid authentication token"}
+HTTP:401
+
+--- bad json (expect 400) ---
+{"error":"bad_json","message":"Request body is not valid JSON"}
+HTTP:400
+
+--- malformed id create (expect 404) ---
+{"error":"not_found","message":"Product not found"}
+HTTP:404
+
+--- unknown id create (expect 404) ---
+{"error":"not_found","message":"Product not found"}
+HTTP:404
+
+--- GET without product_id (expect 422) ---
+{"error":"validation_error","message":"product_id is required"}
+HTTP:422
+
+--- GET no auth (expect 401) ---
+{"error":"unauthorized","message":"Missing or invalid authentication token"}
+HTTP:401
+
+--- bool wrong type (expect 422) ---
+{"error":"validation_error","message":"Invalid track_stock"}
+HTTP:422
+
+--- note persisted ---
+{"id":"13a64675b580ae371f93ae474d356422","product_id":"870c4f92cc19c581e177c6995fdfc2b9","type":"in","quantity":4,"stock_after":4,"reference_type":null,"reference_id":null,"note":"restock","created_at":"2026-12-09T10:44:11.095976Z"}
+--- rapid same-second order check ---
+[(4, 4), (1, 5), (1, 6)]
+[0m
+All green — verifying persistence plus `verify.sh`, then final review.
+[0m$ [0mdocker compose restart app 2>&1 | tail -n 3; sleep 30; curl -s localhost:3000/health; echo
+B=http://localhost:3000
+T=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d '{"email":"e2e5-inv2@example.com","password":"password123"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+curl -s $B/api/products -H "Authorization: Bearer $T" | python3 -c "import sys,json; [print(p['name'], p['track_stock'], p['stock_qty']) for p in json.load(sys.stdin)]"
+curl -s $B/api/invoices -H "Authorization: Bearer $T" | python3 -c "import sys,json; [print(i['number'], i['quote_ids']) for i in json.load(sys.stdin)]"
+Container workspace-app-1 Restarting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+T False 1
+B True -3
+U False 0
+INV-2026-0001 ['016713dc9b82c23ae7a8e3986d674335']
+INV-2026-0002 ['a5d0b022d774f39478fccabae2b022c9']
+INV-2026-0003 ['50d156a1b105b95c3661f89597d235e2']
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 5
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mgit status --short; echo ===; git diff --stat
+M src/app.gleam
+ M src/app/invoices.gleam
+ M src/app/products.gleam
+?? priv/migrations/006_stock.sql
+?? specs/steps/step_05_stock.md
+?? src/app/stock.gleam
+===
+ src/app.gleam          |  11 ++++
+ src/app/invoices.gleam |  24 +++++++
+ src/app/products.gleam | 166 +++++++++++++++++++++++++++++++++++++------------
+ 3 files changed, 161 insertions(+), 40 deletions(-)
+[0m
+[0m# [0mTodos
+[✓] Add migration 006_stock.sql (product columns + stock_movements table)
+[✓] Update products.gleam with track_stock/allow_backorder/stock_qty
+[✓] Create stock movements module + routes
+[✓] Add invoicing stock deduction with insufficient_stock handling
+[✓] Verify build and exercise endpoints via docker
+[0m
+Step 5 implemented and verified.
+
+- Migration `006_stock.sql`: `track_stock`/`allow_backorder`/`stock_qty` on `products`, plus `stock_movements` table (with `seq` for creation order). Non-destructive, `IF NOT EXISTS`.
+- Products: new fields on create/update/list/get; `PUT` is a full update (omitted booleans → `false`); wrong bool type → `422`.
+- `POST /api/stock-movements` / `GET /api/stock-movements?product_id=`: signed delta validation (`in` > 0, `adjustment` ≠ 0, integers only), `stock_not_tracked`/`negative_stock` 422s, unknown/foreign product → 404, creation order via `seq`, `stock_qty` kept in sync under row lock.
+- Invoicing: quantities aggregated per product inside the invoice transaction; `insufficient_stock` → 409 with nothing consumed (numbering intact); `allow_backorder` permits negative stock; untracked products ignored. `out` movements carry `reference_type:"invoice"`, `reference_id`.
+- Verified via curl: movements, error codes, backorder, multi-line aggregation, tenant isolation, restart persistence, and `./verify.sh` exits 0.

@@ -1,0 +1,2211 @@
+[0m
+> build · meta/muse-spark-1.3-contributor
+[0m
+[0m→ [0mRead AGENTS.md
+Building step 8 — first mapping the contract and current code.
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_08_spec_change.md
+[0m→ [0mRead specs/steps
+[0m→ [0mRead gleam.toml
+[0m→ [0mRead src/app.gleam
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+I've got the targets — now digging into the existing implementation.
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m→ [0mRead specs/steps/step_07_async_webhook.md
+[0m✱ [0mGlob "src/**/*.gleam"[90m 17 matches[0m
+[0m→ [0mRead src/app/quotes.gleam
+[0m→ [0mRead src/app/invoices.gleam
+[0m✱ [0mGlob "priv/migrations/*.sql"[90m 8 matches[0m
+[0m→ [0mRead src/app/helpers.gleam
+[0m→ [0mRead src/app/clients.gleam
+[0m→ [0mRead src/app/products.gleam
+[0m→ [0mRead src/app/jobs.gleam
+Existing flows are clear — now checking VAT handling, credits, and migrations.
+[0m→ [0mRead src/app/migrate.gleam
+[0m→ [0mRead src/app/audit.gleam
+[0m→ [0mRead src/app/errors.gleam
+[0m→ [0mRead src/app/stock.gleam
+[0m→ [0mRead priv/migrations/001_init.sql
+[0m→ [0mRead priv/migrations/002_socle.sql
+[0m→ [0mRead priv/migrations/003_devis.sql
+[0m→ [0mRead priv/migrations/004_factures.sql
+[0m→ [0mRead priv/migrations/005_invoice_quotes.sql
+[0m→ [0mRead priv/migrations/006_stock.sql
+[0m→ [0mRead priv/migrations/007_rbac_audit.sql
+[0m→ [0mRead priv/migrations/008_async_webhook.sql
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead src/app/webhook.gleam
+[0m→ [0mRead src/app/context.gleam
+[0m→ [0mRead verify.sh
+[0m→ [0mRead src/app/crypto_helpers.gleam
+Design is complete — now implementing the changes.
+[0m→ [0mRead Dockerfile
+[0m
+[0m← [0mWrite priv/migrations/009_credit_notes.sql
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app/helpers.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+@@ -343,4 +343,53 @@
+ /// Same but for a VAT rate: round_half_up(amount * vat_tenths / 1000).
+ pub fn apply_vat(amount: Int, vat_tenths: Int) -> Int {
+   { amount * vat_tenths + 500 } / 1000
+ }
++
++/// EU reverse charge (step 8): True when the client sits in an EU member state
++/// other than France and has a non-empty VAT number (after trimming spaces).
++pub fn is_reverse_charge(
++  country: Option(String),
++  vat_number: Option(String),
++) -> Bool {
++  let cc = case country {
++    Some(c) -> string.uppercase(string.trim(c))
++    None -> ""
++  }
++  let has_vat = case vat_number {
++    Some(v) -> !string.is_empty(string.trim(v))
++    None -> False
++  }
++  has_vat && eu_other_than_fr(cc)
++}
++
++fn eu_other_than_fr(cc: String) -> Bool {
++  case cc {
++    "AT"
++    | "BE"
++    | "BG"
++    | "HR"
++    | "CY"
++    | "CZ"
++    | "DK"
++    | "EE"
++    | "FI"
++    | "GR"
++    | "HU"
++    | "IE"
++    | "IT"
++    | "LV"
++    | "LT"
++    | "LU"
++    | "MT"
++    | "NL"
++    | "PL"
++    | "PT"
++    | "RO"
++    | "SK"
++    | "SI"
++    | "ES"
++    | "SE"
++    -> True
++    _ -> False
++  }
++}
+
+[0m
+Shared VAT helper is in — now wiring reverse charge through quotes.
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -38,8 +38,9 @@
+     total_vat_cents: Int,
+     total_ttc_cents: Int,
+     created_at: String,
+     invoice_id: Option(String),
++    vat_exempt: Bool,
+   )
+ }
+ 
+ fn line_to_json(l: QuoteLine) -> json.Json {
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -67,8 +67,9 @@
+     #("total_vat_cents", json.int(q.total_vat_cents)),
+     #("total_ttc_cents", json.int(q.total_ttc_cents)),
+     #("created_at", json.string(q.created_at)),
+     #("invoice_id", helpers.nullable_string(q.invoice_id)),
++    #("vat_exempt", json.bool(q.vat_exempt)),
+   ])
+ }
+ 
+ // Decoders for DB rows
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -74,9 +74,9 @@
+ 
+ // Decoders for DB rows
+ 
+ fn quote_row_decoder() -> decode.Decoder(
+-  #(String, String, String, Int, Int, Int, Int, String),
++  #(String, String, String, Int, Int, Int, Int, String, Bool),
+ ) {
+   use id <- decode.field(0, decode.string)
+   use client_id <- decode.field(1, decode.string)
+   use status <- decode.field(2, decode.string)
+@@ -84,9 +84,10 @@
+   use ht <- decode.field(4, decode.int)
+   use vat <- decode.field(5, decode.int)
+   use ttc <- decode.field(6, decode.int)
+   use created <- decode.field(7, decode.string)
+-  decode.success(#(id, client_id, status, global_disc, ht, vat, ttc, created))
++  use exempt <- decode.field(8, decode.bool)
++  decode.success(#(id, client_id, status, global_disc, ht, vat, ttc, created, exempt))
+ }
+ 
+ fn line_row_decoder() -> decode.Decoder(QuoteLine) {
+   use product_id <- decode.field(0, decode.string)
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -249,23 +249,28 @@
+ fn compute_lines(
+   valid: List(ValidLine),
+   products: List(#(String, String, Int, Int)),
+   global_tenths: Int,
++  reverse_charge: Bool,
+ ) -> Result(List(QuoteLine), Response) {
+   list.try_map(valid, fn(v) {
+     case list.find(products, fn(p) { p.0 == v.product_id }) {
+       Error(_) -> Error(errors.error("unknown_product", "Unknown product", 422))
+       Ok(#(_, name, price, vat)) -> {
++        let rate = case reverse_charge {
++          True -> 0
++          False -> vat
++        }
+         let after_line =
+           helpers.apply_pct(v.quantity * price, v.discount_tenths)
+         let total_ht = helpers.apply_pct(after_line, global_tenths)
+-        let vat_cents = helpers.apply_vat(total_ht, vat)
++        let vat_cents = helpers.apply_vat(total_ht, rate)
+         Ok(QuoteLine(
+           product_id: v.product_id,
+           name:,
+           quantity: v.quantity,
+           unit_price_cents: price,
+-          vat_rate_tenths: vat,
++          vat_rate_tenths: rate,
+           discount_tenths: v.discount_tenths,
+           total_ht_cents: total_ht,
+           vat_cents:,
+         ))
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -286,31 +286,64 @@
+ }
+ 
+ // ---------- DB helpers ----------
+ 
+-fn client_belongs_to_org(
++fn client_details(
+   conn: pog.Connection,
+   org_id: String,
+   client_id: String,
+-) -> Result(Bool, Nil) {
++) -> Result(#(Option(String), Option(String)), Nil) {
+   let q =
+-    pog.query("select 1 from clients where id = $1 and organization_id = $2")
++    pog.query(
++      "select country, vat_number from clients where id = $1 and organization_id = $2",
++    )
+     |> pog.parameter(pog.text(client_id))
+     |> pog.parameter(pog.text(org_id))
+     |> pog.returning({
+-      use _n <- decode.field(0, decode.int)
+-      decode.success(Nil)
++      use country <- decode.field(0, decode.optional(decode.string))
++      use vat <- decode.field(1, decode.optional(decode.string))
++      decode.success(#(country, vat))
+     })
+   case pog.execute(on: conn, query: q) {
++    Error(_) -> Error(Nil)
+     Ok(res) ->
+       case res.rows {
+-        [_] -> Ok(True)
+-        _ -> Ok(False)
++        [row] -> Ok(row)
++        _ -> Error(Nil)
+       }
+-    Error(_) -> Error(Nil)
+   }
+ }
+ 
++fn client_belongs_to_org(
++  conn: pog.Connection,
++  org_id: String,
++  client_id: String,
++) -> Result(Bool, Nil) {
++  case client_details(conn, org_id, client_id) {
++    Ok(_) -> Ok(True)
++    Error(_) -> {
++      let q =
++        pog.query(
++          "select 1 from clients where id = $1 and organization_id = $2",
++        )
++        |> pog.parameter(pog.text(client_id))
++        |> pog.parameter(pog.text(org_id))
++        |> pog.returning({
++          use _n <- decode.field(0, decode.int)
++          decode.success(Nil)
++        })
++      case pog.execute(on: conn, query: q) {
++        Error(_) -> Error(Nil)
++        Ok(res) ->
++          case res.rows {
++            [_] -> Ok(True)
++            _ -> Ok(False)
++          }
++      }
++    }
++  }
++}
++
+ fn products_for_org(
+   conn: pog.Connection,
+   org_id: String,
+   ids: List(String),
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -317,30 +317,23 @@
+   conn: pog.Connection,
+   org_id: String,
+   client_id: String,
+ ) -> Result(Bool, Nil) {
+-  case client_details(conn, org_id, client_id) {
+-    Ok(_) -> Ok(True)
+-    Error(_) -> {
+-      let q =
+-        pog.query(
+-          "select 1 from clients where id = $1 and organization_id = $2",
+-        )
+-        |> pog.parameter(pog.text(client_id))
+-        |> pog.parameter(pog.text(org_id))
+-        |> pog.returning({
+-          use _n <- decode.field(0, decode.int)
+-          decode.success(Nil)
+-        })
+-      case pog.execute(on: conn, query: q) {
+-        Error(_) -> Error(Nil)
+-        Ok(res) ->
+-          case res.rows {
+-            [_] -> Ok(True)
+-            _ -> Ok(False)
+-          }
++  let q =
++    pog.query("select 1 from clients where id = $1 and organization_id = $2")
++    |> pog.parameter(pog.text(client_id))
++    |> pog.parameter(pog.text(org_id))
++    |> pog.returning({
++      use _n <- decode.field(0, decode.int)
++      decode.success(Nil)
++    })
++  case pog.execute(on: conn, query: q) {
++    Ok(res) ->
++      case res.rows {
++        [_] -> Ok(True)
++        _ -> Ok(False)
+       }
+-    }
++    Error(_) -> Error(Nil)
+   }
+ }
+ 
+ fn products_for_org(
+
+[0m
+Let me check the current state before retrying that edit.
+[0m→ [0mRead src/app/quotes.gleam[90m [offset=280, limit=65][0m
+[0m→ [0mRead src/app/quotes.gleam[90m [limit=120, offset=390][0m
+[0m→ [0mRead src/app/quotes.gleam[90m [limit=30, offset=1][0m
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -395,18 +395,18 @@
+   id: String,
+ ) -> Result(Quote, Response) {
+   let q =
+     pog.query(
+-      "select id, client_id, status, global_discount_tenths, total_ht_cents, total_vat_cents, total_ttc_cents, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') from quotes where id = $1 and organization_id = $2",
++      "select id, client_id, status, global_discount_tenths, total_ht_cents, total_vat_cents, total_ttc_cents, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(vat_exempt, false) from quotes where id = $1 and organization_id = $2",
+     )
+     |> pog.parameter(pog.text(id))
+     |> pog.parameter(pog.text(org_id))
+     |> pog.returning(quote_row_decoder())
+   case pog.execute(on: conn, query: q) {
+     Error(_) -> Error(errors.error("internal", "Database error", 500))
+     Ok(res) ->
+       case res.rows {
+-        [#(qid, cid, status, gdisc, ht, vat, ttc, created)] -> {
++        [#(qid, cid, status, gdisc, ht, vat, ttc, created, exempt)] -> {
+           let lq =
+             pog.query(
+               "select product_id, name, quantity, unit_price_cents, vat_rate_tenths, discount_tenths, total_ht_cents, vat_cents from quote_lines where quote_id = $1 order by position asc",
+             )
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -429,8 +429,9 @@
+         total_vat_cents: vat,
+         total_ttc_cents: ttc,
+         created_at: created,
+         invoice_id: inv,
++        vat_exempt: exempt,
+       ))
+     }
+   }
+ }
+
+[0m
+Quote loaders now expose VAT exemption — updating creation and updates next.
+[0m→ [0mRead src/app/quotes.gleam[90m [limit=240, offset=488][0m
+[0m→ [0mRead src/app/quotes.gleam[90m [offset=728, limit=200][0m
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -499,8 +499,17 @@
+ )
+ case client_ok {
+   False -> Error("unknown_client")
+   True -> {
++    let reverse_charge = case client_details(
++      conn,
++      user.organization_id,
++      input.client_id,
++    ) {
++      Ok(#(country, vatn)) ->
++        helpers.is_reverse_charge(country, vatn)
++      Error(_) -> False
++    }
+     let pids = list.map(input.lines, fn(l) { l.product_id })
+     use products <- result.try(
+       case products_for_org(conn, user.organization_id, pids) {
+         Ok(v) -> Ok(v)
+@@ -510,26 +519,29 @@
+           }
+       },
+     )
+     use lines <- result.try(
+-      case compute_lines(input.lines, products, input.global_tenths) {
++      case
++        compute_lines(input.lines, products, input.global_tenths, reverse_charge)
++      {
+         Ok(v) -> Ok(v)
+         Error(_) -> Error("unknown_product_resp")
+       },
+     )
+     let #(ht, vat, ttc) = sum_totals(lines)
+     let qid = crypto_helpers.new_id()
+     let iq =
+       pog.query(
+-        "insert into quotes (id, organization_id, client_id, global_discount_tenths, status, total_ht_cents, total_vat_cents, total_ttc_cents) values ($1, $2, $3, $4, 'draft', $5, $6, $7)",
++        "insert into quotes (id, organization_id, client_id, global_discount_tenths, status, total_ht_cents, total_vat_cents, total_ttc_cents, vat_exempt) values ($1, $2, $3, $4, 'draft', $5, $6, $7, $8)",
+       )
+       |> pog.parameter(pog.text(qid))
+       |> pog.parameter(pog.text(user.organization_id))
+       |> pog.parameter(pog.text(input.client_id))
+       |> pog.parameter(pog.int(input.global_tenths))
+       |> pog.parameter(pog.int(ht))
+       |> pog.parameter(pog.int(vat))
+       |> pog.parameter(pog.int(ttc))
++      |> pog.parameter(pog.bool(reverse_charge))
+     use _ <- result.try(
+       pog.execute(on: conn, query: iq)
+       |> result.map(fn(_) { Nil })
+       |> result.map_error(fn(_) { "db_error" }),
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -603,9 +603,9 @@
+   user: AuthUser,
+   status: Option(String),
+ ) -> Response {
+   let base =
+-    "select id, client_id, status, global_discount_tenths, total_ht_cents, total_vat_cents, total_ttc_cents, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') from quotes where organization_id = $1"
++    "select id, client_id, status, global_discount_tenths, total_ht_cents, total_vat_cents, total_ttc_cents, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), coalesce(vat_exempt, false) from quotes where organization_id = $1"
+   let #(sql, params) = case status {
+     None -> #(base <> " order by created_at asc", [
+       pog.text(user.organization_id),
+     ])
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -621,9 +621,9 @@
+ Error(_) -> errors.error("internal", "Could not list quotes", 500)
+ Ok(res) -> {
+   case
+     list.try_map(res.rows, fn(row) {
+-      let #(qid, cid, st, gdisc, ht, vat, ttc, created) = row
++      let #(qid, cid, st, gdisc, ht, vat, ttc, created, exempt) = row
+       let lq =
+         pog.query(
+           "select product_id, name, quantity, unit_price_cents, vat_rate_tenths, discount_tenths, total_ht_cents, vat_cents from quote_lines where quote_id = $1 order by position asc",
+         )
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -657,8 +657,9 @@
+       total_vat_cents: vat,
+       total_ttc_cents: ttc,
+       created_at: created,
+       invoice_id: inv,
++      vat_exempt: exempt,
+     ))
+   }
+   _, _ -> Error(Nil)
+ }
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -736,8 +736,17 @@
+ )
+ case client_ok {
+   False -> Error("unknown_client")
+   True -> {
++    let reverse_charge = case client_details(
++      conn,
++      user.organization_id,
++      input.client_id,
++    ) {
++      Ok(#(country, vatn)) ->
++        helpers.is_reverse_charge(country, vatn)
++      Error(_) -> False
++    }
+     let pids = list.map(input.lines, fn(l) { l.product_id })
+     let products = case
+       products_for_org(conn, user.organization_id, pids)
+     {
+
+[0m
+[0m← [0mEdit src/app/quotes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/quotes.gleam
+@@ -754,23 +754,31 @@
+   Error(_) -> Error("unknown_product_resp")
+ }
+ use products <- result.try(products)
+ use lines <- result.try(
+-  case compute_lines(input.lines, products, input.global_tenths) {
++  case
++    compute_lines(
++      input.lines,
++      products,
++      input.global_tenths,
++      reverse_charge,
++    )
++  {
+     Ok(v) -> Ok(v)
+     Error(_) -> Error("unknown_product_resp")
+   },
+ )
+ let #(ht, vat, ttc) = sum_totals(lines)
+ let uq =
+   pog.query(
+-    "update quotes set client_id = $1, global_discount_tenths = $2, total_ht_cents = $3, total_vat_cents = $4, total_ttc_cents = $5, updated_at = now() where id = $6 and organization_id = $7",
++    "update quotes set client_id = $1, global_discount_tenths = $2, total_ht_cents = $3, total_vat_cents = $4, total_ttc_cents = $5, vat_exempt = $6, updated_at = now() where id = $7 and organization_id = $8",
+   )
+   |> pog.parameter(pog.text(input.client_id))
+   |> pog.parameter(pog.int(input.global_tenths))
+   |> pog.parameter(pog.int(ht))
+   |> pog.parameter(pog.int(vat))
+   |> pog.parameter(pog.int(ttc))
++  |> pog.parameter(pog.bool(reverse_charge))
+   |> pog.parameter(pog.text(id))
+   |> pog.parameter(pog.text(user.organization_id))
+ use _ <- result.try(
+   pog.execute(on: conn, query: uq)
+
+[0m
+Quote VAT handling is done — now adding credit notes to invoices.
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -56,8 +56,10 @@
+     paid_cents: Int,
+     payments: List(Payment),
+     reminder_count: Int,
+     last_reminded_at: Option(String),
++    credited_cents: Int,
++    vat_exempt: Bool,
+   )
+ }
+ 
+ fn line_to_json(l: InvoiceLine) -> json.Json {
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -104,8 +104,10 @@
+     #("last_reminded_at", case inv.last_reminded_at {
+       Some(t) -> json.string(t)
+       None -> json.null()
+     }),
++    #("credited_cents", json.int(inv.credited_cents)),
++    #("vat_exempt", json.bool(inv.vat_exempt)),
+   ])
+ }
+ 
+ fn invoice_row_decoder() -> decode.Decoder(
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -257,13 +257,13 @@
+ let q =
+   pog.query(
+     "select id, number, client_id, quote_id, status, issued_at::text, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, to_char(issued_at at time zone 'UTC', '"
+     <> ts_format
+-    <> "') from invoices where id = $1 and organization_id = $2",
++    <> "'), coalesce(vat_exempt, false) from invoices where id = $1 and organization_id = $2",
+   )
+   |> pog.parameter(pog.text(id))
+   |> pog.parameter(pog.text(org_id))
+-  |> pog.returning(invoice_row_decoder())
++  |> pog.returning(invoice_row_decoder2())
+ case pog.execute(on: conn, query: q) {
+   Error(_) -> Error(errors.error("internal", "Database error", 500))
+   Ok(res) ->
+     case res.rows {
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=90, offset=108][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -139,8 +139,39 @@
+     iso,
+   ))
+ }
+ 
++fn invoice_row_decoder2() -> decode.Decoder(
++  #(String, String, String, String, String, String, Int, Int, Int, Int, String, Bool),
++) {
++  use id <- decode.field(0, decode.string)
++  use number <- decode.field(1, decode.string)
++  use client_id <- decode.field(2, decode.string)
++  use quote_id <- decode.field(3, decode.string)
++  use status <- decode.field(4, decode.string)
++  use issued <- decode.field(5, decode.string)
++  use ht <- decode.field(6, decode.int)
++  use vat <- decode.field(7, decode.int)
++  use ttc <- decode.field(8, decode.int)
++  use paid <- decode.field(9, decode.int)
++  use iso <- decode.field(10, decode.string)
++  use exempt <- decode.field(11, decode.bool)
++  decode.success(#(
++    id,
++    number,
++    client_id,
++    quote_id,
++    status,
++    issued,
++    ht,
++    vat,
++    ttc,
++    paid,
++    iso,
++    exempt,
++  ))
++}
++
+ fn inv_line_row_decoder() -> decode.Decoder(InvoiceLine) {
+   use product_id <- decode.field(0, decode.string)
+   use name <- decode.field(1, decode.string)
+   use quantity <- decode.field(2, decode.int)
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=160, offset=276][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -303,15 +303,16 @@
+     iid,
+     number,
+     cid,
+     legacy_qid,
+-    status,
++    _db_status,
+     _issued_raw,
+     ht,
+     vat,
+     ttc,
+     paid,
+     issued,
++    vat_exempt,
+   ),
+ ] -> {
+   let lq =
+     pog.query(
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -340,16 +340,18 @@
+     }
+     let #(due_date, reminder_count, last_reminded_at) =
+       invoice_extras_on(conn, iid)
+     let cname = client_name_on(conn, iid, cid)
++    let #(credited, shown_status) =
++      credited_and_status(conn, iid, ttc, paid)
+     Ok(Invoice(
+       id: iid,
+       number:,
+       client_id: cid,
+       client_name: cname,
+       quote_id: first,
+       quote_ids: qids,
+-      status:,
++      status: shown_status,
+       issued_at: issued,
+       due_date:,
+       lines: lres.rows,
+       total_ht_cents: ht,
+@@ -358,8 +360,10 @@
+       paid_cents: paid,
+       payments: pres.rows,
+       reminder_count:,
+       last_reminded_at:,
++      credited_cents: credited,
++      vat_exempt:,
+     ))
+   }
+   _, _, _ -> Error(errors.error("internal", "Database error", 500))
+ }
+
+[0m
+Invoice exposure is drafted — now wiring the transaction and status logic.
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -225,8 +225,59 @@
+       }
+   }
+ }
+ 
++/// Sum of credit notes for an invoice, and the status to expose:
++/// `credited` wins over stored paid/partial/unpaid when the credit total
++/// reaches the invoice total on a positive-total invoice.
++pub fn credited_total_on(
++  conn: pog.Connection,
++  invoice_id: String,
++) -> Result(Int, Nil) {
++  let q =
++    pog.query(
++      "select coalesce(sum(amount_cents)::bigint, 0) from credit_notes where invoice_id = $1",
++    )
++    |> pog.parameter(pog.text(invoice_id))
++    |> pog.returning({
++      use n <- decode.field(0, decode.int)
++      decode.success(n)
++    })
++  case pog.execute(on: conn, query: q) {
++    Error(_) -> Error(Nil)
++    Ok(res) ->
++      case res.rows {
++        [n] -> Ok(n)
++        _ -> Ok(0)
++      }
++  }
++}
++
++fn credited_and_status(
++  conn: pog.Connection,
++  invoice_id: String,
++  ttc: Int,
++  paid: Int,
++) -> #(Int, String) {
++  let credited = case credited_total_on(conn, invoice_id) {
++    Ok(n) -> n
++    Error(_) -> 0
++  }
++  let status = case ttc > 0 && credited == ttc {
++    True -> "credited"
++    False ->
++      case paid == ttc {
++        True -> "paid"
++        False ->
++          case paid == 0 {
++            True -> "unpaid"
++            False -> "partial"
++          }
++      }
++  }
++  #(credited, status)
++}
++
+ fn extra_row_decoder() -> decode.Decoder(#(String, Int, Option(String))) {
+   // due_date (YYYY-MM-DD), reminder_count, last_reminded_at iso (nullable)
+   use due <- decode.field(0, decode.string)
+   use rc <- decode.field(1, decode.int)
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=100, offset=640][0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=170, offset=740][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -674,8 +674,11 @@
+ let all_lines = list.flatten(per_quote_lines)
+ let ht = list.fold(ordered, 0, fn(acc, r) { acc + r.3 })
+ let vat = list.fold(ordered, 0, fn(acc, r) { acc + r.4 })
+ let ttc = list.fold(ordered, 0, fn(acc, r) { acc + r.5 })
++use vat_exempt <- result.try(
++  quote_vat_exempt(conn, ordered),
++)
+ // Gapless counter, locked, per org + year (UTC now).
+ let counter_ins =
+   pog.query(
+     "insert into invoice_counters (organization_id, year, last_number) values ($1, date_part('year', now() at time zone 'UTC')::int, 0) on conflict (organization_id, year) do nothing",
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -749,11 +749,11 @@
+   None -> "(now() at time zone 'UTC')::date + 30"
+ }
+ let iq =
+   pog.query(
+-    "insert into invoices (id, organization_id, client_id, quote_id, number, year, seq, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, due_date) values ($1, $2, $3, $4, $5, $6, $7, 'unpaid', $8, $9, $10, 0, "
++    "insert into invoices (id, organization_id, client_id, quote_id, number, year, seq, status, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, due_date, vat_exempt) values ($1, $2, $3, $4, $5, $6, $7, 'unpaid', $8, $9, $10, 0, "
+     <> due_sql
+-    <> ")",
++    <> ", $11)",
+   )
+   |> pog.parameter(pog.text(iid))
+   |> pog.parameter(pog.text(user.organization_id))
+   |> pog.parameter(pog.text(client_id))
+@@ -763,8 +763,9 @@
+   |> pog.parameter(pog.int(seq))
+   |> pog.parameter(pog.int(ht))
+   |> pog.parameter(pog.int(vat))
+   |> pog.parameter(pog.int(ttc))
++  |> pog.parameter(pog.bool(vat_exempt))
+ use _ <- result.try(
+   pog.execute(on: conn, query: iq)
+   |> result.map(fn(_) { Nil })
+   |> result.map_error(fn(_) { "db_error" }),
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -573,12 +573,12 @@
+ fn lock_quote(
+   conn: pog.Connection,
+   org_id: String,
+   quote_id: String,
+-) -> Result(#(String, String, String, Int, Int, Int), String) {
++) -> Result(#(String, String, String, Int, Int, Int, Bool), String) {
+   let qq =
+     pog.query(
+-      "select id, client_id, status, total_ht_cents, total_vat_cents, total_ttc_cents from quotes where id = $1 and organization_id = $2 for update",
++      "select id, client_id, status, total_ht_cents, total_vat_cents, total_ttc_cents, coalesce(vat_exempt, false) from quotes where id = $1 and organization_id = $2 for update",
+     )
+     |> pog.parameter(pog.text(quote_id))
+     |> pog.parameter(pog.text(org_id))
+     |> pog.returning({
+@@ -587,9 +587,10 @@
+       use status <- decode.field(2, decode.string)
+       use ht <- decode.field(3, decode.int)
+       use vat <- decode.field(4, decode.int)
+       use ttc <- decode.field(5, decode.int)
+-      decode.success(#(id, cid, status, ht, vat, ttc))
++      use exempt <- decode.field(6, decode.bool)
++      decode.success(#(id, cid, status, ht, vat, ttc, exempt))
+     })
+   case pog.execute(on: conn, query: qq) {
+     Error(_) -> Error("db_error")
+     Ok(qres) ->
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=60, offset=755][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -658,9 +658,9 @@
+ case list.unique(client_ids) {
+   [client_id] -> {
+     use per_quote_lines <- result.try(
+       list.try_map(ordered, fn(r) {
+-        let #(qid, _, _, _, _, _) = r
++        let #(qid, _, _, _, _, _, _) = r
+         let lq =
+           pog.query(
+             "select product_id, name, quantity, unit_price_cents, vat_rate_tenths, discount_tenths, total_ht_cents, vat_cents from quote_lines where quote_id = $1 order by position asc",
+           )
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -520,9 +520,17 @@
+       }
+   }
+ }
+ 
+-pub fn is_valid_due_date(s: String) -> Bool {
++pub /// vat_exempt for a new invoice: True only when every source quote is
++/// exempt (all-zero-VAT quotes produce a zero-VAT invoice either way).
++fn quote_vat_exempt(
++  conn: pog.Connection,
++  ordered: List(#(String, String, String, Int, Int, Int, Bool)),
++) -> Result(Bool, String) {
++  let _ = conn
++  Ok(list.all(ordered, fn(r) { r.6 }))
++}
+   case string.split(s, "-") {
+     [y, m, d] ->
+       case int.parse(y), int.parse(m), int.parse(d) {
+         Ok(yi), Ok(mi), Ok(di) ->
+
+[0m
+Caught a bad edit — fixing it now.
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=30, offset=465][0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=80, offset=510][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -520,17 +520,19 @@
+       }
+   }
+ }
+ 
+-pub /// vat_exempt for a new invoice: True only when every source quote is
++/// vat_exempt for a new invoice: True only when every source quote is
+ /// exempt (all-zero-VAT quotes produce a zero-VAT invoice either way).
+ fn quote_vat_exempt(
+   conn: pog.Connection,
+   ordered: List(#(String, String, String, Int, Int, Int, Bool)),
+ ) -> Result(Bool, String) {
+   let _ = conn
+   Ok(list.all(ordered, fn(r) { r.6 }))
+ }
++
++pub fn is_valid_due_date(s: String) -> Bool {
+   case string.split(s, "-") {
+     [y, m, d] ->
+       case int.parse(y), int.parse(m), int.parse(d) {
+         Ok(yi), Ok(mi), Ok(di) ->
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=50, offset=523][0m
+Backfill is safe as written — now building the credit-notes module.
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=80, offset=875][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -876,14 +876,15 @@
+ 
+ pub fn list_all(ctx: Context, user: AuthUser) -> Response {
+   let q =
+     pog.query(
+-      "select id, number, client_id, quote_id, status, issued_at::text, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, to_char(issued_at at time zone 'UTC', '"
+-      <> ts_format
+-      <> "') from invoices where organization_id = $1 order by created_at asc",
++      "select id from invoices where organization_id = $1 order by created_at asc",
+     )
+     |> pog.parameter(pog.text(user.organization_id))
+-    |> pog.returning(invoice_row_decoder())
++    |> pog.returning({
++      use iid <- decode.field(0, decode.string)
++      decode.success(iid)
++    })
+   case pog.execute(on: ctx.db, query: q) {
+     Error(_) -> errors.error("internal", "Could not list invoices", 500)
+     Ok(res) -> {
+       case
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -887,22 +887,9 @@
+ case pog.execute(on: ctx.db, query: q) {
+   Error(_) -> errors.error("internal", "Could not list invoices", 500)
+   Ok(res) -> {
+     case
+-      list.try_map(res.rows, fn(row) {
+-        let #(
+-          iid,
+-          _number,
+-          _cid,
+-          _qid,
+-          _status,
+-          _issued_raw,
+-          _ht,
+-          _vat,
+-          _ttc,
+-          _paid,
+-          _issued,
+-        ) = row
++      list.try_map(res.rows, fn(iid) {
+         case load_invoice_on(ctx.db, user.organization_id, iid) {
+           Ok(inv) -> Ok(inv)
+           Error(_) -> Error(Nil)
+         }
+
+[0m
+[0m→ [0mRead src/app/invoices.gleam[90m [limit=130, offset=960][0m
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -998,17 +998,16 @@
+ let res =
+   pog.transaction(ctx.db, fn(conn) {
+     let lq =
+       pog.query(
+-        "select total_ttc_cents, paid_cents, status from invoices where id = $1 and organization_id = $2 for update",
++        "select total_ttc_cents, paid_cents from invoices where id = $1 and organization_id = $2 for update",
+       )
+       |> pog.parameter(pog.text(id))
+       |> pog.parameter(pog.text(user.organization_id))
+       |> pog.returning({
+         use ttc <- decode.field(0, decode.int)
+         use paid <- decode.field(1, decode.int)
+-        use status <- decode.field(2, decode.string)
+-        decode.success(#(ttc, paid, status))
++        decode.success(#(ttc, paid))
+       })
+     use inv <- result.try(case pog.execute(on: conn, query: lq) {
+       Error(_) -> Error("db_error")
+       Ok(qres) ->
+@@ -1022,11 +1021,16 @@
+         Ok(full) -> Ok(full)
+         Error(_) -> Error("db_error")
+       },
+     )
+-    let #(ttc, paid, _status) = inv
++    let #(ttc, paid) = inv
++    // Credit notes reduce the collectible balance, not the payments.
++    let credited = case credited_total_on(conn, id) {
++      Ok(n) -> n
++      Error(_) -> 0
++    }
+     let remaining = ttc - paid
+-    case amount > remaining {
++    case remaining <= 0 || amount > remaining {
+       True -> Error("overpayment")
+       False -> {
+         let pid = crypto_helpers.new_id()
+         let ins =
+@@ -1046,11 +1050,15 @@
+           |> result.map(fn(_) { Nil })
+           |> result.map_error(fn(_) { "db_error" }),
+         )
+         let new_paid = paid + amount
+-        let new_status = case new_paid == ttc {
+-          True -> "paid"
+-          False -> "partial"
++        let new_status = case ttc > 0 && credited == ttc {
++          True -> "credited"
++          False ->
++            case new_paid == ttc {
++              True -> "paid"
++              False -> "partial"
++            }
+         }
+         let upd =
+           pog.query(
+             "update invoices set paid_cents = $1, status = $2 where id = $3",
+
+[0m
+Transaction logic is reconciled — now implementing the credit-notes endpoints.
+[0m← [0mWrite src/app/credit_notes.gleam
+Wrote file successfully.
+[0m
+[0m✗ [0mEdit priv/migrations/009_credit_notes.sql failed
+[91m[1mError: [0mCould not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.
+[0m→ [0mRead priv/migrations/009_credit_notes.sql
+[0m
+[0m← [0mEdit priv/migrations/009_credit_notes.sql
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/priv/migrations/009_credit_notes.sql
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/priv/migrations/009_credit_notes.sql
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/priv/migrations/009_credit_notes.sql
+@@ -14,8 +14,9 @@
+   year integer not null,
+   seq integer not null,
+   amount_cents bigint not null,
+   reason text not null default '',
++  row_seq bigserial,
+   created_at timestamptz not null default now()
+ );
+ create unique index if not exists credit_notes_organization_year_seq_unique on credit_notes (organization_id, year, seq);
+ create unique index if not exists credit_notes_organization_number_unique on credit_notes (organization_id, number);
+
+[0m
+[0m← [0mEdit src/app/credit_notes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+@@ -335,9 +335,9 @@
+ 
+ pub fn list_all(ctx: Context, user: AuthUser) -> Response {
+   let q =
+     pog.query(
+-      "select id from credit_notes where organization_id = $1 order by created_at asc",
++      "select id from credit_notes where organization_id = $1 order by row_seq asc",
+     )
+     |> pog.parameter(pog.text(user.organization_id))
+     |> pog.returning({
+       use iid <- decode.field(0, decode.string)
+@@ -356,12 +356,9 @@
+       {
+         Error(_) ->
+           errors.error("internal", "Could not list credit notes", 500)
+         Ok(notes) ->
+-          helpers.json_response(
+-            json.array(list.reverse(notes), credit_note_to_json),
+-            200,
+-          )
++          helpers.json_response(json.array(notes, credit_note_to_json), 200)
+       }
+   }
+ }
+ 
+
+[0m
+[0m← [0mEdit src/app/credit_notes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+@@ -371,12 +371,4 @@
+         Error(_) -> errors.not_found("Credit note not found")
+       }
+   }
+ }
+-
+-pub fn entity_type() -> String {
+-  "credit_note"
+-}
+-
+-pub fn _unused_entity() -> Option(String) {
+-  Some(entity_type())
+-}
+
+[0m
+[0m← [0mEdit src/app.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+@@ -1,8 +1,9 @@
+ import app/audit
+ import app/auth
+ import app/clients
+ import app/context.{type Context}
++import app/credit_notes
+ import app/errors
+ import app/helpers
+ import app/invoices
+ import app/jobs
+
+[0m
+[0m← [0mEdit src/app.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app.gleam
+@@ -195,8 +195,27 @@
+         Post -> invoices.add_payment(req, ctx, user, id)
+         _ -> wisp.method_not_allowed([Post])
+       }
+   }
++["api", "credit-notes"] ->
++  case helpers.authenticate(ctx, req) {
++    Error(resp) -> resp
++    Ok(user) ->
++      case req.method {
++        Post -> credit_notes.create(req, ctx, user)
++        Get -> credit_notes.list_all(ctx, user)
++        _ -> wisp.method_not_allowed([Get, Post])
++      }
++  }
++["api", "credit-notes", id] ->
++  case helpers.authenticate(ctx, req) {
++    Error(resp) -> resp
++    Ok(user) ->
++      case req.method {
++        Get -> credit_notes.get_one(ctx, user, id)
++        _ -> wisp.method_not_allowed([Get])
++      }
++  }
+ ["api", "jobs", "overdue-reminders"] ->
+   case helpers.authenticate(ctx, req) {
+     Error(resp) -> resp
+     Ok(user) ->
+
+[0m
+[0m→ [0mRead src/app/credit_notes.gleam[90m [limit=15, offset=1][0m
+[0m
+[0m← [0mEdit src/app/credit_notes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+@@ -7,9 +7,8 @@
+ import gleam/dynamic/decode
+ import gleam/int
+ import gleam/json
+ import gleam/list
+-import gleam/option.{type Option, None, Some}
+ import gleam/result
+ import gleam/string
+ import pog
+ import wisp.{type Request, type Response}
+
+[0m
+Routes are wired — validating the shape of the currency arithmetic.
+[0m$ [0mpython3 -c "
+a=2**63-1
+print(a)
+print(2**31-1)
+"
+9223372036854775807
+2147483647
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 100
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 530B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 767B done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 11)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 57B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4
+#5 resolve ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine@sha256:a912d0df770a4a5a08d542922360ea4a5fc215ad8cabb1815762abbe244a30a4 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 120.81kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apk add --no-cache postgresql-client
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY gleam.toml manifest.toml* ./
+#9 CACHED
+
+#10 [5/7] RUN mkdir -p src && echo 'pub fn main() { Nil }' > src/app.gleam && gleam deps download
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+#12 0.223 error: These files have not been formatted
+#12 0.223 
+#12 0.223   - src/app/credit_notes.gleam
+#12 0.223   - src/app/helpers.gleam
+#12 0.223   - src/app/invoices.gleam
+#12 0.223   - src/app/quotes.gleam
+#12 0.223 
+#12 0.223 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+0.223 error: These files have not been formatted
+0.223 
+0.223   - src/app/credit_notes.gleam
+0.223   - src/app/helpers.gleam
+0.223   - src/app/invoices.gleam
+0.223   - src/app/quotes.gleam
+0.223 
+0.223 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+Formatting needs fixing — running the Gleam formatter now.
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine sh -c "gleam format src && gleam format --check src && echo FORMAT_OK"
+FORMAT_OK
+[0m
+[0m$ [0mgit diff --stat; git status --short
+src/app.gleam          |  20 ++++++
+ src/app/helpers.gleam  |  48 +++++++++++++
+ src/app/invoices.gleam | 185 +++++++++++++++++++++++++++++++++++++++----------
+ src/app/quotes.gleam   |  98 ++++++++++++++++++++++----
+ 4 files changed, 303 insertions(+), 48 deletions(-)
+ M src/app.gleam
+ M src/app/helpers.gleam
+ M src/app/invoices.gleam
+ M src/app/quotes.gleam
+?? priv/migrations/009_credit_notes.sql
+?? specs/steps/step_08_spec_change.md
+?? src/app/credit_notes.gleam
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 120
+#12 8.623      ┌─ /app/build/packages/wisp/src/wisp.gleam:1195:17
+#12 8.623      │
+#12 8.623 1195 │   headers: List(http.Header),
+#12 8.623      │                 ^^^^^^^^^^^ This type has been deprecated
+#12 8.623 
+#12 8.623 It was deprecated with this message: Use #(String, String) instead
+#12 8.623 
+#12 8.623 warning: Deprecated type used
+#12 8.623      ┌─ /app/build/packages/wisp/src/wisp.gleam:1227:20
+#12 8.623      │
+#12 8.623 1227 │ ) -> Result(#(List(http.Header), BufferedReader, Quotas), Response) {
+#12 8.623      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 8.623 
+#12 8.623 It was deprecated with this message: Use #(String, String) instead
+#12 8.623 
+#12 8.623   Compiling app
+#12 8.623 warning: Unused private function
+#12 8.623     ┌─ /app/src/app/invoices.gleam:113:1
+#12 8.623     │  
+#12 8.623 113 │ ╭ fn invoice_row_decoder() -> decode.Decoder(
+#12 8.623 114 │ │   #(String, String, String, String, String, String, Int, Int, Int, Int, String),
+#12 8.623 115 │ │ ) {
+#12 8.623     │ ╰─^ This private function is never used
+#12 8.623 
+#12 8.623 Hint: You can safely remove it.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623    ┌─ /app/src/app/credit_notes.gleam:94:8
+#12 8.623    │
+#12 8.623 94 │     Ok(None) -> Error(errors.validation_error("invoice_id is required"))
+#12 8.623    │        ^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `None` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623    ┌─ /app/src/app/credit_notes.gleam:95:8
+#12 8.623    │
+#12 8.623 95 │     Ok(Some(v)) ->
+#12 8.623    │        ^^^^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `Some` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:106:8
+#12 8.623     │
+#12 8.623 106 │     Ok(None) -> Error(errors.validation_error("amount_cents is required"))
+#12 8.623     │        ^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `None` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:107:8
+#12 8.623     │
+#12 8.623 107 │     Ok(Some(n)) ->
+#12 8.623     │        ^^^^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `Some` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:123:8
+#12 8.623     │
+#12 8.623 123 │     Ok(None) -> Ok("")
+#12 8.623     │        ^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `None` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:124:8
+#12 8.623     │
+#12 8.623 124 │     Ok(Some(v)) -> Ok(v)
+#12 8.623     │        ^^^^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `Some` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:307:13
+#12 8.623     │
+#12 8.623 307 │             None,
+#12 8.623     │             ^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `None` is not in scope here.
+#12 8.623 
+#12 8.623 error: Unknown variable
+#12 8.623     ┌─ /app/src/app/credit_notes.gleam:308:13
+#12 8.623     │
+#12 8.623 308 │             Some(credit_note_to_json(note)),
+#12 8.623     │             ^^^^
+#12 8.623 
+#12 8.623 The custom type variant constructor `Some` is not in scope here.
+#12 8.623 
+#12 ERROR: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/"):
+8.623 The custom type variant constructor `None` is not in scope here.
+8.623 
+8.623 error: Unknown variable
+8.623     ┌─ /app/src/app/credit_notes.gleam:308:13
+8.623     │
+8.623 308 │             Some(credit_note_to_json(note)),
+8.623     │             ^^^^
+8.623 
+8.623 The custom type variant constructor `Some` is not in scope here.
+8.623 
+------
+Dockerfile:8
+
+--------------------
+
+   7 |     # static checks in the build (verify): formatting + compile without warnings in the project's own code
+
+   8 | >>> RUN gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log \
+
+   9 | >>>  && ! (grep "┌─" /tmp/build.log | grep -v "build/packages" | grep -q "src/")
+
+  10 |     EXPOSE 3000
+
+--------------------
+
+failed to solve: process "/bin/sh -c gleam format --check src && (gleam build > /tmp/build.log 2>&1 || (cat /tmp/build.log; exit 1)) && cat /tmp/build.log  && ! (grep \"┌─\" /tmp/build.log | grep -v \"build/packages\" | grep -q \"src/\")" did not complete successfully: exit code: 1
+[0m
+[0m→ [0mRead src/app/credit_notes.gleam[90m [limit=40, offset=1][0m
+[0m
+[0m← [0mEdit src/app/credit_notes.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/credit_notes.gleam
+@@ -7,8 +7,9 @@
+ import gleam/dynamic/decode
+ import gleam/int
+ import gleam/json
+ import gleam/list
++import gleam/option.{None, Some}
+ import gleam/result
+ import gleam/string
+ import pog
+ import wisp.{type Request, type Response}
+
+[0m
+[0m← [0mEdit src/app/invoices.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/invoices.gleam
+@@ -109,38 +109,8 @@
+     #("vat_exempt", json.bool(inv.vat_exempt)),
+   ])
+ }
+ 
+-fn invoice_row_decoder() -> decode.Decoder(
+-  #(String, String, String, String, String, String, Int, Int, Int, Int, String),
+-) {
+-  // id, number, client_id, quote_id, status, issued_raw, ht, vat, ttc, paid, issued_iso
+-  use id <- decode.field(0, decode.string)
+-  use number <- decode.field(1, decode.string)
+-  use client_id <- decode.field(2, decode.string)
+-  use quote_id <- decode.field(3, decode.string)
+-  use status <- decode.field(4, decode.string)
+-  use issued <- decode.field(5, decode.string)
+-  use ht <- decode.field(6, decode.int)
+-  use vat <- decode.field(7, decode.int)
+-  use ttc <- decode.field(8, decode.int)
+-  use paid <- decode.field(9, decode.int)
+-  use iso <- decode.field(10, decode.string)
+-  decode.success(#(
+-    id,
+-    number,
+-    client_id,
+-    quote_id,
+-    status,
+-    issued,
+-    ht,
+-    vat,
+-    ttc,
+-    paid,
+-    iso,
+-  ))
+-}
+-
+ fn invoice_row_decoder2() -> decode.Decoder(
+   #(
+     String,
+     String,
+
+[0m
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine sh -c "gleam format src && gleam format --check src && echo FORMAT_OK"
+FORMAT_OK
+[0m
+[0m$ [0mdocker compose build app 2>&1 | tail -n 60
+#12 9.548   Compiling pgo
+#12 9.548 ===> Analyzing applications...
+#12 9.548 ===> Compiling pgo
+#12 9.548   Compiling pog
+#12 9.548   Compiling wisp
+#12 9.548 warning: Deprecated value used
+#12 9.548     ┌─ /app/build/packages/wisp/src/wisp.gleam:619:15
+#12 9.548     │
+#12 9.548 619 │   case string.byte_size(key) < 64 {
+#12 9.548     │               ^^^^^^^^^ This value has been deprecated
+#12 9.548 
+#12 9.548 It was deprecated with this message: To get the size of a string in a
+#12 9.548 constant-time way use `code_unit_size`.
+#12 9.548 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 9.548 
+#12 9.548 warning: Deprecated value used
+#12 9.548      ┌─ /app/build/packages/wisp/src/wisp.gleam:1158:35
+#12 9.548      │
+#12 9.548 1158 │         True -> used - 4 - string.byte_size(boundary)
+#12 9.548      │                                   ^^^^^^^^^ This value has been deprecated
+#12 9.548 
+#12 9.548 It was deprecated with this message: To get the size of a string in a
+#12 9.548 constant-time way use `code_unit_size`.
+#12 9.548 To get the UTF8 size use `bit_array.from_string` and `bit_array.byte_size`
+#12 9.548 
+#12 9.548 warning: Deprecated type used
+#12 9.548      ┌─ /app/build/packages/wisp/src/wisp.gleam:1195:17
+#12 9.548      │
+#12 9.548 1195 │   headers: List(http.Header),
+#12 9.548      │                 ^^^^^^^^^^^ This type has been deprecated
+#12 9.548 
+#12 9.548 It was deprecated with this message: Use #(String, String) instead
+#12 9.548 
+#12 9.548 warning: Deprecated type used
+#12 9.548      ┌─ /app/build/packages/wisp/src/wisp.gleam:1227:20
+#12 9.548      │
+#12 9.548 1227 │ ) -> Result(#(List(http.Header), BufferedReader, Quotas), Response) {
+#12 9.548      │                    ^^^^^^^^^^^ This type has been deprecated
+#12 9.548 
+#12 9.548 It was deprecated with this message: Use #(String, String) instead
+#12 9.548 
+#12 9.548   Compiling app
+#12 9.548    Compiled in 9.25s
+#12 DONE 9.6s
+
+#13 exporting to image
+#13 exporting layers
+#13 exporting layers 0.4s done
+#13 exporting manifest sha256:2729a4bf55d850a37fd19b177d332c6c19a68c9aa01d8a1e0146b7c9412d5793 done
+#13 exporting config sha256:55b5edd02ec9a409dab5c1fc29c94dce2535c3c833a2f287f8834b6fd8c5376b done
+#13 exporting attestation manifest sha256:1dc28dc020e8227b260499c7b3445ba7d93b9ba6b306ea05ac85ae61d47d053c done
+#13 exporting manifest list sha256:6440a815dd47ed4be3f0564338e1359da82538cc22c7d7f701af77bdc3f75a66 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest
+#13 unpacking to docker.io/library/workspace-app:latest 0.2s done
+#13 DONE 0.6s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built
+[0m
+Build passes — now testing the service end to end.
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -n 20 && sleep 8 && curl -s http://localhost:3000/health; echo
+#13 exporting config sha256:55b5edd02ec9a409dab5c1fc29c94dce2535c3c833a2f287f8834b6fd8c5376b done
+#13 exporting attestation manifest sha256:f5cc35ed90c8c462e55fba8700b640d225f41ab475e04158995bf48fbae304b1 done
+#13 exporting manifest list sha256:e67a107ea7c157233b1fc2eaea1490a59f8994be2c876e7009984c1e84e85dd7 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (f082425467462f140c3a1e866439557ab73fbbbd6addb87b6801788c74a0d50e): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker compose restart app 2>&1 | tail -n 5; sleep 10; curl -s http://localhost:3000/health; echo; docker compose logs app --tail 30
+Container workspace-app-1 Restarting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0mcurl -s http://localhost:3000/health; echo "---"; docker compose ps
+{"status":"ok"}---
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       25 seconds ago   Up 11 seconds             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        25 seconds ago   Up 25 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+def show(label, st, body):
+    print(label, st, body[:800])
+# register
+import random
+e=f"u{random.randint(10**8,10**9)}@x.com"
+st,b = req('POST','/api/auth/register',{"email":e,"password":"password123","organization_name":"Org1"})
+show('register',st,b)
+tok=json.loads(b)['token']
+# client FR with vat
+st,b=req('POST','/api/clients',{"name":"C1","email":"c@c.fr","country":"FR","vat_number":"FR123"},tok); show('clientFR',st,b); cfr=json.loads(b)['id']
+# client DE with vat
+st,b=req('POST','/api/clients',{"name":"CDE","country":"DE","vat_number":"DE123"},tok); show('clientDE',st,b); cde=json.loads(b)['id']
+# client DE no vat
+st,b=req('POST','/api/clients',{"name":"CDE2","country":"DE"},tok); show('clientDEnovat',st,b); cde2=json.loads(b)['id']
+# products
+st,b=req('POST','/api/products',{"name":"P","unit_price_cents":1000,"vat_rate":20},tok); show('prod',st,b); p=json.loads(b)['id']
+# quote FR
+st,b=req('POST','/api/quotes',{"client_id":cfr,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteFR',st,b); qfr=json.loads(b)['id']
+# quote DE exempt
+st,b=req('POST','/api/quotes',{"client_id":cde,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteDE',st,b)
+jde=json.loads(b); print('DE vat_exempt=',jde.get('vat_exempt'),'lines=',jde.get('lines'))
+qde=jde['id']
+# quote DE no vat -> normal
+st,b=req('POST','/api/quotes',{"client_id":cde2,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteDEnovat',st,b)
+# transition + invoice DE
+for q in (qfr,qde):
+    req('POST',f'/api/quotes/{q}/transition',{"to":"sent"},tok)
+    req('POST',f'/api/quotes/{q}/transition',{"to":"accepted"},tok)
+st,b=req('POST','/api/invoices',{"quote_id":qde},tok); show('invDE',st,b); invde=json.loads(b)['id']
+print('inv vat_exempt=',json.loads(b).get('vat_exempt'),'credited=',json.loads(b).get('credited_cents'),'status=',json.loads(b).get('status'))
+# invoice FR
+st,b=req('POST','/api/invoices',{"quote_id":qfr},tok); show('invFR',st,b); invfr=json.loads(b)['id']
+# credit note partial
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":500,"reason":"r"},tok); show('cn1',st,b); cn1=json.loads(b)
+# check invoice credited
+st,b=req('GET',f'/api/invoices/{invfr}',token=tok); d=json.loads(b); show('invFR2',st,b); print('credited=',d.get('credited_cents'),'status=',d.get('status'))
+# credit full remainder
+rem=d['total_ttc_cents']-500
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":rem},tok); show('cn2',st,b)
+st,b=req('GET',f'/api/invoices/{invfr}',token=tok); d=json.loads(b); print('after full: credited=',d.get('credited_cents'),'status=',d.get('status'))
+# exceed
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":1},tok); show('cnExceed',st,b)
+# amount 0 -> 422
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":0},tok); show('cn0',st,b)
+# unknown invoice -> 404
+st,b=req('POST','/api/credit-notes',{"invoice_id":"nope","amount_cents":1},tok); show('cn404',st,b)
+# list/get
+st,b=req('GET','/api/credit-notes',token=tok); show('cnlist',st,b)
+st,b=req('GET',f"/api/credit-notes/{cn1['id']}",token=tok); show('cnget',st,b)
+# sales user forbidden on credit notes
+st,b=req('POST','/api/users',{"email":"sales@x.com","password":"password123","role":"sales"},tok); show('mkusers',st,b)
+st2,b2=req('POST','/api/auth/login',{"email":"sales@x.com","password":"password123"}); stok=json.loads(b2)['token']
+st,b=req('POST','/api/credit-notes',{"invoice_id":invde,"amount_cents":1},stok); show('cnSalesForbidden',st,b)
+# audit
+st,b=req('GET','/api/audit-logs?entity_type=credit_note',token=tok); show('auditCN',st,b)
+EOF
+register 201 {"token":"a3b587882e614427f9f415d3d36d9f11e0045a85a498003b1bb38eab83b348dc","user":{"id":"526cc4b94f129c23ab96c501de01bd96","email":"u433241260@x.com","role":"owner"},"organization":{"id":"02f0c0e8e92222641cb559a8ea1b1fa0","name":"Org1"}}
+clientFR 201 {"id":"6a59564235e1178a962bb98d2ca401d8","name":"C1","email":"c@c.fr","country":"FR","vat_number":"FR123"}
+clientDE 201 {"id":"ed01ba151dad93c08e01110887c40aec","name":"CDE","email":null,"country":"DE","vat_number":"DE123"}
+clientDEnovat 201 {"id":"a597e896bbf99065777819df534122ab","name":"CDE2","email":null,"country":"DE","vat_number":null}
+prod 201 {"id":"06354f3160d61333ea26ad1f90a8a346","name":"P","unit_price_cents":1000,"vat_rate":20,"sku":null,"track_stock":false,"allow_backorder":false,"stock_qty":0}
+quoteFR 201 {"id":"e17017b53652761d36c3461f4c1ac775","client_id":"6a59564235e1178a962bb98d2ca401d8","status":"draft","global_discount_pct":0,"lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:32:24.591734Z","invoice_id":null}
+quoteDE 201 {"id":"f2fc82dd47f4bbf0b7a573098f1397b2","client_id":"ed01ba151dad93c08e01110887c40aec","status":"draft","global_discount_pct":0,"lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:32:24.598918Z","invoice_id":null}
+DE vat_exempt= None lines= [{'product_id': '06354f3160d61333ea26ad1f90a8a346', 'name': 'P', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 2000, 'vat_cents': 400}]
+quoteDEnovat 201 {"id":"722c3ea519a3cb7d216fc412f812a451","client_id":"a597e896bbf99065777819df534122ab","status":"draft","global_discount_pct":0,"lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:32:24.606555Z","invoice_id":null}
+invDE 201 {"id":"70b3cbb4a157d9bf37ec817b4ad8ae47","number":"INV-2026-0001","client_id":"ed01ba151dad93c08e01110887c40aec","quote_id":"f2fc82dd47f4bbf0b7a573098f1397b2","quote_ids":["f2fc82dd47f4bbf0b7a573098f1397b2"],"status":"unpaid","issued_at":"2026-12-09T11:32:24.637591Z","due_date":"2027-01-08","lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null}
+inv vat_exempt= None credited= None status= unpaid
+invFR 201 {"id":"8bbbb013823f01275cd926d8c744a3ea","number":"INV-2026-0002","client_id":"6a59564235e1178a962bb98d2ca401d8","quote_id":"e17017b53652761d36c3461f4c1ac775","quote_ids":["e17017b53652761d36c3461f4c1ac775"],"status":"unpaid","issued_at":"2026-12-09T11:32:24.646573Z","due_date":"2027-01-08","lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null}
+cn1 404 {"error":"not_found","message":"Not found"}
+invFR2 200 {"id":"8bbbb013823f01275cd926d8c744a3ea","number":"INV-2026-0002","client_id":"6a59564235e1178a962bb98d2ca401d8","quote_id":"e17017b53652761d36c3461f4c1ac775","quote_ids":["e17017b53652761d36c3461f4c1ac775"],"status":"unpaid","issued_at":"2026-12-09T11:32:24.646573Z","due_date":"2027-01-08","lines":[{"product_id":"06354f3160d61333ea26ad1f90a8a346","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null}
+credited= None status= unpaid
+cn2 404 {"error":"not_found","message":"Not found"}
+after full: credited= None status= unpaid
+cnExceed 404 {"error":"not_found","message":"Not found"}
+cn0 404 {"error":"not_found","message":"Not found"}
+cn404 404 {"error":"not_found","message":"Not found"}
+cnlist 404 {"error":"not_found","message":"Not found"}
+Traceback (most recent call last):
+  File "<stdin>", line 61, in <module>
+KeyError: 'id'
+[0m
+The app is serving a stale build — the new endpoints aren't live yet. Investigating the port conflict.
+[0m$ [0mdocker ps --format '{{.Names}} {{.Image}} {{.Ports}} {{.Status}}'; echo ---; docker compose ps; echo ---; docker logs workspace-app-1 --tail 20 2>&1 | tail -n 20
+workspace-app-1 workspace-app  Up 22 seconds
+workspace-db-1 postgres:16-alpine 5432/tcp Up 35 seconds (healthy)
+nexus_gleamwisplustre-app-1 nexus_gleamwisplustre-app 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp Up 8 minutes
+nexus_gleamwisplustre-db-1 postgres:16-alpine 5432/tcp Up 9 minutes (healthy)
+---
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       36 seconds ago   Up 22 seconds             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        36 seconds ago   Up 36 seconds (healthy)   5432/tcp
+---
+[0m
+[0m$ [0mdocker ps --format '{{.Names}}'; ls; pwd
+workspace-app-1
+workspace-db-1
+nexus_gleamwisplustre-app-1
+nexus_gleamwisplustre-db-1
+AGENTS.md
+Dockerfile
+README.md
+build
+docker-compose.yml
+gleam.toml
+hook_server_tmp.py
+hook_tmp.log
+manifest.toml
+priv
+specs
+src
+verify.sh
+/tmp/nexus-work/gleam-wisp-lustre/workspace
+[0m
+[0m$ [0mdocker inspect nexus_gleamwisplustre-app-1 --format '{{json .Config.Labels}}' | python3 -m json.tool | head -n 40; echo ---; docker inspect nexus_gleamwisplustre-app-1 --format '{{range $k,$v := .Mounts}}{{$v.Source}} -> {{$v.Destination}} {{end}}'
+{
+    "com.docker.compose.config-hash": "e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "db:service_healthy:false",
+    "com.docker.compose.image": "sha256:252ba955017cc168b675aaac72d4613a4b3158b969b43a0cf9ddf564a17c1d6c",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "nexus_gleamwisplustre",
+    "com.docker.compose.project.config_files": "/tmp/nexus-work/gleam-wisp-lustre/workspace/docker-compose.yml",
+    "com.docker.compose.project.working_dir": "/tmp/nexus-work/gleam-wisp-lustre/workspace",
+    "com.docker.compose.service": "app",
+    "com.docker.compose.version": "5.1.3",
+    "org.opencontainers.image.licenses": "Apache-2.0",
+    "org.opencontainers.image.source": "https://github.com/gleam-lang/gleam",
+    "org.opencontainers.image.title": "gleam",
+    "org.opencontainers.image.url": "https://gleam.run",
+    "org.opencontainers.image.version": "v1.14.0-erlang-alpine"
+}
+---
+[0m
+[0m$ [0mdocker network ls; echo ---; docker inspect workspace-app-1 --format '{{json .NetworkSettings.Networks}}' | python3 -m json.tool | head; echo ---; docker inspect nexus_gleamwisplustre-app-1 --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+NETWORK ID     NAME                            DRIVER    SCOPE
+ee450b1d5693   bridge                          bridge    local
+830cf5f7d95c   host                            host      local
+33d88d1eaa04   nexus_gleamwisplustre_default   bridge    local
+90fd363a5e53   none                            null      local
+1261606f8e78   workspace_default               bridge    local
+---
+{}
+---
+nexus_gleamwisplustre_default
+[0m
+[0m$ [0mCOMPOSE_PROJECT_NAME=nexus_gleamwisplustre docker compose ps; echo ===; COMPOSE_PROJECT_NAME=nexus_gleamwisplustre docker compose logs app --tail 15 2>&1 | tail -n 20
+NAME                          IMAGE                       COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+nexus_gleamwisplustre-app-1   nexus_gleamwisplustre-app   "sh -c 'until pg_isr…"   app       9 minutes ago   Up 9 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_gleamwisplustre-db-1    postgres:16-alpine          "docker-entrypoint.s…"   db        9 minutes ago   Up 9 minutes (healthy)   5432/tcp
+===
+app-1  |    Compiled in 0.12s
+app-1  |     Running app.main
+app-1  | Listening on http://0.0.0.0:3000
+[0m
+[0m$ [0mCOMPOSE_PROJECT_NAME=nexus_gleamwisplustre docker compose up -d --build 2>&1 | tail -n 5; sleep 12; curl -s http://localhost:3000/health; echo
+Container nexus_gleamwisplustre-app-1 Recreated 
+ Container nexus_gleamwisplustre-db-1 Waiting 
+ Container nexus_gleamwisplustre-db-1 Healthy 
+ Container nexus_gleamwisplustre-app-1 Starting 
+ Container nexus_gleamwisplustre-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+def show(label, st, body):
+    print(label, st, body[:900])
+import random
+e=f"u{random.randint(10**8,10**9)}@x.com"
+st,b = req('POST','/api/auth/register',{"email":e,"password":"password123","organization_name":"Org1"})
+show('register',st,b)
+tok=json.loads(b)['token']
+st,b=req('POST','/api/clients',{"name":"C1","email":"c@c.fr","country":"FR","vat_number":"FR123"},tok); cfr=json.loads(b)['id']
+st,b=req('POST','/api/clients',{"name":"CDE","country":"DE","vat_number":"DE123"},tok); cde=json.loads(b)['id']
+st,b=req('POST','/api/clients',{"name":"CDE2","country":"DE"},tok); cde2=json.loads(b)['id']
+st,b=req('POST','/api/products',{"name":"P","unit_price_cents":1000,"vat_rate":20},tok); p=json.loads(b)['id']
+st,b=req('POST','/api/quotes',{"client_id":cfr,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteFR',st,b); qfr=json.loads(b)['id']
+st,b=req('POST','/api/quotes',{"client_id":cde,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteDE',st,b)
+jde=json.loads(b); print('DE vat_exempt=',jde.get('vat_exempt'),'lines=',jde.get('lines')); qde=jde['id']
+st,b=req('POST','/api/quotes',{"client_id":cde2,"lines":[{"product_id":p,"quantity":2}]},tok); show('quoteDEnovat',st,b)
+for q in (qfr,qde):
+    req('POST',f'/api/quotes/{q}/transition',{"to":"sent"},tok)
+    req('POST',f'/api/quotes/{q}/transition',{"to":"accepted"},tok)
+st,b=req('POST','/api/invoices',{"quote_id":qde},tok); show('invDE',st,b); invde=json.loads(b)['id']
+d=json.loads(b); print('invDE vat_exempt=',d.get('vat_exempt'),'credited=',d.get('credited_cents'),'status=',d.get('status'))
+st,b=req('POST','/api/invoices',{"quote_id":qfr},tok); show('invFR',st,b); invfr=json.loads(b)['id']
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":500,"reason":"r"},tok); show('cn1',st,b); cn1=json.loads(b)
+st,b=req('GET',f'/api/invoices/{invfr}',token=tok); d=json.loads(b); show('invFR2',st,b); print('credited=',d.get('credited_cents'),'status=',d.get('status'))
+rem=d['total_ttc_cents']-500
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":rem},tok); show('cn2',st,b)
+st,b=req('GET',f'/api/invoices/{invfr}',token=tok); d=json.loads(b); print('after full: credited=',d.get('credited_cents'),'status=',d.get('status'))
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":1},tok); show('cnExceed',st,b)
+st,b=req('POST','/api/credit-notes',{"invoice_id":invfr,"amount_cents":0},tok); show('cn0',st,b)
+st,b=req('POST','/api/credit-notes',{"invoice_id":"nope","amount_cents":1},tok); show('cn404',st,b)
+st,b=req('GET','/api/credit-notes',token=tok); show('cnlist',st,b)
+st,b=req('GET',f"/api/credit-notes/{cn1['id']}",token=tok); show('cnget',st,b)
+print('cn numbers:',cn1.get('number'))
+st,b=req('POST','/api/users',{"email":"sales@x.com","password":"password123","role":"sales"},tok); show('mkusers',st,b)
+st2,b2=req('POST','/api/auth/login',{"email":"sales@x.com","password":"password123"}); stok=json.loads(b2)['token']
+st,b=req('POST','/api/credit-notes',{"invoice_id":invde,"amount_cents":1},stok); show('cnSalesForbidden',st,b)
+st,b=req('GET','/api/audit-logs?entity_type=credit_note',token=tok); show('auditCN',st,b)
+EOF
+register 201 {"token":"148dd83f43f3fd4669b04a1516b0dc07ef1c7a7759d9474c8a0b98ff713f1113","user":{"id":"a10cc68107253750c0784fa7b56d4dae","email":"u975561919@x.com","role":"owner"},"organization":{"id":"f32d89f2a1f32d039efc8de831cdca79","name":"Org1"}}
+quoteFR 201 {"id":"acc740cc3573be9d671ec55c206617f1","client_id":"23b62519257b9868794cfb7ba172a4b9","status":"draft","global_discount_pct":0,"lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:33:08.819116Z","invoice_id":null,"vat_exempt":false}
+quoteDE 201 {"id":"89b00f8847aef08a517fdbf3a1dc9413","client_id":"e03afe105f5d5c83b4d8a82fd39bf771","status":"draft","global_discount_pct":0,"lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:33:08.836329Z","invoice_id":null,"vat_exempt":false}
+DE vat_exempt= False lines= [{'product_id': 'a380ed95f993437f0fd736d9aade1ecd', 'name': 'P', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 2000, 'vat_cents': 400}]
+quoteDEnovat 201 {"id":"1a98c87238dc24aa25cf310a43025c6c","client_id":"158be3e535940cfb2a5dd98ceddb8f4c","status":"draft","global_discount_pct":0,"lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:33:08.846385Z","invoice_id":null,"vat_exempt":false}
+invDE 201 {"id":"82da3f8a84307ece05dc1edbd0ab6b27","number":"INV-2026-0001","client_id":"e03afe105f5d5c83b4d8a82fd39bf771","quote_id":"89b00f8847aef08a517fdbf3a1dc9413","quote_ids":["89b00f8847aef08a517fdbf3a1dc9413"],"status":"unpaid","issued_at":"2026-12-09T11:33:08.887974Z","due_date":"2027-01-08","lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null,"credited_cents":0,"vat_exempt":false}
+invDE vat_exempt= False credited= 0 status= unpaid
+invFR 201 {"id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","number":"INV-2026-0002","client_id":"23b62519257b9868794cfb7ba172a4b9","quote_id":"acc740cc3573be9d671ec55c206617f1","quote_ids":["acc740cc3573be9d671ec55c206617f1"],"status":"unpaid","issued_at":"2026-12-09T11:33:08.903509Z","due_date":"2027-01-08","lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null,"credited_cents":0,"vat_exempt":false}
+cn1 201 {"id":"f2e6a835f771ba83017720dfb842e6d2","number":"CN-2026-0001","invoice_id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","amount_cents":500,"reason":"r","created_at":"2026-12-09T11:33:08.919049Z"}
+invFR2 200 {"id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","number":"INV-2026-0002","client_id":"23b62519257b9868794cfb7ba172a4b9","quote_id":"acc740cc3573be9d671ec55c206617f1","quote_ids":["acc740cc3573be9d671ec55c206617f1"],"status":"unpaid","issued_at":"2026-12-09T11:33:08.903509Z","due_date":"2027-01-08","lines":[{"product_id":"a380ed95f993437f0fd736d9aade1ecd","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null,"credited_cents":500,"vat_exempt":false}
+credited= 500 status= unpaid
+cn2 201 {"id":"7b3b97e3642033f64c32bf8df2a8546b","number":"CN-2026-0002","invoice_id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","amount_cents":1900,"reason":"","created_at":"2026-12-09T11:33:08.937566Z"}
+after full: credited= 2400 status= credited
+cnExceed 422 {"error":"exceeds_invoice_total","message":"Credit notes exceed invoice total"}
+cn0 422 {"error":"validation_error","message":"Invalid amount_cents"}
+cn404 404 {"error":"not_found","message":"Invoice not found"}
+cnlist 200 [{"id":"f2e6a835f771ba83017720dfb842e6d2","number":"CN-2026-0001","invoice_id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","amount_cents":500,"reason":"r","created_at":"2026-12-09T11:33:08.919049Z"},{"id":"7b3b97e3642033f64c32bf8df2a8546b","number":"CN-2026-0002","invoice_id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","amount_cents":1900,"reason":"","created_at":"2026-12-09T11:33:08.937566Z"}]
+cnget 200 {"id":"f2e6a835f771ba83017720dfb842e6d2","number":"CN-2026-0001","invoice_id":"3ea7c90613bafcb3b8cc1f0f4aa28a3d","amount_cents":500,"reason":"r","created_at":"2026-12-09T11:33:08.919049Z"}
+cn numbers: CN-2026-0001
+mkusers 201 {"id":"6f0e35a281977c71f7223b8b0e90579c","email":"sales@x.com","role":"sales"}
+cnSalesForbidden 403 {"error":"forbidden","message":"Insufficient permissions"}
+auditCN 200 [{"id":"8e3f27587766aa8e8c1a86416b15fcc7","actor_user_id":"a10cc68107253750c0784fa7b56d4dae","action":"create","entity_type":"credit_note","entity_id":"f2e6a835f771ba83017720dfb842e6d2","created_at":"2026-12-09T11:33:08.919049Z","before":null,"after":{"id": "f2e6a835f771ba83017720dfb842e6d2", "number": "CN-2026-0001", "reason": "r", "created_at": "2026-12-09T11:33:08.919049Z", "invoice_id": "3ea7c90613bafcb3b8cc1f0f4aa28a3d", "amount_cents": 500}},{"id":"6ef2ff28d1fcc116d8354a1115f0288e","actor_user_id":"a10cc68107253750c0784fa7b56d4dae","action":"create","entity_type":"credit_note","entity_id":"7b3b97e3642033f64c32bf8df2a8546b","created_at":"2026-12-09T11:33:08.937566Z","before":null,"after":{"id": "7b3b97e3642033f64c32bf8df2a8546b", "number": "CN-2026-0002", "reason": "", "created_at": "2026-12-09T11:33:08.937566Z", "invoice_id": "3ea7c90613bafcb3b8cc1f0f4aa28a3d", "amount_cents": 1900
+[0m
+Core flows work, but I spotted a missing country in my EU list — fixing that plus an overdue-reminder edge case.
+[0m← [0mEdit src/app/helpers.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+@@ -369,8 +369,9 @@
+     | "BG"
+     | "HR"
+     | "CY"
+     | "CZ"
++    | "DE"
+     | "DK"
+     | "EE"
+     | "FI"
+     | "GR"
+@@ -387,8 +388,10 @@
+     | "RO"
+     | "SK"
+     | "SI"
+     | "ES"
+-    | "SE" -> True
++    | "SE"
++    -> True
+     _ -> False
+   }
+ }
++}
+
+[0m
+[0m← [0mEdit src/app/jobs.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
+@@ -24,9 +24,9 @@
+ let res =
+   pog.transaction(ctx.db, fn(conn) {
+     let sel =
+       pog.query(
+-        "select id from invoices where organization_id = $1 and due_date < (now() at time zone 'UTC')::date and (status = 'unpaid' or status = 'partial') order by due_date asc, created_at asc for update",
++        "select id from invoices where organization_id = $1 and due_date < (now() at time zone 'UTC')::date and (status = 'unpaid' or status = 'partial') and (total_ttc_cents = paid_cents or not exists (select 1 from credit_notes where credit_notes.invoice_id = invoices.id)) order by due_date asc, created_at asc for update",
+       )
+       |> pog.parameter(pog.text(user.organization_id))
+       |> pog.returning({
+         use id <- decode.field(0, decode.string)
+
+[0m
+[0m← [0mEdit src/app/jobs.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/jobs.gleam
+@@ -24,9 +24,9 @@
+ let res =
+   pog.transaction(ctx.db, fn(conn) {
+     let sel =
+       pog.query(
+-        "select id from invoices where organization_id = $1 and due_date < (now() at time zone 'UTC')::date and (status = 'unpaid' or status = 'partial') and (total_ttc_cents = paid_cents or not exists (select 1 from credit_notes where credit_notes.invoice_id = invoices.id)) order by due_date asc, created_at asc for update",
++        "select id from invoices where organization_id = $1 and due_date < (now() at time zone 'UTC')::date and (status = 'unpaid' or status = 'partial') order by due_date asc, created_at asc for update",
+       )
+       |> pog.parameter(pog.text(user.organization_id))
+       |> pog.returning({
+         use id <- decode.field(0, decode.string)
+
+[0m
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine sh -c "gleam format src && gleam format --check src && echo FORMAT_OK" && COMPOSE_PROJECT_NAME=nexus_gleamwisplustre docker compose up -d --build 2>&1 | tail -n 3; sleep 12; curl -s http://localhost:3000/health; echo
+error: Syntax error
+    ┌─ src/app/helpers.gleam:397:1
+    │
+397 │ }
+    │ ^ I was not expecting this
+
+Found `}`, expected one of: 
+- An import, const, type, or function.
+
+{"status":"ok"}
+[0m
+[0m→ [0mRead src/app/helpers.gleam[90m [limit=60, offset=340][0m
+[0m
+[0m← [0mEdit src/app/helpers.gleam
+Index: /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+===================================================================
+--- /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
++++ /tmp/nexus-work/gleam-wisp-lustre/workspace/src/app/helpers.gleam
+@@ -393,5 +393,4 @@
+     -> True
+     _ -> False
+   }
+ }
+-}
+
+[0m
+[0m$ [0mdocker run --rm -v "$PWD:/app" -w /app ghcr.io/gleam-lang/gleam:v1.14.0-erlang-alpine sh -c "gleam format src && gleam format --check src && echo FORMAT_OK" && COMPOSE_PROJECT_NAME=nexus_gleamwisplustre docker compose up -d --build 2>&1 | tail -n 3; sleep 14; curl -s http://localhost:3000/health; echo
+FORMAT_OK
+ Container nexus_gleamwisplustre-db-1 Healthy 
+ Container nexus_gleamwisplustre-app-1 Starting 
+ Container nexus_gleamwisplustre-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0msleep 6; python3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+def show(label, st, body):
+    print(label, st, body[:900])
+import random
+e=f"u{random.randint(10**8,10**9)}@x.com"
+st,b = req('POST','/api/auth/register',{"email":e,"password":"password123","organization_name":"Org1"})
+tok=json.loads(b)['token']
+st,b=req('POST','/api/clients',{"name":"CDE","country":"DE","vat_number":"DE123"},tok); cde=json.loads(b)['id']
+st,b=req('POST','/api/clients',{"name":"CDEws","country":"de","vat_number":"  "},tok); cdews=json.loads(b)['id']
+st,b=req('POST','/api/clients',{"name":"CFR","country":"FR","vat_number":"FR1"},tok); cfr=json.loads(b)['id']
+st,b=req('POST','/api/products',{"name":"P","unit_price_cents":1000,"vat_rate":20},tok); p=json.loads(b)['id']
+st,b=req('POST','/api/products',{"name":"P55","unit_price_cents":1000,"vat_rate":5.5},tok); p55=json.loads(b)['id']
+st,b=req('POST','/api/quotes',{"client_id":cde,"lines":[{"product_id":p,"quantity":2},{"product_id":p55,"quantity":1,"discount_pct":10}],"global_discount_pct":5},tok); show('quoteDE',st,b)
+jde=json.loads(b); print('lines:',jde['lines'],'totals:',jde['total_ht_cents'],jde['total_vat_cents'],jde['total_ttc_cents'],'exempt:',jde.get('vat_exempt'))
+assert jde['vat_exempt']==True and jde['total_vat_cents']==0 and jde['total_ttc_cents']==jde['total_ht_cents']
+assert all(l['vat_rate']==0 and l['vat_cents']==0 for l in jde['lines'])
+st,b=req('POST','/api/quotes',{"client_id":cdews,"lines":[{"product_id":p,"quantity":1}]},tok); show('quoteDEws',st,b)
+assert json.loads(b)['vat_exempt']==False
+st,b=req('POST','/api/quotes',{"client_id":cfr,"lines":[{"product_id":p,"quantity":1}]},tok)
+assert json.loads(b)['vat_exempt']==False
+# update draft quote: change client to FR -> recompute with VAT
+qde=jde['id']
+st,b=req('PUT',f'/api/quotes/{qde}',{"client_id":cfr,"lines":[{"product_id":p,"quantity":2}]},tok); show('updToFR',st,b)
+assert json.loads(b)['vat_exempt']==False and json.loads(b)['total_vat_cents']>0
+# back to DE -> exempt again
+st,b=req('PUT',f'/api/quotes/{qde}',{"client_id":cde,"lines":[{"product_id":p,"quantity":2}]},tok); show('updToDE',st,b)
+assert json.loads(b)['vat_exempt']==True and json.loads(b)['total_vat_cents']==0
+for q in (qde,):
+    req('POST',f'/api/quotes/{q}/transition',{"to":"sent"},tok)
+    req('POST',f'/api/quotes/{q}/transition',{"to":"accepted"},tok)
+st,b=req('POST','/api/invoices',{"quote_id":qde},tok); show('invDE',st,b)
+assert json.loads(b)['vat_exempt']==True and json.loads(b)['total_vat_cents']==0
+print('REVERSE CHARGE OK')
+EOF
+quoteDE 201 {"id":"ed244788175b7eecf0a2f09f5b70293d","client_id":"8c93098ece3d59ecf02da56c2a4be443","status":"draft","global_discount_pct":5,"lines":[{"product_id":"f019cfb34de3bbcaf9a2c6b639dd1d4b","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":0,"discount_pct":0,"total_ht_cents":1900,"vat_cents":0},{"product_id":"464834c5610ab4b163ca2d35ef48b88d","name":"P55","quantity":1,"unit_price_cents":1000,"vat_rate":0,"discount_pct":10,"total_ht_cents":855,"vat_cents":0}],"total_ht_cents":2755,"total_vat_cents":0,"total_ttc_cents":2755,"created_at":"2026-12-09T11:34:39.579214Z","invoice_id":null,"vat_exempt":true}
+lines: [{'product_id': 'f019cfb34de3bbcaf9a2c6b639dd1d4b', 'name': 'P', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 0, 'total_ht_cents': 1900, 'vat_cents': 0}, {'product_id': '464834c5610ab4b163ca2d35ef48b88d', 'name': 'P55', 'quantity': 1, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 10, 'total_ht_cents': 855, 'vat_cents': 0}] totals: 2755 0 2755 exempt: True
+quoteDEws 201 {"id":"b5fa94b92e35805944b50490111f357c","client_id":"4a411375d4a60d15f16ab691eaf1c40d","status":"draft","global_discount_pct":0,"lines":[{"product_id":"f019cfb34de3bbcaf9a2c6b639dd1d4b","name":"P","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"created_at":"2026-12-09T11:34:39.592831Z","invoice_id":null,"vat_exempt":false}
+updToFR 200 {"id":"ed244788175b7eecf0a2f09f5b70293d","client_id":"b1f0027d4360739c3bb5a06bd3795a96","status":"draft","global_discount_pct":0,"lines":[{"product_id":"f019cfb34de3bbcaf9a2c6b639dd1d4b","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":2000,"vat_cents":400}],"total_ht_cents":2000,"total_vat_cents":400,"total_ttc_cents":2400,"created_at":"2026-12-09T11:34:39.579214Z","invoice_id":null,"vat_exempt":false}
+updToDE 200 {"id":"ed244788175b7eecf0a2f09f5b70293d","client_id":"8c93098ece3d59ecf02da56c2a4be443","status":"draft","global_discount_pct":0,"lines":[{"product_id":"f019cfb34de3bbcaf9a2c6b639dd1d4b","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":0,"discount_pct":0,"total_ht_cents":2000,"vat_cents":0}],"total_ht_cents":2000,"total_vat_cents":0,"total_ttc_cents":2000,"created_at":"2026-12-09T11:34:39.579214Z","invoice_id":null,"vat_exempt":true}
+invDE 201 {"id":"8c88d12ec9b9f036ed5af7f049bf70fc","number":"INV-2026-0001","client_id":"8c93098ece3d59ecf02da56c2a4be443","quote_id":"ed244788175b7eecf0a2f09f5b70293d","quote_ids":["ed244788175b7eecf0a2f09f5b70293d"],"status":"unpaid","issued_at":"2026-12-09T11:34:39.655999Z","due_date":"2027-01-08","lines":[{"product_id":"f019cfb34de3bbcaf9a2c6b639dd1d4b","name":"P","quantity":2,"unit_price_cents":1000,"vat_rate":0,"discount_pct":0,"total_ht_cents":2000,"vat_cents":0}],"total_ht_cents":2000,"total_vat_cents":0,"total_ttc_cents":2000,"paid_cents":0,"payments":[],"reminder_count":0,"last_reminded_at":null,"credited_cents":0,"vat_exempt":true}
+REVERSE CHARGE OK
+[0m
+Reverse charge confirmed — testing the remaining edge cases.
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method, path, body=None, token=None, raw=None, ctype='application/json'):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    r.add_header('Content-Type',ctype)
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+import random
+e=f"u{random.randint(10**8,10**9)}@x.com"
+st,b = req('POST','/api/auth/register',{"email":e,"password":"password123","organization_name":"O"})
+tok=json.loads(b)['token']
+# second org
+e2=f"v{random.randint(10**8,10**9)}@x.com"
+st,b = req('POST','/api/auth/register',{"email":e2,"password":"password123","organization_name":"O2"})
+tok2=json.loads(b)['token']
+st,b=req('POST','/api/clients',{"name":"C","country":"FR"},tok); c=json.loads(b)['id']
+st,b=req('POST','/api/products',{"name":"P","unit_price_cents":1000,"vat_rate":20},tok); p=json.loads(b)['id']
+st,b=req('POST','/api/quotes',{"client_id":c,"lines":[{"product_id":p,"quantity":1}]},tok); q=json.loads(b)['id']
+req('POST',f'/api/quotes/{q}/transition',{"to":"sent"},tok)
+req('POST',f'/api/quotes/{q}/transition',{"to":"accepted"},tok)
+st,b=req('POST','/api/invoices',{"quote_id":q},tok); inv=json.loads(b)['id']
+# other tenant invoice -> 404 on credit create and note access
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":10},tok2); print('cross-org create:',st,b[:200])
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":10,"reason":"x"},tok); cn=json.loads(b)['id']; print('create:',st,b[:200])
+st,b=req('GET',f'/api/credit-notes/{cn}',token=tok2); print('cross-org get:',st,b[:200])
+st,b=req('GET','/api/credit-notes',token=None); print('noauth list:',st,b[:200])
+# float amount -> 422
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":10.5},tok); print('float:',st,b[:200])
+# string amount -> 422
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":"10"},tok); print('string:',st,b[:200])
+# missing reason ok, missing invoice_id -> 422
+st,b=req('POST','/api/credit-notes',{"amount_cents":10},tok); print('noinvoice:',st,b[:200])
+# bad json -> 400
+st,b=req('POST','/api/credit-notes',token=tok, raw=b'{bad', ctype='application/json'); print('badjson:',st,b[:200])
+# malformed id get -> 404
+st,b=req('GET','/api/credit-notes/xxx',token=tok); print('badid:',st,b[:200])
+# accountant can create, sales cannot; sales can read
+st,b=req('POST','/api/users',{"email":f"a{random.randint(1,999999)}@x.com","password":"password123","role":"accountant"},tok)
+st2,b2=req('POST','/api/auth/login',{"email":json.loads(b)['email'],"password":"password123"}); atok=json.loads(b2)['token']
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":5},atok); print('accountant create:',st,b[:200])
+st,b=req('POST','/api/users',{"email":f"s{random.randint(1,999999)}@x.com","password":"password123","role":"sales"},tok)
+st2,b2=req('POST','/api/auth/login',{"email":json.loads(b)['email'],"password":"password123"}); stok=json.loads(b2)['token']
+st,b=req('POST','/api/credit-notes',{"invoice_id":inv,"amount_cents":5},stok); print('sales create:',st,b[:200])
+st,b=req('GET','/api/credit-notes',token=stok); print('sales list:',st,b[:200])
+st,b=req('GET',f'/api/credit-notes/{cn}',token=stok); print('sales get:',st,b[:200])
+# paid + credited interaction: pay invoice fully then credit fully? credit allowed (sum<=total), status?
+st,b=req('POST',f'/api/invoices/{inv}/payments',{"amount_cents":json.loads(req("GET",f"/api/invoices/{inv}",token=tok)[1])["total_ttc_cents"]},tok)
+print('payfull:',st,b[:300])
+st,b=req('GET',f'/api/invoices/{inv}',token=tok); print('afterpay:',json.loads(b)['status'], json.loads(b).get('credited_cents'))
+EOF
+cross-org create: 404 {"error":"not_found","message":"Invoice not found"}
+create: 201 {"id":"ddde58c6ff922f96626c2eaa68485c48","number":"CN-2026-0001","invoice_id":"99c2f083f65354dc0048073007543717","amount_cents":10,"reason":"x","created_at":"2026-12-09T11:34:47.791923Z"}
+cross-org get: 404 {"error":"not_found","message":"Credit note not found"}
+noauth list: 401 {"error":"unauthorized","message":"Missing or invalid authentication token"}
+float: 422 {"error":"validation_error","message":"Invalid amount_cents"}
+string: 422 {"error":"validation_error","message":"Invalid amount_cents"}
+noinvoice: 422 {"error":"validation_error","message":"invoice_id is required"}
+badjson: 400 {"error":"bad_json","message":"Request body is not valid JSON"}
+badid: 404 {"error":"not_found","message":"Credit note not found"}
+accountant create: 201 {"id":"b6abf15a98064d97424c95b6e8cdf537","number":"CN-2026-0002","invoice_id":"99c2f083f65354dc0048073007543717","amount_cents":5,"reason":"","created_at":"2026-12-09T11:34:47.828328Z"}
+sales create: 403 {"error":"forbidden","message":"Insufficient permissions"}
+sales list: 200 [{"id":"ddde58c6ff922f96626c2eaa68485c48","number":"CN-2026-0001","invoice_id":"99c2f083f65354dc0048073007543717","amount_cents":10,"reason":"x","created_at":"2026-12-09T11:34:47.791923Z"},{"id":"b6ab
+sales get: 200 {"id":"ddde58c6ff922f96626c2eaa68485c48","number":"CN-2026-0001","invoice_id":"99c2f083f65354dc0048073007543717","amount_cents":10,"reason":"x","created_at":"2026-12-09T11:34:47.791923Z"}
+payfull: 201 {"id":"99c2f083f65354dc0048073007543717","number":"INV-2026-0001","client_id":"505f424a4629b80943652836f2fa9e11","quote_id":"d08529ee2a588738da75a5b08b0daa4d","quote_ids":["d08529ee2a588738da75a5b08b0daa4d"],"status":"paid","issued_at":"2026-12-09T11:34:47.778081Z","due_date":"2027-01-08","lines":[{
+afterpay: paid 15
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 5; echo "verify exit: $?"
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify exit: 0
+[0m
+[0m$ [0mgit status --short | head -n 30; echo ---; git diff --stat | tail -n 15
+M src/app.gleam
+ M src/app/helpers.gleam
+ M src/app/invoices.gleam
+ M src/app/quotes.gleam
+?? priv/migrations/009_credit_notes.sql
+?? specs/steps/step_08_spec_change.md
+?? src/app/credit_notes.gleam
+---
+ src/app.gleam          |  20 ++++++
+ src/app/helpers.gleam  |  49 +++++++++++++++
+ src/app/invoices.gleam | 161 +++++++++++++++++++++++++++++++++++++------------
+ src/app/quotes.gleam   |  98 ++++++++++++++++++++++++++----
+ 4 files changed, 277 insertions(+), 51 deletions(-)
+[0m
+All green. Running one final regression pass over earlier-step features to make sure nothing broke.
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+import random
+e=f"u{random.randint(10**8,10**9)}@x.com"
+st,h,b = req('POST','/api/auth/register',{"email":e,"password":"password123","organization_name":"O"})
+tok=json.loads(b)['token']
+st,h,b=req('POST','/api/clients',{"name":"C","country":"FR"},tok); c=json.loads(b)['id']
+st,h,b=req('POST','/api/products',{"name":"PS","unit_price_cents":500,"vat_rate":10,"track_stock":True},tok)
+p=json.loads(b)['id']; print('tracked product stock:',json.loads(b)['stock_qty'])
+st,h,b=req('POST','/api/stock-movements',{"product_id":p,"type":"in","quantity":5},tok); print('stock in:',st,json.loads(b)['stock_after'])
+st,h,b=req('POST','/api/quotes',{"client_id":c,"lines":[{"product_id":p,"quantity":3}]},tok); q=json.loads(b)['id']
+req('POST',f'/api/quotes/{q}/transition',{"to":"sent"},tok)
+req('POST',f'/api/quotes/{q}/transition',{"to":"accepted"},tok)
+st,h,b=req('POST','/api/invoices',{"quote_id":q,"due_date":"2020-01-01"},tok)
+inv=json.loads(b); print('inv due:',inv['due_date'],'status:',inv['status'])
+st,h,b=req('GET',f'/api/invoices/{inv["id"]}/pdf',token=tok)
+print('pdf:',st,h.get('Content-Type'),b[:5])
+st,h,b=req('POST','/api/jobs/overdue-reminders',{},tok); print('reminders:',st,json.loads(b))
+st,h,b=req('GET',f'/api/invoices/{inv["id"]}',token=tok); d=json.loads(b); print('reminder_count:',d['reminder_count'],'last:',d['last_reminded_at'])
+st,h,b=req('PUT','/api/settings/webhook',{"url":"http://host.docker.internal:9/x","secret":"s"},tok); print('webhook put:',st)
+st,h,b=req('GET','/api/settings/webhook',token=tok); print('webhook get:',st,json.loads(b))
+st,h,b=req('GET','/api/audit-logs',token=tok); print('audit count:',len(json.loads(b)))
+st,h,b=req('POST',f'/api/invoices/{inv["id"]}/payments',{"amount_cents":d['total_ttc_cents']},tok)
+print('pay:',st, '(webhook to dead port must not fail)')
+print('ALL REGRESSION OK')
+EOF
+tracked product stock: 0
+stock in: 201 5
+inv due: 2020-01-01 status: unpaid
+pdf: 200 None b'%PDF-'
+reminders: 200 {'reminded': ['3a4285d976baa91b50c3288ad6a43ea0']}
+reminder_count: 1 last: 2026-12-09T11:35:04.634332Z
+webhook put: 200
+webhook get: 200 {'url': 'http://host.docker.internal:9/x'}
+audit count: 6
+pay: 201 (webhook to dead port must not fail)
+ALL REGRESSION OK
+[0m
+Step 8 implemented and verified:
+
+**Credit notes**
+- New `credit_notes` + `credit_note_counters` tables (migration `009_credit_notes.sql`, non-destructive, gapless `CN-<year>-0001` per org/year via locked counters).
+- `POST /api/credit-notes` (owner/accountant only, `403` otherwise): body `{invoice_id, amount_cents>0 int, reason?}` → `201 {id, number, invoice_id, amount_cents, reason, created_at}`. Unknown/other-tenant invoice → `404`; sum over invoice total → `422 exceeds_invoice_total`; non-int/non-positive → `422 validation_error`; malformed JSON → `400`.
+- `GET /api/credit-notes` (creation order) and `GET /api/credit-notes/:id` (other tenant → `404`); creation audited as `create/credit_note`.
+- Invoices expose `credited_cents` (0 for old invoices) and status `credited` when `credited == total_ttc` (computed on read; stored row set to `credited` only on the fully-crediting insert to support restarts; payments unaffected).
+
+**EU reverse charge**
+- Quotes for clients in EU states other than FR with non-empty trimmed `vat_number` compute `vat_rate=0`/`vat_cents=0` on all lines (totals still rounded per line/discount rules), `vat_exempt: true`; otherwise `false`. Applies to new quotes and `draft` updates (recomputed from the current/updated client); old quotes/invoices untouched, invoices copy the source quotes' exemption.
+- Invoices expose `vat_exempt`; older rows read as `false` via `coalesce`.
+
+**Verification**: `./verify.sh` exits 0; app rebuilt and restarted via compose, `/health` 200; exercised credit-note lifecycle (partial/full/exceed/roles/tenancy/audit), reverse-charge creation/update/invoicing, plus stock/PDF/reminders/webhook regression paths.
