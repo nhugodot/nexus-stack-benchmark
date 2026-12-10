@@ -132,7 +132,7 @@ def diff_stats(ws: Path) -> tuple[int, int, int]:
 def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | None):
     env = dict(os.environ)
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
-        if args.harness != "muse":
+        if args.harness not in ("muse", "claudecode"):
             env.pop(k, None)  # the agent must not see real keys (the proxy holds them)
     if args.harness == "opencode":
         cfg = {
@@ -149,6 +149,14 @@ def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | 
         path.write_text(json.dumps(cfg, indent=2))
         env["OPENCODE_CONFIG"] = str(path)
         return ["opencode", "run", "--model", f"bench/{args.model}", prompt], env
+    if args.harness == "claudecode":
+        # billed to the Claude subscription: OAuth token only, never an API key (would switch billing to the API)
+        env.pop("ANTHROPIC_API_KEY", None); env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        if not env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            raise SystemExit("CLAUDE_CODE_OAUTH_TOKEN is required for the claudecode harness")
+        env["DISABLE_AUTOUPDATER"] = "1"
+        return ["claude", "-p", prompt, "--model", args.model, "--dangerously-skip-permissions", "--output-format", "json",
+                "--disallowedTools", "WebFetch", "WebSearch"], env
     if args.harness == "muse":
         env["META_API_KEY"] = os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY", "")
         return ["muse", "exec", "--yolo", "--model", args.model, "--max-model-steps", str(args.max_model_steps), prompt], env
@@ -212,7 +220,7 @@ def main() -> int:
     ap.add_argument("--steps", default="1-8", help="e.g. 1-8 or 1-3")
     ap.add_argument("--agent-user", default=os.environ.get("AGENT_USER", ""),
                     help="run the agent as this unix user (CI isolation: it cannot read tests/reference/other bundles); needs passwordless sudo")
-    ap.add_argument("--harness", default=os.environ.get("HARNESS", "opencode"), choices=["opencode", "muse", "custom"])
+    ap.add_argument("--harness", default=os.environ.get("HARNESS", "opencode"), choices=["opencode", "muse", "claudecode", "custom"])
     ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS))
     ap.add_argument("--model", default=os.environ.get("MODEL_NAME", "muse-spark-1.3-contributor"))
     ap.add_argument("--step-timeout", type=int, default=int(os.environ.get("STEP_TIMEOUT_MIN", "15")) * 60, help="seconds for the agent, per step")
@@ -255,7 +263,7 @@ def main() -> int:
 
     proxy = meter = None
     proxy_port = None
-    if not args.no_agent and args.harness != "muse":
+    if not args.no_agent and args.harness not in ("muse", "claudecode"):
         if not api_key:
             raise SystemExit("MODEL_API_KEY (or META_API_KEY / OPENROUTER_API_KEY) is required")
         proxy, meter, proxy_port = start_proxy(os.environ.get("UPSTREAM_BASE_URL", PROVIDERS[args.provider]), api_key)
@@ -291,7 +299,7 @@ def main() -> int:
                 cmd, env = agent_command(args, prompt, ws, work / "agent_cfg", proxy_port)
                 env["NEXUS_VERIFY_LOG"] = str(verify_log)
                 if args.agent_user and isinstance(cmd, list):
-                    keep = ("PATH", "LANG", "OPENCODE_CONFIG", "NEXUS_VERIFY_LOG", "META_API_KEY", "MODEL_API_KEY", "PROMPT", "MODEL_NAME")
+                    keep = ("PATH", "LANG", "OPENCODE_CONFIG", "NEXUS_VERIFY_LOG", "META_API_KEY", "MODEL_API_KEY", "PROMPT", "MODEL_NAME", "CLAUDE_CODE_OAUTH_TOKEN", "DISABLE_AUTOUPDATER")
                     envs = [f"{k}={v}" for k, v in env.items() if k in keep or k.startswith("OPENAI_")]
                     import pwd
                     envs += [f"HOME={pwd.getpwnam(args.agent_user).pw_dir}", f"USER={args.agent_user}", f"PWD={ws}", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"]
