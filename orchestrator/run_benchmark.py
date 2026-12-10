@@ -221,7 +221,7 @@ def main() -> int:
     ap.add_argument("--agent-user", default=os.environ.get("AGENT_USER", ""),
                     help="run the agent as this unix user (CI isolation: it cannot read tests/reference/other bundles); needs passwordless sudo")
     ap.add_argument("--harness", default=os.environ.get("HARNESS", "opencode"), choices=["opencode", "muse", "claudecode", "custom"])
-    ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS))
+    ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS) + ["claude-plan"])
     ap.add_argument("--model", default=os.environ.get("MODEL_NAME", "muse-spark-1.3-contributor"))
     ap.add_argument("--step-timeout", type=int, default=int(os.environ.get("STEP_TIMEOUT_MIN", "15")) * 60, help="seconds for the agent, per step")
     ap.add_argument("--max-model-steps", type=int, default=200, help="muse harness only")
