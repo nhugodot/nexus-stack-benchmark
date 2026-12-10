@@ -129,6 +129,36 @@ def diff_stats(ws: Path) -> tuple[int, int, int]:
     return files, add, dele
 
 
+JOB_START = time.time()
+JOB_BUDGET_S = 335 * 60  # GitHub-hosted jobs stop at 360 min; keep a margin for publishing logs
+
+
+def quota_wait_seconds(logfile: Path) -> float | None:
+    """If the agent was cut by the subscription usage limit (HTTP 429 'usage_limit_reached'), return how long
+    to wait for the limit to reset (None when the log shows no such cut). Steps cut this way say nothing about
+    the stack, so the orchestrator waits and resumes instead of recording a fake failure."""
+    try:
+        text = Path(logfile).read_text(errors="replace")
+    except OSError:
+        return None
+    if "usage_limit_reached" not in text:
+        return None
+    m = re.search(r"resets (?:(\w{3}) )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\((\w+)\)", text)
+    if m and m.group(5).upper() in ("UTC", "GMT"):
+        import datetime as dt
+        wd, hh, mm, ap = m.group(1), int(m.group(2)), int(m.group(3) or 0), m.group(4)
+        if ap == "pm" and hh < 12:
+            hh += 12
+        if ap == "am" and hh == 12:
+            hh = 0
+        now = dt.datetime.now(dt.timezone.utc)
+        t = now.replace(hour=hh % 24, minute=mm, second=0, microsecond=0)
+        while t <= now:
+            t += dt.timedelta(days=1)
+        return (t - now).total_seconds() + 150
+    return 3600.0  # unknown format or timezone: wait one hour, then retry
+
+
 def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | None):
     env = dict(os.environ)
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
@@ -307,11 +337,27 @@ def main() -> int:
                     verify_log.touch(); os.chmod(verify_log, 0o666)
                     subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
                     subprocess.run(["chmod", "-R", "a+rX", str(work / "agent_cfg")], check=False)
-                a0 = time.time()
-                agent_rc, agent_timeout = run(cmd, cwd=ws, env=env, timeout=args.step_timeout, logfile=results / f"step_{i:02d}_agent.log", shell=isinstance(cmd, str))
-                if args.agent_user:
-                    subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)  # let the orchestrator commit/build
-                rec["agent_seconds"] = round(time.time() - a0, 1)
+                active_s, waits = 0.0, []
+                for attempt in range(4):
+                    a0 = time.time()
+                    lf = results / (f"step_{i:02d}_agent.log" if attempt == 0 else f"step_{i:02d}_agent_retry{attempt}.log")
+                    agent_rc, agent_timeout = run(cmd, cwd=ws, env=env, timeout=args.step_timeout, logfile=lf, shell=isinstance(cmd, str))
+                    if args.agent_user:
+                        subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)  # let the orchestrator commit/build
+                    active_s += time.time() - a0
+                    wait_s = quota_wait_seconds(lf) if args.harness == "claudecode" else None
+                    if wait_s is None:
+                        break
+                    if attempt == 3 or (time.time() - JOB_START) + wait_s + args.step_timeout > JOB_BUDGET_S:
+                        rec["quota_blocked"] = True
+                        log("usage limit reached and no time left to wait: step is invalid (quota, not stack)")
+                        break
+                    log(f"usage limit reached; waiting {round(wait_s / 60)} min for the reset, then resuming step {i}")
+                    waits.append(round(wait_s))
+                    time.sleep(wait_s)
+                rec["agent_seconds"] = round(active_s, 1)
+                if waits:
+                    rec["quota_waits_s"] = waits
                 log(f"agent exit={agent_rc} timeout={agent_timeout} in {rec['agent_seconds']}s")
             rec["agent_exit_code"] = agent_rc
             rec["agent_timed_out"] = agent_timeout
@@ -366,6 +412,10 @@ def main() -> int:
             (results / "metrics.json").write_text(json.dumps(doc, indent=2))
             log(f"step {i}: passed={rec['step_passed']} ratio={rec['step_pass_ratio']} regressions={rec['regressions_count']} loc={rec['loc_total']}")
 
+            if rec.get("quota_blocked"):
+                log("stopping bundle: the subscription quota is exhausted (remaining steps would be invalid)")
+                doc["summary"]["stopped_by_quota_after_step"] = i
+                break
             consecutive_fail = 0 if rec["step_passed"] else consecutive_fail + 1
             if args.max_consecutive_failures and consecutive_fail >= args.max_consecutive_failures:
                 log(f"aborting bundle after {consecutive_fail} consecutive failed steps")
