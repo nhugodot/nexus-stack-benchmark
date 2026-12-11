@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spike: can a local Unison HTTP service run in a plain container? Logs only.
 mkdir -p /tmp/u && cd /tmp/u
-cp "$GITHUB_WORKSPACE"/spike/unison/server.u "$GITHUB_WORKSPACE"/spike/unison/build.md .
+cp "$GITHUB_WORKSPACE"/spike/unison/*.u "$GITHUB_WORKSPACE"/spike/unison/*.md .
 echo "== release assets"
 gh release view -R unisonweb/unison --json tagName,assets --jq '.tagName, (.assets[]|.name)' 2>&1 | head -30
 echo "== download"
@@ -10,6 +10,10 @@ mkdir -p ucm && tar xzf ucm-linux-x64.tar.gz -C ucm && ls -la ucm | head
 export PATH="$PWD/ucm:$PATH"
 ucm --version 2>&1 | head -3
 echo "== help"; ucm help 2>&1 | head -50
+echo "== transcript explore (API listing)"
+timeout 600 ucm transcript explore.md 2>&1 | tail -3
+echo "== explore.output.md"; cat explore.output.md 2>/dev/null | head -700
+echo "== transcript --help"; ucm transcript --help 2>&1 | head -30; ucm transcript.fork --help 2>&1 | head -15
 echo "== transcript build"
 timeout 600 ucm transcript build.md 2>&1 | tail -40; echo "exit=$?"
 echo "== build.output.md"; cat build.output.md 2>/dev/null | head -150
