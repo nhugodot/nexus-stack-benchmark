@@ -1,5 +1,5 @@
-FROM debian:bookworm-slim
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl nginx libgmp10 libtinfo6 zlib1g \
+FROM ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl nginx libgmp10 libtinfo6 zlib1g \
  && rm -rf /var/lib/apt/lists/*
 # UCM 2.0.2 (pinned). Layer 1: the codebase with the libraries installed (cached, rebuilt only if libs.md changes).
 RUN mkdir -p /opt/ucm && curl -fsSL "https://github.com/unisonweb/unison/releases/download/release%2F2.0.2/ucm-linux-x64.tar.gz" | tar xz -C /opt/ucm
