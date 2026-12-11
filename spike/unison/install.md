@@ -4,6 +4,5 @@ scratch/main> lib.install @unison/cloud
 scratch/main> lib.install @unison/json
 scratch/main> lib.install @unison/routes
 scratch/main> lib.install @unison/base
-scratch/main> lib.install @unison/url
 scratch/main> ls lib
 ```
