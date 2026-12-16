@@ -1,0 +1,65 @@
+name: smoke-equipped
+# Free, no model, no key: for each bundle that declares an equipped mode (bundles/<id>/equipped/TOOLING.md),
+# install the agent's local toolchain (setup.sh), start the developer services as the agent user (dev-start.sh),
+# check that every MCP server of equipped/mcp.json answers initialize + tools/list, then check that the
+# production build still passes verify.sh, boots and answers /health with the equipped overlay applied.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["bundles/*/equipped/**", "orchestrator/**", "tools/check_mcp.py", ".github/workflows/smoke-equipped.yml"]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      bundles: ${{ steps.p.outputs.bundles }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: echo "bundles=$(python3 -c "import json,glob,os;print(json.dumps(sorted(os.path.basename(os.path.dirname(os.path.dirname(f))) for f in glob.glob('bundles/*/equipped/TOOLING.md'))))")" >> "$GITHUB_OUTPUT"
+  equipped:
+    needs: plan
+    if: ${{ needs.plan.outputs.bundles != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        bundle: ${{ fromJson(needs.plan.outputs.bundles) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Agent user (as in the benchmark)
+        run: |
+          sudo useradd -m -s /bin/bash nexusagent
+          sudo usermod -aG docker nexusagent
+      - name: Prepare the equipped workspace
+        run: |
+          python3 -c "import sys;sys.path.insert(0,'orchestrator');import run_benchmark as rb;from pathlib import Path;rb.prepare_workspace(Path('bundles/${{ matrix.bundle }}'),Path('/tmp/ws'),'equipped')"
+          sudo chmod -R a+rwX /tmp/ws
+          mkdir -p /tmp/eq && cp bundles/${{ matrix.bundle }}/equipped/{dev-start.sh,dev-stop.sh,mcp.json} /tmp/eq/ 2>/dev/null || true
+          cp tools/check_mcp.py /tmp/eq/ && chmod -R a+rX /tmp/eq
+      - name: setup.sh (local toolchain, as root)
+        run: |
+          B=bundles/${{ matrix.bundle }}/equipped
+          if [ -f $B/setup.sh ]; then cd bundles/${{ matrix.bundle }} && sudo -n -E AGENT_USER=nexusagent bash equipped/setup.sh; fi
+      - name: dev-start.sh (as the agent user)
+        run: |
+          B=/tmp/eq
+          if [ -f $B/dev-start.sh ]; then cd /tmp/ws && sudo -n -u nexusagent env -i HOME=/home/nexusagent PATH="$PATH" LANG=C.UTF-8 bash $B/dev-start.sh; fi
+      - name: MCP servers answer (initialize + tools/list)
+        run: |
+          B=/tmp/eq
+          if [ -f $B/mcp.json ]; then cd /tmp/ws && timeout 300 sudo -n -u nexusagent env -i HOME=/home/nexusagent PATH="$PATH" LANG=C.UTF-8 python3 $B/check_mcp.py $B/mcp.json; fi
+      - name: Dev logs
+        if: always()
+        run: |
+          for f in /tmp/nexus-dev-*.log; do [ -f "$f" ] && { echo "== $f"; tail -60 "$f"; }; done; true
+      - name: Production build still passes verify.sh and boots
+        run: |
+          sudo pkill -KILL -u nexusagent || true
+          cd /tmp/ws && docker ps -aq | xargs -r docker rm -f
+          ./verify.sh
+          docker compose up -d --build
+          for i in $(seq 120); do curl -sf localhost:3000/health && exit 0; sleep 2; done
+          docker compose logs --tail 80; exit 1

@@ -33,7 +33,7 @@ DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark
 LOC_SKIP_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Gemfile.lock", "mix.lock", "go.sum",
                   "Cargo.lock", "gleam.lock", "manifest.toml", "bun.lockb", "deps.edn.lock", "poetry.lock", "uv.lock"}
 LOC_SKIP_DIRS = {"node_modules", "vendor", "deps", "_build", ".next", "priv/static", "specs", "target", "dist", "build", ".git"}
-LOC_SKIP_FILE_NAMES = {"AGENTS.md", "verify.sh", "Dockerfile", "docker-compose.yml", ".gitignore"}
+LOC_SKIP_FILE_NAMES = {"AGENTS.md", "verify.sh", "Dockerfile", "docker-compose.yml", "docker-compose.override.yml", ".mcp.json", ".gitignore"}
 
 PROMPT = """You are the sole developer of the project in the current directory (a B2B invoicing / mini-ERP SaaS).
 This is step {n} of an ongoing product: earlier steps already exist in the code and must keep working.
@@ -206,6 +206,24 @@ def claude_usage(logfiles: list[Path]) -> dict:
     return out
 
 
+def dev_hook(args, bundle_dir: Path, ws: Path, name: str, logfile: Path) -> None:
+    """Equipped mode: start (or stop) the developer services the MCP servers need, e.g. the app in dev mode with
+    Tidewave, an nREPL. Runs as the agent user, in the workspace, before (after) each agent session; must return
+    quickly (daemonize). Not timed as agent work."""
+    hook = Path(getattr(args, "equipped_dir", bundle_dir / "equipped")) / name
+    if args.tooling != "equipped" or not hook.exists():
+        return
+    cmd = ["bash", str(hook)]
+    if args.agent_user:
+        import pwd
+        home = pwd.getpwnam(args.agent_user).pw_dir
+        cmd = ["sudo", "-n", "-u", args.agent_user, "env", "-i", f"HOME={home}", f"PATH={os.environ.get('PATH', '')}",
+               "LANG=C.UTF-8", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*", *cmd]
+    with open(logfile, "a") as lf:
+        lf.write(f"--- {name}\n")
+    run(cmd, cwd=ws, timeout=900, logfile=logfile)
+
+
 def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | None):
     env = dict(os.environ)
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
@@ -331,12 +349,21 @@ def main() -> int:
     if args.tooling == "equipped":
         if not (bundle_dir / "equipped" / "TOOLING.md").exists():
             raise SystemExit(f"bundle {args.bundle_id} has no equipped/TOOLING.md: declare and freeze its tooling first")
-        if not args.mcp_config and (bundle_dir / "equipped" / "mcp.json").exists():
-            args.mcp_config = str(bundle_dir / "equipped" / "mcp.json")
+        # the agent user cannot read the repository (chmod 700 in CI): hooks and MCP config are copied where it can
+        eq_copy = Path(args.work_dir) / args.bundle_id / "agent_cfg" / "equipped"
+        shutil.rmtree(eq_copy, ignore_errors=True)
+        eq_copy.mkdir(parents=True)
+        for f in ("dev-start.sh", "dev-stop.sh", "mcp.json"):
+            if (bundle_dir / "equipped" / f).exists():
+                shutil.copy2(bundle_dir / "equipped" / f, eq_copy / f)
+        subprocess.run(["chmod", "-R", "a+rX", str(eq_copy.parent)], check=False)
+        args.equipped_dir = eq_copy
+        if not args.mcp_config and (eq_copy / "mcp.json").exists():
+            args.mcp_config = str(eq_copy / "mcp.json")
         setup = bundle_dir / "equipped" / "setup.sh"
         if setup.exists() and not args.no_agent:  # local toolchain for the agent (runs on the runner, before any step)
             (Path(args.results_dir) / args.bundle_id).mkdir(parents=True, exist_ok=True)
-            rc, _ = run(["bash", str(setup)], cwd=bundle_dir, timeout=1800, logfile=Path(args.results_dir) / args.bundle_id / "equipped_setup.log")
+            rc, _ = run((["sudo", "-n", "-E"] if args.agent_user else []) + ["bash", str(setup)], cwd=bundle_dir, timeout=1800, logfile=Path(args.results_dir) / args.bundle_id / "equipped_setup.log")
             if rc != 0:
                 raise SystemExit("equipped/setup.sh failed: see equipped_setup.log")
     step_files = {int(re.search(r"step_(\d+)", p.name).group(1)): p for p in (REPO / "specs" / "steps").glob("step_*.md")}
@@ -404,6 +431,7 @@ def main() -> int:
                     verify_log.touch(); os.chmod(verify_log, 0o666)
                     subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
                     subprocess.run(["chmod", "-R", "a+rX", str(work / "agent_cfg")], check=False)
+                dev_hook(args, bundle_dir, ws, "dev-start.sh", results / f"step_{i:02d}_devhooks.log")
                 active_s, waits, agent_logs = 0.0, [], []
                 for attempt in range(4):
                     a0 = time.time()
@@ -423,6 +451,9 @@ def main() -> int:
                     log(f"usage limit reached; waiting {round(wait_s / 60)} min for the reset, then resuming step {i}")
                     waits.append(round(wait_s))
                     time.sleep(wait_s)
+                dev_hook(args, bundle_dir, ws, "dev-stop.sh", results / f"step_{i:02d}_devhooks.log")
+                if args.agent_user:  # nothing the agent started (dev server, REPL, MCP server) may survive into the evaluation
+                    subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", args.agent_user], check=False)
                 rec["agent_seconds"] = round(active_s, 1)
                 if args.harness == "claudecode":
                     rec.update(claude_usage(agent_logs))
