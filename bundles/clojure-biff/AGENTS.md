@@ -13,7 +13,7 @@ Lis d'abord `specs/` (contrat + étapes atteintes). Le projet est le starter off
 - Tâches asynchrones (étape 7) : `biff.background`/`future`/file en base ; reprise après redémarrage à ta charge.
 
 ## Commandes
-- `./verify.sh` : résolution des dépendances (`deps.edn`) puis chargement de tous les espaces de noms (`require 'com.example.modules`) dans le build Docker. Code 0 = propre.
+- `./verify.sh` : résolution des dépendances (`deps.edn`), analyse statique clj-kondo de `src/` (un avertissement fait échouer le build), puis chargement de tous les espaces de noms (`require 'com.example.modules`) dans le build Docker. Code 0 = propre.
 - `docker compose up -d --build` puis `curl localhost:3000/health`.
 - Dépendances : modifier `deps.edn`.
 
