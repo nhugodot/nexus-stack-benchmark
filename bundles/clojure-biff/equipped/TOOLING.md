@@ -7,7 +7,7 @@ Référence : grille de comparaison des piles du dépôt Nexus, §8 (13 nov. 202
 |---|---|---|---|
 | Chaîne locale | Clojure CLI (installeur officiel), Java 21 du coureur | dernière CLI | https://github.com/clojure/brew-install |
 | Boucle vive | nREPL 1.7 + cider-nrepl (déjà dans `deps.edn`), appli de dev lancée par `dev-start.sh` | starter | |
-| MCP | clojure-mcp (bhauman), branché sur le nREPL :7888 | dernière étiquette | https://github.com/bhauman/clojure-mcp |
+| MCP | clojure-mcp (bhauman), profil `:repl` recommandé pour les agents en ligne de commande, branché sur le nREPL :7888 | v0.7.0 | https://github.com/bhauman/clojure-mcp |
 | Statique | clj-kondo (binaire), identique à `verify.sh` | 2026.12.07 | https://github.com/clj-kondo/clj-kondo |
 | Tests natifs | `clojure.test` depuis le REPL | | |
 | Base | SQLite de dev via le REPL (`execute`) | | |

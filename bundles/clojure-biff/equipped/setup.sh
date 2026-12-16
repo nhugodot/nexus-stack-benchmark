@@ -11,8 +11,11 @@ if ! command -v clj-kondo >/dev/null; then
 fi
 # Java 21 like the build image (clojure:temurin-21), if the runner has it
 if [ -n "${JAVA_HOME_21_X64:-}" ]; then ln -sf "$JAVA_HOME_21_X64/bin/java" /usr/local/bin/java; fi
-# clojure-mcp (bhauman) as a Clojure CLI tool, for root and the agent user (tools live in ~/.clojure)
+# clojure-mcp (bhauman), pinned tag, as a Clojure CLI tool for root and the agent user (tools live in ~/.clojure)
 for u in root ${AGENT_USER:-}; do
-  sudo -n -u "$u" -i bash -c 'cd && clojure -Ttools install-latest :lib io.github.bhauman/clojure-mcp :as mcp >/dev/null'
+  h=$(getent passwd "$u" | cut -d: -f6)
+  sudo -n -u "$u" env -i HOME="$h" PATH="/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+    bash -c 'cd "$HOME" && clojure -Ttools install io.github.bhauman/clojure-mcp "{:git/tag \"v0.7.0\"}" :as mcp' \
+    || { echo "clojure-mcp install failed for $u (HOME=$h)"; ls -ld "$h" "$h/.clojure" 2>&1; exit 1; }
 done
 java -version 2>&1 | head -1; clojure --version; clj-kondo --version
