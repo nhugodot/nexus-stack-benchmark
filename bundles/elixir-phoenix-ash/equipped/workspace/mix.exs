@@ -57,11 +57,11 @@ defmodule App.MixProject do
       {:ash_postgres, "~> 2.0"},
       {:ash_phoenix, "~> 2.0"},
       # equipped mode (bundles/elixir-phoenix-ash/equipped/TOOLING.md): AI developer tooling, dev/test only
-      {:tidewave, "~> 0.9", only: :dev},
-      {:ash_ai, "~> 1.5", only: :dev},
-      {:usage_rules, "~> 1.3", only: :dev},
-      {:igniter, "~> 0.6", only: [:dev, :test]},
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+      {:tidewave, "== 0.9.2", only: :dev},
+      {:ash_ai, "== 1.5.6", only: :dev},
+      {:usage_rules, "== 1.3.1", only: :dev},
+      {:igniter, "== 0.9.0", only: [:dev, :test]},
+      {:credo, "== 1.7.19", only: [:dev, :test], runtime: false}
     ]
   end
 

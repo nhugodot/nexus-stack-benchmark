@@ -1,6 +1,6 @@
 # Outillage déclaré : unison-cloud-local, mode équipé
 
-État : **PROPOSÉ, non figé** (16 déc. 2026, Claude). Se fige en séance Opus avec Nicolas, avant tout passage (règle du 3 déc.).
+État : **FIGÉ** le 16 déc. 2026 (séance Opus, accord de Nicolas du 16 déc., 23 h 53 Tokyo). Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`, contrôlées par le workflow `benchmark` avant tout passage équipé. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
 
 | Composante | Outil | Version | Source |
 |---|---|---|---|

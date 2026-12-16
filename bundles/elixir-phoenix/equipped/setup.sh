@@ -3,7 +3,7 @@
 # copied from the official Debian image of the same family as the build image (elixir:1.18), so that the agent's
 # mix, iex and dev server match what the Docker build compiles.
 set -euo pipefail
-IMAGE=elixir:1.18
+IMAGE=elixir:1.18.6
 if ! command -v mix >/dev/null; then
   tmp=$(mktemp -d)
   docker run --rm -v "$tmp:/out" "$IMAGE" sh -c 'cp -a /usr/local/lib/erlang /usr/local/lib/elixir /out/'

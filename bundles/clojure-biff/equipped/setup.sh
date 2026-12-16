@@ -2,7 +2,7 @@
 # equipped mode, run once on the runner as root before step 1: Clojure CLI, clj-kondo and clojure-mcp for the agent.
 set -euo pipefail
 if ! command -v clojure >/dev/null; then
-  curl -fsSL https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh -o /tmp/clj-install.sh
+  curl -fsSL https://github.com/clojure/brew-install/releases/download/1.12.8.1686/linux-install.sh -o /tmp/clj-install.sh
   bash /tmp/clj-install.sh >/dev/null
 fi
 if ! command -v clj-kondo >/dev/null; then

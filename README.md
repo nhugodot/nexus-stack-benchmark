@@ -68,7 +68,7 @@ Workflows : `smoke` (gratuit, sans clé : build + démarrage + `/health` de chaq
   `reports/2026-12-16-audit-banc-piles-ia-outillage.md`).
 - `--tooling equipped` : applique `bundles/<id>/equipped/` (déclaration figée `TOOLING.md`, superposition `workspace/` copiée sur le starter,
   ajout à `AGENTS.md`, `setup.sh` qui installe la chaîne d'outils locale pour l'agent, `mcp.json` passé à Claude Code par `--mcp-config
-  --strict-mcp-config`). Refusé pour un bundle sans `TOOLING.md`. Les journaux sont publiés sous `bench-<n>-<bundle>-equipped`.
+  --strict-mcp-config`). Refusé pour un bundle sans `TOOLING.md`, ou si un fichier d'une superposition diffère de `bundles/EQUIPPED.SHA256SUMS` ou n'y figure pas (gel du 16 déc. 2026 des six bundles équipés, versions épinglées). Les journaux sont publiés sous `bench-<n>-<bundle>-equipped`.
 - Harnais `claudecode` : sortie `stream-json` (chaque appel d'outil est gardé). Par étape, `cc_cost_equiv_usd` (valeur API équivalente
   rapportée par Claude Code ; un passage au forfait ne coûte rien en argent), `model_seconds` (temps passé dans les appels au modèle : le
   reste de `agent_seconds` est build, démarrage, attente), `num_turns`, `tool_calls` par nom et `mcp_tool_calls`.

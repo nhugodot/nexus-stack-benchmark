@@ -54,10 +54,10 @@ defmodule App.MixProject do
       {:dns_cluster, "~> 0.2.0"},
       {:bandit, "~> 1.5"},
       # equipped mode (bundles/elixir-phoenix/equipped/TOOLING.md): AI developer tooling, dev/test only
-      {:tidewave, "~> 0.9", only: :dev},
-      {:usage_rules, "~> 1.3", only: :dev},
-      {:igniter, "~> 0.6", only: [:dev, :test]},
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+      {:tidewave, "== 0.9.2", only: :dev},
+      {:usage_rules, "== 1.3.1", only: :dev},
+      {:igniter, "== 0.9.0", only: [:dev, :test]},
+      {:credo, "== 1.7.19", only: [:dev, :test], runtime: false}
     ]
   end
 

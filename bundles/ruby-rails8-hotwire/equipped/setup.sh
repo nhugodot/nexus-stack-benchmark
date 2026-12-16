@@ -3,8 +3,8 @@
 # Debian image of the same family as the build image (ruby:3.4), plus libpq for the pg gem. Gems go to the shared
 # gem home (made writable so that the agent can `bundle install` new gems).
 set -euo pipefail
-IMAGE=ruby:3.4
-if ! /usr/local/bin/ruby -v 2>/dev/null | grep -q '^ruby 3\.4'; then
+IMAGE=ruby:3.4.13
+if ! /usr/local/bin/ruby -v 2>/dev/null | grep -q "^ruby 3\.4\.13"; then
   tmp=$(mktemp -d)
   docker run --rm -v "$tmp:/out" "$IMAGE" sh -c 'cp -a /usr/local/bin /usr/local/lib /usr/local/include /out/ && cp -a /usr/local/bundle /out/bundle'
   cp -a "$tmp/lib/." /usr/local/lib/; cp -a "$tmp/include/." /usr/local/include/
