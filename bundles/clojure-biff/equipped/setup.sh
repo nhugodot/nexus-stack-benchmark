@@ -13,6 +13,6 @@ fi
 if [ -n "${JAVA_HOME_21_X64:-}" ]; then ln -sf "$JAVA_HOME_21_X64/bin/java" /usr/local/bin/java; fi
 # clojure-mcp (bhauman) as a Clojure CLI tool, for root and the agent user (tools live in ~/.clojure)
 for u in root ${AGENT_USER:-}; do
-  sudo -n -u "$u" -H bash -c 'cd && clojure -Ttools install-latest :lib io.github.bhauman/clojure-mcp :as mcp >/dev/null'
+  sudo -n -u "$u" -i bash -c 'cd && clojure -Ttools install-latest :lib io.github.bhauman/clojure-mcp :as mcp >/dev/null'
 done
 java -version 2>&1 | head -1; clojure --version; clj-kondo --version
