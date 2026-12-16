@@ -15,7 +15,7 @@ if [ -n "${JAVA_HOME_21_X64:-}" ]; then ln -sf "$JAVA_HOME_21_X64/bin/java" /usr
 for u in root ${AGENT_USER:-}; do
   h=$(getent passwd "$u" | cut -d: -f6)
   sudo -n -u "$u" env -i HOME="$h" PATH="/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
-    bash -c 'cd "$HOME" && clojure -Ttools install io.github.bhauman/clojure-mcp "{:git/tag \"v0.7.0\"}" :as mcp' \
+    bash -c 'cd "$HOME" && for i in 1 2 3 4; do clojure -Ttools install io.github.bhauman/clojure-mcp "{:git/tag \"v0.7.0\"}" :as mcp && exit 0; sleep $((i*20)); done; exit 1' \
     || { echo "clojure-mcp install failed for $u (HOME=$h)"; ls -ld "$h" "$h/.clojure" 2>&1; exit 1; }
 done
 java -version 2>&1 | head -1; clojure --version; clj-kondo --version
