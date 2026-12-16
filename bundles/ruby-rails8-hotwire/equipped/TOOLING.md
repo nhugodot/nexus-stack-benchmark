@@ -1,0 +1,16 @@
+# Outillage déclaré : ruby-rails8-hotwire, mode équipé (témoin classique)
+
+État : **PROPOSÉ, non figé** (16 déc. 2026, Claude). Se fige en séance Opus avec Nicolas, avant tout passage (règle du 3 déc.).
+
+| Composante | Outil | Version | Source |
+|---|---|---|---|
+| Chaîne locale | Ruby 3.4 copié de l'image `ruby:3.4` (Debian), Bundler, `bin/rails` | celle de l'image | `setup.sh` |
+| Boucle vive | Tidewave Rails (`project_eval`, `get_logs`), `bin/rails console` | dernière | https://github.com/tidewave-ai/tidewave_rails |
+| Documentation hors web | Tidewave `get_docs` | | |
+| Générateurs | `bin/rails generate` | | |
+| Statique | RuboCop omakase (inchangé dans `verify.sh`), Brakeman disponible | starter | |
+| Tests natifs | `bin/rails test` | | |
+| Base | Tidewave `execute_sql_query`, `bin/rails dbconsole` | | |
+| Consignes | `AGENTS.md` du banc + ajout `equipped/AGENTS.md` (sans indice métier) | | |
+
+Le critère de réussite (`verify.sh`, suite boîte noire sur l'appli de production :3000) est **identique** au mode nu.
