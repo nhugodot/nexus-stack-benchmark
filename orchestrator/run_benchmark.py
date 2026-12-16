@@ -76,7 +76,7 @@ def git(ws: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=ws, capture_output=True, text=True, check=False).stdout.strip()
 
 
-def prepare_workspace(bundle_dir: Path, ws: Path) -> None:
+def prepare_workspace(bundle_dir: Path, ws: Path, tooling: str = "bare") -> None:
     if ws.exists():
         shutil.rmtree(ws)
     ws.mkdir(parents=True)
@@ -86,6 +86,17 @@ def prepare_workspace(bundle_dir: Path, ws: Path) -> None:
     for name in ("Dockerfile", "docker-compose.yml", "verify.sh", "AGENTS.md"):
         if (bundle_dir / name).exists():
             shutil.copy2(bundle_dir / name, ws / name)
+    if tooling == "equipped":
+        # equipped overlay: what a good developer of the stack installs on day one (official AI rules, MCP config,
+        # linters, test scaffolding). Everything under equipped/workspace/ is copied over the starter, and
+        # equipped/AGENTS.md is appended to AGENTS.md. The list of tools is declared in equipped/TOOLING.md
+        # and frozen before the first run (grid §8 of the Nexus repository, decision of 13 Nov. 2026).
+        eq = bundle_dir / "equipped"
+        if (eq / "workspace").is_dir():
+            shutil.copytree(eq / "workspace", ws, dirs_exist_ok=True)
+        if (eq / "AGENTS.md").exists():
+            with open(ws / "AGENTS.md", "a") as f:
+                f.write("\n\n" + (eq / "AGENTS.md").read_text())
     (ws / "specs" / "steps").mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / "specs" / "CONTRACT.md", ws / "specs" / "CONTRACT.md")
     if not (ws / ".gitignore").exists():
@@ -159,6 +170,42 @@ def quota_wait_seconds(logfile: Path) -> float | None:
     return 3600.0  # unknown format or timezone: wait one hour, then retry
 
 
+def claude_usage(logfiles: list[Path]) -> dict:
+    """Read Claude Code's own accounting from stream-json (or json) agent logs: list-price equivalent cost, time spent
+    in model calls (the rest of agent_seconds is builds, boots and waits), turns and tool calls by name. Cumulative
+    values (cost, API time) are per session: take the last result of each log, then sum over retries."""
+    out = {"cc_cost_equiv_usd": 0.0, "model_seconds": 0.0, "num_turns": 0, "tool_calls": {}}
+    for lf in logfiles:
+        try:
+            lines = Path(lf).read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        last = None
+        for ln in lines:
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if ev.get("type") == "result":
+                last = ev
+            elif ev.get("type") == "assistant":
+                for c in (ev.get("message") or {}).get("content") or []:
+                    if isinstance(c, dict) and c.get("type") == "tool_use":
+                        n = c.get("name", "?")
+                        out["tool_calls"][n] = out["tool_calls"].get(n, 0) + 1
+        if last:
+            out["cc_cost_equiv_usd"] += float(last.get("total_cost_usd") or 0)
+            out["model_seconds"] += float(last.get("duration_api_ms") or 0) / 1000
+            out["num_turns"] += int(last.get("num_turns") or 0)
+    out["cc_cost_equiv_usd"] = round(out["cc_cost_equiv_usd"], 4)
+    out["model_seconds"] = round(out["model_seconds"], 1)
+    out["mcp_tool_calls"] = sum(v for k, v in out["tool_calls"].items() if k.startswith("mcp__"))
+    return out
+
+
 def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | None):
     env = dict(os.environ)
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
@@ -185,8 +232,12 @@ def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | 
         if not env.get("CLAUDE_CODE_OAUTH_TOKEN"):
             raise SystemExit("CLAUDE_CODE_OAUTH_TOKEN is required for the claudecode harness")
         env["DISABLE_AUTOUPDATER"] = "1"
-        return ["claude", "-p", prompt, "--model", args.model, "--dangerously-skip-permissions", "--output-format", "json",
-                "--disallowedTools", "WebFetch", "WebSearch"], env
+        # stream-json keeps every tool call (which tools, which MCP servers the agent really used), not only the final message
+        cmd = ["claude", "-p", prompt, "--model", args.model, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose",
+               "--disallowedTools", "WebFetch", "WebSearch"]
+        if args.mcp_config:
+            cmd += ["--mcp-config", str(args.mcp_config), "--strict-mcp-config"]
+        return cmd, env
     if args.harness == "muse":
         env["META_API_KEY"] = os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY", "")
         return ["muse", "exec", "--yolo", "--model", args.model, "--max-model-steps", str(args.max_model_steps), prompt], env
@@ -261,6 +312,10 @@ def main() -> int:
     ap.add_argument("--no-agent", action="store_true", help="plumbing test: skip the agent, only verify/boot/test")
     ap.add_argument("--app-cmd", help="plumbing test: run this command (in the repo root) as the app instead of docker compose")
     ap.add_argument("--keep", action="store_true", help="keep containers up at the end")
+    ap.add_argument("--tooling", default=os.environ.get("TOOLING", "bare"), choices=["bare", "equipped"],
+                    help="bare = starter + AGENTS.md + verify.sh only; equipped = bundles/<id>/equipped overlay (local toolchain, MCP, rules)")
+    ap.add_argument("--mcp-config", default=os.environ.get("MCP_CONFIG", ""),
+                    help="claudecode harness: MCP config file (default in equipped mode: bundles/<id>/equipped/mcp.json if present)")
     args = ap.parse_args()
     if args.agent_user:  # files created by the agent belong to another user: let git (run by us) accept them
         os.environ.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"})
@@ -273,6 +328,17 @@ def main() -> int:
     meta = json.loads((bundle_dir / "bundle.json").read_text())
     if meta.get("step_timeout_min") and not os.environ.get("STEP_TIMEOUT_MIN"):  # per-bundle budget (slow compilers)
         args.step_timeout = int(meta["step_timeout_min"]) * 60
+    if args.tooling == "equipped":
+        if not (bundle_dir / "equipped" / "TOOLING.md").exists():
+            raise SystemExit(f"bundle {args.bundle_id} has no equipped/TOOLING.md: declare and freeze its tooling first")
+        if not args.mcp_config and (bundle_dir / "equipped" / "mcp.json").exists():
+            args.mcp_config = str(bundle_dir / "equipped" / "mcp.json")
+        setup = bundle_dir / "equipped" / "setup.sh"
+        if setup.exists() and not args.no_agent:  # local toolchain for the agent (runs on the runner, before any step)
+            (Path(args.results_dir) / args.bundle_id).mkdir(parents=True, exist_ok=True)
+            rc, _ = run(["bash", str(setup)], cwd=bundle_dir, timeout=1800, logfile=Path(args.results_dir) / args.bundle_id / "equipped_setup.log")
+            if rc != 0:
+                raise SystemExit("equipped/setup.sh failed: see equipped_setup.log")
     step_files = {int(re.search(r"step_(\d+)", p.name).group(1)): p for p in (REPO / "specs" / "steps").glob("step_*.md")}
 
     work = Path(args.work_dir) / args.bundle_id
@@ -299,7 +365,7 @@ def main() -> int:
         proxy, meter, proxy_port = start_proxy(os.environ.get("UPSTREAM_BASE_URL", PROVIDERS[args.provider]), api_key)
         log(f"metering proxy on 127.0.0.1:{proxy_port} -> {os.environ.get('UPSTREAM_BASE_URL', PROVIDERS[args.provider])}")
 
-    prepare_workspace(bundle_dir, ws)
+    prepare_workspace(bundle_dir, ws, args.tooling)
     compose_env = dict(os.environ, COMPOSE_PROJECT_NAME=f"nexus_{re.sub(r'[^a-z0-9]', '', args.bundle_id.lower())}")
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY"):
         compose_env.pop(k, None)
@@ -307,7 +373,8 @@ def main() -> int:
     app_proc = None
 
     doc = {"bundle": args.bundle_id, "meta": meta, "config": {"harness": args.harness, "provider": args.provider, "model": args.model,
-           "step_timeout_s": args.step_timeout, "prices_per_mtok_in_cache_out": prices}, "steps": [], "summary": {}}
+           "step_timeout_s": args.step_timeout, "prices_per_mtok_in_cache_out": prices,
+           "tooling": args.tooling, "mcp_config": Path(args.mcp_config).name if args.mcp_config else None}, "steps": [], "summary": {}}
     prev_pass: set[str] = set()
     consecutive_fail = 0
     last_meter = meter.snapshot() if meter else {"requests": 0, "input": 0, "cached": 0, "output": 0, "unmetered": 0, "http_errors": 0}
@@ -337,10 +404,11 @@ def main() -> int:
                     verify_log.touch(); os.chmod(verify_log, 0o666)
                     subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)
                     subprocess.run(["chmod", "-R", "a+rX", str(work / "agent_cfg")], check=False)
-                active_s, waits = 0.0, []
+                active_s, waits, agent_logs = 0.0, [], []
                 for attempt in range(4):
                     a0 = time.time()
                     lf = results / (f"step_{i:02d}_agent.log" if attempt == 0 else f"step_{i:02d}_agent_retry{attempt}.log")
+                    agent_logs.append(lf)
                     agent_rc, agent_timeout = run(cmd, cwd=ws, env=env, timeout=args.step_timeout, logfile=lf, shell=isinstance(cmd, str))
                     if args.agent_user:
                         subprocess.run(["sudo", "-n", "chmod", "-R", "a+rwX", str(ws)], check=False)  # let the orchestrator commit/build
@@ -356,6 +424,8 @@ def main() -> int:
                     waits.append(round(wait_s))
                     time.sleep(wait_s)
                 rec["agent_seconds"] = round(active_s, 1)
+                if args.harness == "claudecode":
+                    rec.update(claude_usage(agent_logs))
                 if waits:
                     rec["quota_waits_s"] = waits
                 log(f"agent exit={agent_rc} timeout={agent_timeout} in {rec['agent_seconds']}s")
@@ -430,7 +500,16 @@ def main() -> int:
             survival += 1
         doc["summary"].update({"survival_steps": survival, "total_regressions": sum(s["regressions_count"] for s in doc["steps"]),
                                "total_cost_usd": round(sum(s.get("estimated_cost_usd") or 0 for s in doc["steps"]), 4),
-                               "final_loc": doc["steps"][-1]["loc_total"] if doc["steps"] else 0})
+                               "final_loc": doc["steps"][-1]["loc_total"] if doc["steps"] else 0,
+                               "agent_minutes": round(sum(s.get("agent_seconds") or 0 for s in doc["steps"]) / 60, 1)})
+        if args.harness == "claudecode":
+            tools: dict[str, int] = {}
+            for s in doc["steps"]:
+                for k, v in (s.get("tool_calls") or {}).items():
+                    tools[k] = tools.get(k, 0) + v
+            doc["summary"].update({"cc_cost_equiv_usd": round(sum(s.get("cc_cost_equiv_usd") or 0 for s in doc["steps"]), 3),
+                                   "model_minutes": round(sum(s.get("model_seconds") or 0 for s in doc["steps"]) / 60, 1),
+                                   "mcp_tool_calls": sum(s.get("mcp_tool_calls") or 0 for s in doc["steps"]), "tool_calls": tools})
         (results / "metrics.json").write_text(json.dumps(doc, indent=2))
         return 0
     finally:

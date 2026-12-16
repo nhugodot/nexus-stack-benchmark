@@ -13,7 +13,7 @@ Pour chaque bundle, l'orchestrateur (`orchestrator/run_benchmark.py`) rejoue 8 �
 
 1. il copie `specs/CONTRACT.md` et le prompt de l'étape `i` dans le workspace (un dépôt git par bundle) ;
 2. l'agent (un seul harnais, un seul modèle figé) implémente l'étape, avec 15 min maximum, en bouclant sur `./verify.sh`
-   (build + typecheck + lint strict) ;
+   (build + vérifications statiques de la pile, voir son `Dockerfile`) ;
 3. l'orchestrateur relance `./verify.sh`, reconstruit l'appli (`docker compose up -d --build`, la base persiste d'une étape à l'autre)
    et attend `GET /health` ;
 4. il exécute **toute la suite boîte noire des étapes 1 à i** (`tests/`, Playwright runner, assertions HTTP) ;
@@ -60,6 +60,18 @@ Contre-vérification des finalistes : relancez avec `wave=custom`, `custom_bundl
 Drizzle ; Makerkit est payant : même organisation SaaS, version libre). `ts-wasp-opensaas` est un squelette de vague 2 (voir son README).
 Workflows : `smoke` (gratuit, sans clé : build + démarrage + `/health` de chaque bundle, à chaque push), `probe` (1 bundle, étape 1, agent réel),
 `benchmark` (campagne). Les journaux des runs sont publiés sur la branche `results-log` (lisibles avec git, sans navigateur).
+
+## Mode « équipé » et mesures de Claude Code (ajout du 16 déc. 2026)
+
+- `--tooling bare` (défaut, toutes les mesures antérieures) : starter + `AGENTS.md` + `verify.sh`, sans chaîne d'outils locale, REPL ni MCP.
+  Ces résultats sont un **plancher** : leurs écarts de temps entre piles ne mesurent pas la pile (voir l'audit du dépôt Nexus,
+  `reports/2026-12-16-audit-banc-piles-ia-outillage.md`).
+- `--tooling equipped` : applique `bundles/<id>/equipped/` (déclaration figée `TOOLING.md`, superposition `workspace/` copiée sur le starter,
+  ajout à `AGENTS.md`, `setup.sh` qui installe la chaîne d'outils locale pour l'agent, `mcp.json` passé à Claude Code par `--mcp-config
+  --strict-mcp-config`). Refusé pour un bundle sans `TOOLING.md`. Les journaux sont publiés sous `bench-<n>-<bundle>-equipped`.
+- Harnais `claudecode` : sortie `stream-json` (chaque appel d'outil est gardé). Par étape, `cc_cost_equiv_usd` (valeur API équivalente
+  rapportée par Claude Code ; un passage au forfait ne coûte rien en argent), `model_seconds` (temps passé dans les appels au modèle : le
+  reste de `agent_seconds` est build, démarrage, attente), `num_turns`, `tool_calls` par nom et `mcp_tool_calls`.
 
 ## Harnais
 

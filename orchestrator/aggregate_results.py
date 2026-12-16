@@ -10,7 +10,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 COLS = ["bundle", "family", "wave", "step", "step_passed", "step_pass_ratio", "regressions_count", "verify_iterations", "llm_requests",
         "tokens_input", "tokens_cache_hit", "tokens_output", "estimated_cost_usd", "duration_seconds", "agent_seconds",
-        "loc_total", "files_changed", "lines_added", "lines_deleted", "app_healthy", "verify_passed", "agent_timed_out"]
+        "cc_cost_equiv_usd", "model_seconds", "num_turns", "mcp_tool_calls", "loc_total", "files_changed", "lines_added", "lines_deleted", "app_healthy", "verify_passed", "agent_timed_out"]
 
 
 def main() -> None:
@@ -34,8 +34,8 @@ def main() -> None:
     if docs:
         cfg = docs[0].get("config", {})
         lines += [f"Harness `{cfg.get('harness')}` · provider `{cfg.get('provider')}` · model `{cfg.get('model')}` · "
-                  f"{cfg.get('step_timeout_s', 0) // 60} min agent budget per step.", ""]
-    head = ["Bundle", "Survival"] + [f"S{i}" for i in range(1, n_steps + 1)] + ["Regress.", "Cost $", "LOC", "Verify runs"]
+                  f"tooling `{cfg.get('tooling', 'bare')}` · {cfg.get('step_timeout_s', 0) // 60} min agent budget per step.", ""]
+    head = ["Bundle", "Survival"] + [f"S{i}" for i in range(1, n_steps + 1)] + ["Regress.", "Cost $", "Equiv. $", "Agent min", "Model min", "MCP calls", "LOC", "Verify runs"]
     lines += ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] * len(head)) + "|"]
     for d in docs:
         cells = []
@@ -45,10 +45,14 @@ def main() -> None:
         sm = d.get("summary", {})
         verify_runs = sum(s.get("verify_iterations", 0) for s in d["steps"])
         lines.append("| " + " | ".join([f"`{d['bundle']}`", f"{sm.get('survival_steps', 0)}/{n_steps}"] + cells +
-                     [str(sm.get("total_regressions", 0)), f"{sm.get('total_cost_usd', 0):.2f}", str(sm.get("final_loc", 0)), str(verify_runs)]) + " |")
+                     [str(sm.get("total_regressions", 0)), f"{sm.get('total_cost_usd', 0):.2f}",
+                      f"{sm['cc_cost_equiv_usd']:.2f}" if "cc_cost_equiv_usd" in sm else "–", str(sm.get("agent_minutes", "–")),
+                      str(sm.get("model_minutes", "–")), str(sm.get("mcp_tool_calls", "–")), str(sm.get("final_loc", 0)), str(verify_runs)]) + " |")
     lines += ["", "## Notes", "",
               "- A bundle stops after 2 consecutive failed steps (configurable); later cells show `–`.",
               "- `Regress.` counts tests of earlier steps that passed before and failed later (migration tests included).",
+              "- `Equiv. $` = list-price equivalent reported by Claude Code (subscription runs cost no cash). `Model min` = time spent in model calls; "
+              "the rest of `Agent min` is builds, boots and waits, so agent time alone is not a measure of the stack.",
               "- Single run per bundle: treat small differences as noise; confirm finalists with repeated runs."]
     (rdir / "summary.md").write_text("\n".join(lines) + "\n")
     print((rdir / "summary.md").read_text())
