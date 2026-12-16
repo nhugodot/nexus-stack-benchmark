@@ -14,7 +14,7 @@ if ! command -v mix >/dev/null; then
 fi
 # Hex and Rebar for the agent user (MIX_HOME is per user) and for root
 for u in root ${AGENT_USER:-}; do
-  sudo -n -u "$u" -H bash -c 'mix local.hex --force --if-missing >/dev/null && mix local.rebar --force --if-missing >/dev/null'
+  sudo -n -u "$u" -H bash -c 'cd && mix local.hex --force --if-missing >/dev/null && mix local.rebar --force --if-missing >/dev/null'
 done
 apt-get install -y -qq inotify-tools >/dev/null 2>&1 || true   # file watcher for the dev server's code reloader (optional)
 elixir --version
