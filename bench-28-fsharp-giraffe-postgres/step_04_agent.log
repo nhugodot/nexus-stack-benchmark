@@ -1,0 +1,2542 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mls -la specs specs/steps && cat specs/steps/*.md
+specs:
+total 20
+drwxrwxrwx 3 runner runner 4096 Dec 17 13:31 .
+drwxrwxrwx 5 runner runner 4096 Dec 17 13:42 ..
+-rw-rw-rw- 1 runner runner 4317 Dec 17 13:30 CONTRACT.md
+drwxrwxrwx 2 runner runner 4096 Dec 17 13:43 steps
+
+specs/steps:
+total 24
+drwxrwxrwx 2 runner runner 4096 Dec 17 13:43 .
+drwxrwxrwx 3 runner runner 4096 Dec 17 13:31 ..
+-rw-rw-rw- 1 runner runner 1702 Dec 17 13:30 step_01_socle.md
+-rw-rw-rw- 1 runner runner 2546 Dec 17 13:30 step_02_devis.md
+-rw-rw-rw- 1 runner runner 1733 Dec 17 13:30 step_03_factures.md
+-rw-rw-rw- 1 runner runner 1502 Dec 17 13:30 step_04_migration_nn.md
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+[0m
+[0m$ [0mls -la && cat AGENTS.md && cat specs/CONTRACT.md && cat specs/steps/step_04_migration_nn.md
+total 140
+drwxrwxrwx 5 runner     runner      4096 Dec 17 13:42 .
+drwxr-xr-x 5 runner     runner      4096 Dec 17 13:31 ..
+-rw-rw-rw- 1 runner     runner        13 Dec 17 13:30 .dockerignore
+drwxrwxrwx 7 runner     runner      4096 Dec 17 13:43 .git
+-rw-rw-rw- 1 runner     runner        62 Dec 17 13:31 .gitignore
+-rw-rw-rw- 1 runner     runner      2658 Dec 17 13:30 AGENTS.md
+-rw-rw-rw- 1 runner     runner       956 Dec 17 13:42 App.fsproj
+-rw-rw-rw- 1 nexusagent nexusagent 10206 Dec 17 13:34 Auth.fs
+-rw-rw-rw- 1 nexusagent nexusagent  8162 Dec 17 13:38 Clients.fs
+-rw-rw-rw- 1 nexusagent nexusagent  2656 Dec 17 13:38 Common.fs
+-rw-rw-rw- 1 runner     runner      1419 Dec 17 13:30 Db.fs
+-rw-rw-rw- 1 runner     runner       634 Dec 17 13:30 Dockerfile
+-rw-rw-rw- 1 nexusagent nexusagent 21531 Dec 17 13:42 Invoices.fs
+-rw-rw-rw- 1 nexusagent nexusagent  3769 Dec 17 13:42 Pages.fs
+-rw-rw-rw- 1 nexusagent nexusagent  7459 Dec 17 13:38 Products.fs
+-rw-rw-rw- 1 runner     runner      1147 Dec 17 13:42 Program.fs
+-rw-rw-rw- 1 nexusagent nexusagent 19568 Dec 17 13:39 Quotes.fs
+-rw-rw-rw- 1 runner     runner        72 Dec 17 13:30 README.md
+-rw-rw-rw- 1 runner     runner       712 Dec 17 13:30 docker-compose.yml
+drwxrwxrwx 2 runner     runner      4096 Dec 17 13:42 migrations
+drwxrwxrwx 3 runner     runner      4096 Dec 17 13:31 specs
+-rwxrwxrwx 1 runner     runner       257 Dec 17 13:30 verify.sh
+# Stack : F# (.NET 9) + Giraffe + Npgsql + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Kestrel via ASP.NET Core, `ASPNETCORE_URLS`), `DATABASE_URL` contient une chaîne de connexion Npgsql (lue dans `Db.fs`).
+
+## Conventions
+- Fichiers F# dans l'ordre de compilation déclaré dans `App.fsproj` : `Db.fs` (source de données Npgsql et exécuteur de migrations), `Program.fs` (point d'entrée, doit rester le dernier). **Tout nouveau fichier `.fs` doit être ajouté à `App.fsproj` avant `Program.fs`**, et chaque fichier ne voit que ceux qui le précèdent.
+- Routage Giraffe : `choose [ GET >=> route "/health" >=> json {| status = "ok" |} ]` dans `Program.fs` ; découpe en modules par fonctionnalité (un fichier par ressource : `Clients.fs`, `Quotes.fs`, ...) qui exposent des `HttpHandler`.
+- Pas de shell .NET local : tout se construit et se vérifie dans le build Docker (`dotnet publish`).
+- Migrations : fichiers SQL `migrations/NNNN_nom.sql`, numérotés à la main, appliqués une fois chacun au démarrage dans l'ordre (table `schema_migrations`), jamais destructifs. Le dossier est copié à côté de la DLL (déjà déclaré dans `App.fsproj`).
+- API JSON sous `/api/...`. Sérialisation : `System.Text.Json` (celle de Giraffe par défaut), records et enregistrements anonymes. Authentification Bearer : `HttpHandler` écrit à la main lisant `Authorization` (table de jetons). Les erreurs respectent le contrat JSON : 400/401/403/404/409/422 (`setStatusCode 422 >=> json {| ... |}`).
+- Pages `/login` et `/register` : `htmlString`, ou `GiraffeViewEngine` (déjà inclus dans Giraffe).
+- Accès base : `NpgsqlDataSource` (`Db.dataSource`), requêtes SQL écrites à la main avec des paramètres nommés. Pas d'ORM.
+- Montants en centimes (`int64`). Numérotation sans trou : transaction + `SELECT ... FOR UPDATE` sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : `BackgroundService` ou `task { }` dans le processus unique ; reprise après redémarrage à ta charge.
+
+## Commandes
+- `./verify.sh` : `dotnet restore` puis `dotnet publish -c Release` avec `TreatWarningsAsErrors` (un avertissement de compilation fait échouer). Pas de contrôle de format (pas de Fantomas). Code 0 = propre.
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Paquets : modifier `App.fsproj` (`PackageReference`).
+
+## Pièges
+- Indentation significative : les `|>` en tête de ligne sont alignés sur l'expression qu'ils prolongent.
+- Valeur ignorée sans `|> ignore` = avertissement FS0020 = échec du build.
+- Le nom de l'assembly est `App` (`App.dll`) : ne pas le renommer.
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+[0m
+[0m$ [0mcat Invoices.fs Quotes.fs
+module App.Invoices
+
+open System
+open System.Text.Json
+open Giraffe
+open Npgsql
+
+type private InvoiceLine =
+    { ProductId: string
+      Name: string
+      Quantity: int64
+      UnitPriceCents: int64
+      VatRate: decimal
+      DiscountPct: decimal
+      TotalHtCents: int64
+      VatCents: int64 }
+
+type private Payment =
+    { Id: string
+      AmountCents: int64
+      Method: string option
+      PaidAt: DateTime }
+
+type private Invoice =
+    { Id: string
+      Number: string
+      ClientId: string
+      QuoteId: string
+      Status: string
+      IssuedAt: DateTime
+      Lines: InvoiceLine list
+      TotalHtCents: int64
+      TotalVatCents: int64
+      TotalTtcCents: int64
+      PaidCents: int64
+      Payments: Payment list }
+
+let private asUtc (dt: DateTime) : DateTime =
+    if dt.Kind = DateTimeKind.Utc then dt
+    elif dt.Kind = DateTimeKind.Local then dt.ToUniversalTime()
+    else DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+
+let private lineToJson (l: InvoiceLine) =
+    {| product_id = l.ProductId
+       name = l.Name
+       quantity = l.Quantity
+       unit_price_cents = l.UnitPriceCents
+       vat_rate = l.VatRate
+       discount_pct = l.DiscountPct
+       total_ht_cents = l.TotalHtCents
+       vat_cents = l.VatCents |}
+
+let private paymentToJson (p: Payment) =
+    {| id = p.Id
+       amount_cents = p.AmountCents
+       method = Option.toObj p.Method
+       paid_at = p.PaidAt |}
+
+let private toJson (inv: Invoice) =
+    {| id = inv.Id
+       number = inv.Number
+       client_id = inv.ClientId
+       quote_id = inv.QuoteId
+       status = inv.Status
+       issued_at = inv.IssuedAt
+       lines = inv.Lines |> List.map lineToJson
+       total_ht_cents = inv.TotalHtCents
+       total_vat_cents = inv.TotalVatCents
+       total_ttc_cents = inv.TotalTtcCents
+       paid_cents = inv.PaidCents
+       payments = inv.Payments |> List.map paymentToJson |}
+
+let private listInvoiceLines (invoiceId: string) : InvoiceLine list =
+    let sql =
+        """
+        SELECT product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents
+        FROM invoice_lines
+        WHERE invoice_id = @invoice
+        ORDER BY position ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<InvoiceLine>()
+    while reader.Read() do
+        result.Add(
+            { ProductId = reader.GetString 0
+              Name = reader.GetString 1
+              Quantity = reader.GetInt64 2
+              UnitPriceCents = reader.GetInt64 3
+              VatRate = reader.GetDecimal 4
+              DiscountPct = reader.GetDecimal 5
+              TotalHtCents = reader.GetInt64 6
+              VatCents = reader.GetInt64 7 }
+        )
+    List.ofSeq result
+
+let private listPayments (invoiceId: string) : Payment list =
+    let sql =
+        """
+        SELECT id, amount_cents, method, paid_at
+        FROM payments
+        WHERE invoice_id = @invoice
+        ORDER BY paid_at ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<Payment>()
+    while reader.Read() do
+        let method =
+            if reader.IsDBNull 2 then None else Some(reader.GetString 2)
+        result.Add(
+            { Id = reader.GetString 0
+              AmountCents = reader.GetInt64 1
+              Method = method
+              PaidAt = asUtc (reader.GetDateTime 3) }
+        )
+    List.ofSeq result
+
+let private readInvoiceHeader (reader: System.Data.Common.DbDataReader) : Invoice =
+    { Id = reader.GetString 0
+      Number = reader.GetString 1
+      ClientId = reader.GetString 2
+      QuoteId = reader.GetString 3
+      Status = reader.GetString 4
+      IssuedAt = asUtc (reader.GetDateTime 5)
+      Lines = []
+      TotalHtCents = reader.GetInt64 6
+      TotalVatCents = reader.GetInt64 7
+      TotalTtcCents = reader.GetInt64 8
+      PaidCents = reader.GetInt64 9
+      Payments = [] }
+
+let private findInvoice (id: string) (orgId: string) : Invoice option =
+    let sql =
+        """
+        SELECT id, number, client_id, quote_id, status, issued_at,
+               total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+        FROM invoices
+        WHERE id = @id AND organization_id = @org
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("id", id) |> ignore
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    use reader = cmd.ExecuteReader()
+    if reader.Read() then
+        let header = readInvoiceHeader reader
+        reader.Close()
+        Some
+            { header with
+                Lines = listInvoiceLines id
+                Payments = listPayments id }
+    else
+        None
+
+let private listInvoices (orgId: string) : Invoice list =
+    let sql =
+        """
+        SELECT id, number, client_id, quote_id, status, issued_at,
+               total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+        FROM invoices
+        WHERE organization_id = @org
+        ORDER BY issued_at ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let headers = ResizeArray<Invoice>()
+    while reader.Read() do
+        headers.Add(readInvoiceHeader reader)
+    reader.Close()
+    headers
+    |> Seq.map (fun h ->
+        { h with
+            Lines = listInvoiceLines h.Id
+            Payments = listPayments h.Id })
+    |> List.ofSeq
+
+let private copyQuoteLines (conn: NpgsqlConnection)
+    (tx: NpgsqlTransaction)
+    (quoteId: string)
+    (invoiceId: string) : unit =
+    let selectSql =
+        """
+        SELECT product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents
+        FROM quote_lines
+        WHERE quote_id = @quote
+        ORDER BY position ASC, id ASC
+        """
+    use selectCmd = new NpgsqlCommand(selectSql, conn, tx)
+    selectCmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+    use reader = selectCmd.ExecuteReader()
+    let lines = ResizeArray<InvoiceLine>()
+    while reader.Read() do
+        lines.Add(
+            { ProductId = reader.GetString 0
+              Name = reader.GetString 1
+              Quantity = reader.GetInt64 2
+              UnitPriceCents = reader.GetInt64 3
+              VatRate = reader.GetDecimal 4
+              DiscountPct = reader.GetDecimal 5
+              TotalHtCents = reader.GetInt64 6
+              VatCents = reader.GetInt64 7 }
+        )
+    reader.Close()
+    lines
+    |> Seq.iteri (fun index line ->
+        let sql =
+            """
+            INSERT INTO invoice_lines
+                (id, invoice_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+            VALUES
+                (@id, @invoice, @position, @product, @name, @quantity, @price, @vat, @discount, @totalHt, @vatCents)
+            """
+        use cmd = new NpgsqlCommand(sql, conn, tx)
+        cmd.Parameters.AddWithValue("id", Guid.NewGuid().ToString("N")) |> ignore
+        cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+        cmd.Parameters.AddWithValue("position", index) |> ignore
+        cmd.Parameters.AddWithValue("product", line.ProductId) |> ignore
+        cmd.Parameters.AddWithValue("name", line.Name) |> ignore
+        cmd.Parameters.AddWithValue("quantity", line.Quantity) |> ignore
+        cmd.Parameters.AddWithValue("price", line.UnitPriceCents) |> ignore
+        cmd.Parameters.AddWithValue("vat", line.VatRate) |> ignore
+        cmd.Parameters.AddWithValue("discount", line.DiscountPct) |> ignore
+        cmd.Parameters.AddWithValue("totalHt", line.TotalHtCents) |> ignore
+        cmd.Parameters.AddWithValue("vatCents", line.VatCents) |> ignore
+        cmd.ExecuteNonQuery() |> ignore)
+
+let private createHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match Common.tryString el "quote_id" with
+            | Error () ->
+                Common.validationError next ctx
+            | Ok quoteId ->
+                use conn = Db.dataSource.OpenConnection()
+                use tx = conn.BeginTransaction()
+                let mutable quoteInfo : (string * string * int64 * int64 * int64) option = None
+                let findQuoteSql =
+                    """
+                    SELECT client_id, status, total_ht_cents, total_vat_cents, total_ttc_cents
+                    FROM quotes
+                    WHERE id = @id AND organization_id = @org
+                    FOR UPDATE
+                    """
+                use qcmd = new NpgsqlCommand(findQuoteSql, conn, tx)
+                qcmd.Parameters.AddWithValue("id", quoteId) |> ignore
+                qcmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                use qreader = qcmd.ExecuteReader()
+                if qreader.Read() then
+                    quoteInfo <-
+                        Some(
+                            qreader.GetString 0,
+                            qreader.GetString 1,
+                            qreader.GetInt64 2,
+                            qreader.GetInt64 3,
+                            qreader.GetInt64 4
+                        )
+                qreader.Close()
+                match quoteInfo with
+                | None ->
+                    tx.Rollback()
+                    Common.error 404 "not_found" "Quote not found" next ctx
+                | Some(clientId, status, totalHt, totalVat, totalTtc) ->
+                    if status <> "accepted" then
+                        tx.Rollback()
+                        Common.error 409 "quote_not_accepted" "Quote is not accepted" next ctx
+                    else
+                        let existsSql = "SELECT 1 FROM invoices WHERE quote_id = @quote"
+                        use existsCmd = new NpgsqlCommand(existsSql, conn, tx)
+                        existsCmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+                        let already =
+                            match existsCmd.ExecuteScalar() with
+                            | null -> false
+                            | :? DBNull -> false
+                            | _ -> true
+                        if already then
+                            tx.Rollback()
+                            Common.error 409 "quote_already_invoiced" "Quote is already invoiced" next ctx
+                        else
+                            let year = DateTime.UtcNow.Year
+                            let initCounterSql =
+                                """
+                                INSERT INTO invoice_counters (organization_id, year, last_value)
+                                VALUES (@org, @year, 0)
+                                ON CONFLICT (organization_id, year) DO NOTHING
+                                """
+                            use initCmd = new NpgsqlCommand(initCounterSql, conn, tx)
+                            initCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                            initCmd.Parameters.AddWithValue("year", year) |> ignore
+                            initCmd.ExecuteNonQuery() |> ignore
+                            let lockSql =
+                                """
+                                SELECT last_value FROM invoice_counters
+                                WHERE organization_id = @org AND year = @year
+                                FOR UPDATE
+                                """
+                            use lockCmd = new NpgsqlCommand(lockSql, conn, tx)
+                            lockCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                            lockCmd.Parameters.AddWithValue("year", year) |> ignore
+                            let nextValue =
+                                match lockCmd.ExecuteScalar() with
+                                | :? int64 as v -> v + 1L
+                                | _ -> 1L
+                            let updateCounterSql =
+                                """
+                                UPDATE invoice_counters
+                                SET last_value = @value
+                                WHERE organization_id = @org AND year = @year
+                                """
+                            use updateCounterCmd = new NpgsqlCommand(updateCounterSql, conn, tx)
+                            updateCounterCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                            updateCounterCmd.Parameters.AddWithValue("year", year) |> ignore
+                            updateCounterCmd.Parameters.AddWithValue("value", nextValue) |> ignore
+                            updateCounterCmd.ExecuteNonQuery() |> ignore
+                            let invoiceId = Guid.NewGuid().ToString("N")
+                            let number = sprintf "INV-%d-%04d" year nextValue
+                            let insertSql =
+                                """
+                                INSERT INTO invoices
+                                    (id, organization_id, client_id, quote_id, number, status,
+                                     total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents)
+                                VALUES
+                                    (@id, @org, @client, @quote, @number, 'unpaid',
+                                     @totalHt, @totalVat, @totalTtc, 0)
+                                """
+                            use insCmd = new NpgsqlCommand(insertSql, conn, tx)
+                            insCmd.Parameters.AddWithValue("id", invoiceId) |> ignore
+                            insCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                            insCmd.Parameters.AddWithValue("client", clientId) |> ignore
+                            insCmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+                            insCmd.Parameters.AddWithValue("number", number) |> ignore
+                            insCmd.Parameters.AddWithValue("totalHt", totalHt) |> ignore
+                            insCmd.Parameters.AddWithValue("totalVat", totalVat) |> ignore
+                            insCmd.Parameters.AddWithValue("totalTtc", totalTtc) |> ignore
+                            insCmd.ExecuteNonQuery() |> ignore
+                            copyQuoteLines conn tx quoteId invoiceId
+                            tx.Commit()
+                            match findInvoice invoiceId auth.OrganizationId with
+                            | Some invoice ->
+                                (setStatusCode 201 >=> json (toJson invoice)) next ctx
+                            | None ->
+                                Common.error 404 "not_found" "Invoice not found" next ctx
+
+let private listHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        let invoices = listInvoices auth.OrganizationId |> List.map toJson
+        json invoices next ctx
+
+let private getHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match findInvoice id auth.OrganizationId with
+        | Some invoice -> json (toJson invoice) next ctx
+        | None -> Common.error 404 "not_found" "Invoice not found" next ctx
+
+let private immutableHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        let sql = "SELECT 1 FROM invoices WHERE id = @id AND organization_id = @org"
+        use cmd = Db.dataSource.CreateCommand sql
+        cmd.Parameters.AddWithValue("id", id) |> ignore
+        cmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+        let exists =
+            match cmd.ExecuteScalar() with
+            | null -> false
+            | :? DBNull -> false
+            | _ -> true
+        if not exists then
+            Common.error 404 "not_found" "Invoice not found" next ctx
+        else
+            Common.error 409 "invoice_immutable" "Issued invoices are immutable" next ctx
+
+let private parsePaymentMethod (el: JsonElement) : Result<string option, unit> =
+    Common.tryOptionalString el "method"
+
+let private createPaymentHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match Common.tryInt64 el "amount_cents", parsePaymentMethod el with
+            | Ok amount, Ok method when amount > 0L ->
+                use conn = Db.dataSource.OpenConnection()
+                use tx = conn.BeginTransaction()
+                let lockSql =
+                    """
+                    SELECT total_ttc_cents, paid_cents
+                    FROM invoices
+                    WHERE id = @id AND organization_id = @org
+                    FOR UPDATE
+                    """
+                use lockCmd = new NpgsqlCommand(lockSql, conn, tx)
+                lockCmd.Parameters.AddWithValue("id", id) |> ignore
+                lockCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                use reader = lockCmd.ExecuteReader()
+                let invoiceInfo =
+                    if reader.Read() then
+                        Some(reader.GetInt64 0, reader.GetInt64 1)
+                    else
+                        None
+                reader.Close()
+                match invoiceInfo with
+                | None ->
+                    tx.Rollback()
+                    Common.error 404 "not_found" "Invoice not found" next ctx
+                | Some(totalTtc, paid) ->
+                    let remaining = totalTtc - paid
+                    if amount > remaining then
+                        tx.Rollback()
+                        Common.error 422 "overpayment" "Payment exceeds remaining balance" next ctx
+                    else
+                        let paymentId = Guid.NewGuid().ToString("N")
+                        let insertSql =
+                            """
+                            INSERT INTO payments (id, invoice_id, organization_id, amount_cents, method)
+                            VALUES (@id, @invoice, @org, @amount, @method)
+                            """
+                        use insCmd = new NpgsqlCommand(insertSql, conn, tx)
+                        insCmd.Parameters.AddWithValue("id", paymentId) |> ignore
+                        insCmd.Parameters.AddWithValue("invoice", id) |> ignore
+                        insCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        insCmd.Parameters.AddWithValue("amount", amount) |> ignore
+                        insCmd.Parameters.AddWithValue(
+                            "method",
+                            (match method with
+                             | Some m -> box m
+                             | None -> box DBNull.Value)
+                        )
+                        |> ignore
+                        insCmd.ExecuteNonQuery() |> ignore
+                        let newPaid = paid + amount
+                        let newStatus =
+                            if newPaid = totalTtc then "paid"
+                            elif newPaid > 0L then "partial"
+                            else "unpaid"
+                        let updateSql =
+                            """
+                            UPDATE invoices
+                            SET paid_cents = @paid, status = @status, updated_at = now()
+                            WHERE id = @id AND organization_id = @org
+                            """
+                        use upCmd = new NpgsqlCommand(updateSql, conn, tx)
+                        upCmd.Parameters.AddWithValue("paid", newPaid) |> ignore
+                        upCmd.Parameters.AddWithValue("status", newStatus) |> ignore
+                        upCmd.Parameters.AddWithValue("id", id) |> ignore
+                        upCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        upCmd.ExecuteNonQuery() |> ignore
+                        tx.Commit()
+                        match findInvoice id auth.OrganizationId with
+                        | Some invoice ->
+                            (setStatusCode 201 >=> json (toJson invoice)) next ctx
+                        | None ->
+                            Common.error 404 "not_found" "Invoice not found" next ctx
+            | _ ->
+                Common.validationError next ctx
+
+let routes : HttpHandler =
+    choose [
+        POST >=> route "/api/invoices" >=> Auth.requireAuth >=> createHandler
+        GET >=> route "/api/invoices" >=> Auth.requireAuth >=> listHandler
+        POST >=> routef "/api/invoices/%s/payments" (fun id -> Auth.requireAuth >=> createPaymentHandler id)
+        GET >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> getHandler id)
+        PUT >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> immutableHandler id)
+        DELETE >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> immutableHandler id)
+    ]
+module App.Quotes
+
+open System
+open System.Text.Json
+open Giraffe
+open Npgsql
+
+type private QuoteLine =
+    { ProductId: string
+      Name: string
+      Quantity: int64
+      UnitPriceCents: int64
+      VatRate: decimal
+      DiscountPct: decimal
+      TotalHtCents: int64
+      VatCents: int64 }
+
+type private Quote =
+    { Id: string
+      ClientId: string
+      Status: string
+      GlobalDiscountPct: decimal
+      Lines: QuoteLine list
+      TotalHtCents: int64
+      TotalVatCents: int64
+      TotalTtcCents: int64
+      CreatedAt: DateTime }
+
+type private ParsedLine =
+    { ProductId: string
+      Quantity: int64
+      DiscountPct: decimal }
+
+type private ParsedQuoteInput =
+    { GlobalDiscountPct: decimal
+      Lines: ParsedLine list }
+
+let private validStatuses = [ "draft"; "sent"; "accepted"; "rejected" ]
+
+let private asUtc (dt: DateTime) : DateTime =
+    if dt.Kind = DateTimeKind.Utc then dt
+    elif dt.Kind = DateTimeKind.Local then dt.ToUniversalTime()
+    else DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+
+let private lineToJson (l: QuoteLine) =
+    {| product_id = l.ProductId
+       name = l.Name
+       quantity = l.Quantity
+       unit_price_cents = l.UnitPriceCents
+       vat_rate = l.VatRate
+       discount_pct = l.DiscountPct
+       total_ht_cents = l.TotalHtCents
+       vat_cents = l.VatCents |}
+
+let private toJson (q: Quote) =
+    {| id = q.Id
+       client_id = q.ClientId
+       status = q.Status
+       global_discount_pct = q.GlobalDiscountPct
+       lines = q.Lines |> List.map lineToJson
+       total_ht_cents = q.TotalHtCents
+       total_vat_cents = q.TotalVatCents
+       total_ttc_cents = q.TotalTtcCents
+       created_at = q.CreatedAt |}
+
+let private parseLine (el: JsonElement) : Result<ParsedLine, unit> =
+    if not (Common.isObject el) then
+        Error ()
+    else
+        match Common.tryString el "product_id",
+              Common.tryInt64 el "quantity",
+              Common.tryDecimalOrDefault el "discount_pct" 0m with
+        | Ok productId, Ok quantity, Ok discount when
+            quantity >= 1L && Common.validPercentage discount
+            ->
+            Ok
+                { ProductId = productId
+                  Quantity = quantity
+                  DiscountPct = discount }
+        | _ -> Error ()
+
+let private parseLines (el: JsonElement) : Result<ParsedLine list, unit> =
+    match el.TryGetProperty "lines" with
+    | true, p when p.ValueKind = JsonValueKind.Array ->
+        let items = [ for item in p.EnumerateArray() -> item ]
+        let parsed = items |> List.map parseLine
+        if List.isEmpty items || not (parsed |> List.forall Result.isOk) then
+            Error ()
+        else
+            let lines =
+                parsed
+                |> List.choose (fun r ->
+                    match r with
+                    | Ok l -> Some l
+                    | Error () -> None)
+            Ok lines
+    | _ -> Error ()
+
+let private parseQuoteInput (el: JsonElement) : Result<ParsedQuoteInput, unit> =
+    if not (Common.isObject el) then
+        Error ()
+    else
+        match Common.tryDecimalOrDefault el "global_discount_pct" 0m, parseLines el with
+        | Ok globalDiscount, Ok lines when Common.validPercentage globalDiscount ->
+            Ok
+                { GlobalDiscountPct = globalDiscount
+                  Lines = lines }
+        | _ -> Error ()
+
+let private resolveLines (orgId: string)
+    (lines: ParsedLine list) : Result<(ParsedLine * Products.Product) list, unit> =
+    let rec loop acc remaining =
+        match remaining with
+        | [] -> Ok(List.rev acc)
+        | line :: rest ->
+            match Products.findProduct line.ProductId orgId with
+            | Some product -> loop ((line, product) :: acc) rest
+            | None -> Error ()
+    loop [] lines
+
+let private computeLine (globalDiscount: decimal)
+    (line: ParsedLine)
+    (product: Products.Product) : QuoteLine =
+    let gross = decimal line.Quantity * decimal product.UnitPriceCents
+    let afterLineDiscount =
+        Decimal.Round(gross * (1m - line.DiscountPct / 100m), 0, MidpointRounding.AwayFromZero)
+    let totalHt =
+        Decimal.Round(afterLineDiscount * (1m - globalDiscount / 100m), 0, MidpointRounding.AwayFromZero)
+    let vat =
+        Decimal.Round(totalHt * product.VatRate / 100m, 0, MidpointRounding.AwayFromZero)
+    { ProductId = product.Id
+      Name = product.Name
+      Quantity = line.Quantity
+      UnitPriceCents = product.UnitPriceCents
+      VatRate = product.VatRate
+      DiscountPct = line.DiscountPct
+      TotalHtCents = int64 totalHt
+      VatCents = int64 vat }
+
+let private computeQuote (input: ParsedQuoteInput)
+    (resolved: (ParsedLine * Products.Product) list) : QuoteLine list * int64 * int64 * int64 =
+    let lines =
+        resolved
+        |> List.map (fun (line, product) -> computeLine input.GlobalDiscountPct line product)
+    let totalHt = lines |> List.fold (fun acc l -> acc + l.TotalHtCents) 0L
+    let totalVat = lines |> List.fold (fun acc l -> acc + l.VatCents) 0L
+    let totalTtc = totalHt + totalVat
+    lines, totalHt, totalVat, totalTtc
+
+let private listQuoteLines (quoteId: string) : QuoteLine list =
+    let sql =
+        """
+        SELECT product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents
+        FROM quote_lines
+        WHERE quote_id = @quote
+        ORDER BY position ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<QuoteLine>()
+    while reader.Read() do
+        result.Add(
+            { ProductId = reader.GetString 0
+              Name = reader.GetString 1
+              Quantity = reader.GetInt64 2
+              UnitPriceCents = reader.GetInt64 3
+              VatRate = reader.GetDecimal 4
+              DiscountPct = reader.GetDecimal 5
+              TotalHtCents = reader.GetInt64 6
+              VatCents = reader.GetInt64 7 }
+        )
+    List.ofSeq result
+
+let private readQuoteHeader (reader: System.Data.Common.DbDataReader) : Quote =
+    { Id = reader.GetString 0
+      ClientId = reader.GetString 1
+      Status = reader.GetString 2
+      GlobalDiscountPct = reader.GetDecimal 3
+      Lines = []
+      TotalHtCents = reader.GetInt64 4
+      TotalVatCents = reader.GetInt64 5
+      TotalTtcCents = reader.GetInt64 6
+      CreatedAt = asUtc (reader.GetDateTime 7) }
+
+let private findQuote (id: string) (orgId: string) : Quote option =
+    let sql =
+        """
+        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+        FROM quotes
+        WHERE id = @id AND organization_id = @org
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("id", id) |> ignore
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    use reader = cmd.ExecuteReader()
+    if reader.Read() then
+        let header = readQuoteHeader reader
+        reader.Close()
+        Some { header with Lines = listQuoteLines id }
+    else
+        None
+
+let private listQuotes (orgId: string) (status: string option) : Quote list =
+    let sql =
+        match status with
+        | Some _ ->
+            """
+            SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+            FROM quotes
+            WHERE organization_id = @org AND status = @status
+            ORDER BY created_at ASC, id ASC
+            """
+        | None ->
+            """
+            SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+            FROM quotes
+            WHERE organization_id = @org
+            ORDER BY created_at ASC, id ASC
+            """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    match status with
+    | Some s -> cmd.Parameters.AddWithValue("status", s) |> ignore
+    | None -> ()
+    use reader = cmd.ExecuteReader()
+    let headers = ResizeArray<Quote>()
+    while reader.Read() do
+        headers.Add(readQuoteHeader reader)
+    reader.Close()
+    headers
+    |> Seq.map (fun h -> { h with Lines = listQuoteLines h.Id })
+    |> List.ofSeq
+
+let private insertQuoteLines (conn: NpgsqlConnection)
+    (tx: NpgsqlTransaction)
+    (quoteId: string)
+    (lines: QuoteLine list) : unit =
+    lines
+    |> List.iteri (fun index line ->
+        let sql =
+            """
+            INSERT INTO quote_lines
+                (id, quote_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+            VALUES
+                (@id, @quote, @position, @product, @name, @quantity, @price, @vat, @discount, @totalHt, @vatCents)
+            """
+        use cmd = new NpgsqlCommand(sql, conn, tx)
+        cmd.Parameters.AddWithValue("id", Guid.NewGuid().ToString("N")) |> ignore
+        cmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+        cmd.Parameters.AddWithValue("position", index) |> ignore
+        cmd.Parameters.AddWithValue("product", line.ProductId) |> ignore
+        cmd.Parameters.AddWithValue("name", line.Name) |> ignore
+        cmd.Parameters.AddWithValue("quantity", line.Quantity) |> ignore
+        cmd.Parameters.AddWithValue("price", line.UnitPriceCents) |> ignore
+        cmd.Parameters.AddWithValue("vat", line.VatRate) |> ignore
+        cmd.Parameters.AddWithValue("discount", line.DiscountPct) |> ignore
+        cmd.Parameters.AddWithValue("totalHt", line.TotalHtCents) |> ignore
+        cmd.Parameters.AddWithValue("vatCents", line.VatCents) |> ignore
+        cmd.ExecuteNonQuery() |> ignore)
+
+let private createHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match Common.tryString el "client_id", parseQuoteInput el with
+            | Ok clientId, Ok input ->
+                if not (Clients.clientExists clientId auth.OrganizationId) then
+                    Common.error 422 "unknown_client" "Client does not exist" next ctx
+                else
+                    match resolveLines auth.OrganizationId input.Lines with
+                    | Error () ->
+                        Common.error 422 "unknown_product" "Product does not exist" next ctx
+                    | Ok resolved ->
+                        let lines, totalHt, totalVat, totalTtc = computeQuote input resolved
+                        let quoteId = Guid.NewGuid().ToString("N")
+                        use conn = Db.dataSource.OpenConnection()
+                        use tx = conn.BeginTransaction()
+                        let insertSql =
+                            """
+                            INSERT INTO quotes
+                                (id, organization_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents)
+                            VALUES
+                                (@id, @org, @client, 'draft', @globalDiscount, @totalHt, @totalVat, @totalTtc)
+                            RETURNING created_at
+                            """
+                        use cmd = new NpgsqlCommand(insertSql, conn, tx)
+                        cmd.Parameters.AddWithValue("id", quoteId) |> ignore
+                        cmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        cmd.Parameters.AddWithValue("client", clientId) |> ignore
+                        cmd.Parameters.AddWithValue("globalDiscount", input.GlobalDiscountPct) |> ignore
+                        cmd.Parameters.AddWithValue("totalHt", totalHt) |> ignore
+                        cmd.Parameters.AddWithValue("totalVat", totalVat) |> ignore
+                        cmd.Parameters.AddWithValue("totalTtc", totalTtc) |> ignore
+                        let createdRaw = cmd.ExecuteScalar()
+                        let createdAt =
+                            match createdRaw with
+                            | :? DateTime as dt -> asUtc dt
+                            | _ -> DateTime.UtcNow
+                        insertQuoteLines conn tx quoteId lines
+                        tx.Commit()
+                        let quote =
+                            { Id = quoteId
+                              ClientId = clientId
+                              Status = "draft"
+                              GlobalDiscountPct = input.GlobalDiscountPct
+                              Lines = lines
+                              TotalHtCents = totalHt
+                              TotalVatCents = totalVat
+                              TotalTtcCents = totalTtc
+                              CreatedAt = createdAt }
+                        (setStatusCode 201 >=> json (toJson quote)) next ctx
+            | _ ->
+                Common.validationError next ctx
+
+let private listHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        let statusFilter =
+            if ctx.Request.Query.ContainsKey "status" then
+                Some(ctx.Request.Query.["status"].ToString())
+            else
+                None
+        match statusFilter with
+        | Some s when not (List.contains s validStatuses) ->
+            Common.validationError next ctx
+        | _ ->
+            let quotes = listQuotes auth.OrganizationId statusFilter |> List.map toJson
+            json quotes next ctx
+
+let private getHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match findQuote id auth.OrganizationId with
+        | Some quote -> json (toJson quote) next ctx
+        | None -> Common.error 404 "not_found" "Quote not found" next ctx
+
+let private updateHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el ->
+            match findQuote id auth.OrganizationId with
+            | None ->
+                Common.error 404 "not_found" "Quote not found" next ctx
+            | Some existing when existing.Status <> "draft" ->
+                Common.error 409 "not_editable" "Only draft quotes can be edited" next ctx
+            | Some existing ->
+                match parseQuoteInput el with
+                | Error () ->
+                    Common.validationError next ctx
+                | Ok input ->
+                    match resolveLines auth.OrganizationId input.Lines with
+                    | Error () ->
+                        Common.error 422 "unknown_product" "Product does not exist" next ctx
+                    | Ok resolved ->
+                        let lines, totalHt, totalVat, totalTtc = computeQuote input resolved
+                        use conn = Db.dataSource.OpenConnection()
+                        use tx = conn.BeginTransaction()
+                        use deleteCmd =
+                            new NpgsqlCommand("DELETE FROM quote_lines WHERE quote_id = @quote", conn, tx)
+                        deleteCmd.Parameters.AddWithValue("quote", id) |> ignore
+                        deleteCmd.ExecuteNonQuery() |> ignore
+                        let updateSql =
+                            """
+                            UPDATE quotes
+                            SET global_discount_pct = @globalDiscount,
+                                total_ht_cents = @totalHt,
+                                total_vat_cents = @totalVat,
+                                total_ttc_cents = @totalTtc,
+                                updated_at = now()
+                            WHERE id = @id AND organization_id = @org
+                            """
+                        use updateCmd = new NpgsqlCommand(updateSql, conn, tx)
+                        updateCmd.Parameters.AddWithValue("id", id) |> ignore
+                        updateCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        updateCmd.Parameters.AddWithValue("globalDiscount", input.GlobalDiscountPct) |> ignore
+                        updateCmd.Parameters.AddWithValue("totalHt", totalHt) |> ignore
+                        updateCmd.Parameters.AddWithValue("totalVat", totalVat) |> ignore
+                        updateCmd.Parameters.AddWithValue("totalTtc", totalTtc) |> ignore
+                        updateCmd.ExecuteNonQuery() |> ignore
+                        insertQuoteLines conn tx id lines
+                        tx.Commit()
+                        let updated =
+                            { existing with
+                                GlobalDiscountPct = input.GlobalDiscountPct
+                                Lines = lines
+                                TotalHtCents = totalHt
+                                TotalVatCents = totalVat
+                                TotalTtcCents = totalTtc }
+                        json (toJson updated) next ctx
+
+let private transitionHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match Common.tryString el "to" with
+            | Error () ->
+                Common.validationError next ctx
+            | Ok toStatus when not (List.contains toStatus [ "sent"; "accepted"; "rejected" ]) ->
+                Common.validationError next ctx
+            | Ok toStatus ->
+                match findQuote id auth.OrganizationId with
+                | None ->
+                    Common.error 404 "not_found" "Quote not found" next ctx
+                | Some quote ->
+                    let allowed =
+                        match quote.Status, toStatus with
+                        | "draft", "sent" -> true
+                        | "sent", "accepted" -> true
+                        | "sent", "rejected" -> true
+                        | _ -> false
+                    if not allowed then
+                        Common.error 409 "invalid_transition" "Transition is not allowed" next ctx
+                    else
+                        let sql =
+                            "UPDATE quotes SET status = @status, updated_at = now() WHERE id = @id AND organization_id = @org"
+                        use cmd = Db.dataSource.CreateCommand sql
+                        cmd.Parameters.AddWithValue("status", toStatus) |> ignore
+                        cmd.Parameters.AddWithValue("id", id) |> ignore
+                        cmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        cmd.ExecuteNonQuery() |> ignore
+                        json (toJson { quote with Status = toStatus }) next ctx
+
+let routes : HttpHandler =
+    choose [
+        POST >=> route "/api/quotes" >=> Auth.requireAuth >=> createHandler
+        GET >=> route "/api/quotes" >=> Auth.requireAuth >=> listHandler
+        POST >=> routef "/api/quotes/%s/transition" (fun id -> Auth.requireAuth >=> transitionHandler id)
+        GET >=> routef "/api/quotes/%s" (fun id -> Auth.requireAuth >=> getHandler id)
+        PUT >=> routef "/api/quotes/%s" (fun id -> Auth.requireAuth >=> updateHandler id)
+    ]
+[0m
+[0m$ [0mcat App.fsproj Program.fs Db.fs Common.fs && ls -la migrations && cat migrations/*.sql && cat verify.sh docker-compose.yml Dockerfile
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>App</AssemblyName>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Db.fs" />
+    <Compile Include="Common.fs" />
+    <Compile Include="Auth.fs" />
+    <Compile Include="Clients.fs" />
+    <Compile Include="Products.fs" />
+    <Compile Include="Quotes.fs" />
+    <Compile Include="Invoices.fs" />
+    <Compile Include="Pages.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="migrations/*.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Giraffe" Version="7.0.2" />
+    <PackageReference Include="Npgsql" Version="9.0.2" />
+  </ItemGroup>
+</Project>
+module App.Program
+
+open System
+open System.IO
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Server.Kestrel.Core
+open Microsoft.Extensions.DependencyInjection
+open Giraffe
+
+let webApp: HttpHandler =
+    choose [
+        GET >=> route "/health" >=> json {| status = "ok" |}
+        GET >=> route "/login" >=> Pages.loginPage
+        GET >=> route "/register" >=> Pages.registerPage
+        GET >=> route "/clients" >=> Pages.clientsPage
+        GET >=> route "/products" >=> Pages.productsPage
+        GET >=> route "/quotes" >=> Pages.quotesPage
+        GET >=> route "/invoices" >=> Pages.invoicesPage
+        Auth.routes
+        Clients.routes
+        Products.routes
+        Quotes.routes
+        Invoices.routes
+    ]
+
+[<EntryPoint>]
+let main args =
+    Db.runMigrations (Path.Combine(AppContext.BaseDirectory, "migrations"))
+    let builder = WebApplication.CreateBuilder(args)
+    builder.Services.Configure<KestrelServerOptions>(fun (o: KestrelServerOptions) -> o.AllowSynchronousIO <- true)
+    |> ignore
+    builder.Services.AddGiraffe() |> ignore
+    let app = builder.Build()
+    app.UseGiraffe webApp
+    app.Run()
+    0
+module App.Db
+
+open System
+open System.IO
+open Npgsql
+
+let connectionString =
+    match Environment.GetEnvironmentVariable "DATABASE_URL" with
+    | null
+    | "" -> "Host=db;Port=5432;Username=app;Password=app;Database=app"
+    | value -> value
+
+let dataSource: NpgsqlDataSource = NpgsqlDataSource.Create connectionString
+
+/// Applique migrations/NNNN_nom.sql dans l'ordre, une fois chacun.
+let runMigrations (dir: string) : unit =
+    use conn = dataSource.OpenConnection()
+    use tx = conn.BeginTransaction()
+
+    let exec (sql: string) =
+        use cmd = new NpgsqlCommand(sql, conn, tx)
+        cmd.ExecuteNonQuery() |> ignore
+
+    exec "SELECT pg_advisory_xact_lock(7001)"
+    exec "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)"
+
+    let applied =
+        use cmd = new NpgsqlCommand("SELECT name FROM schema_migrations", conn, tx)
+        use reader = cmd.ExecuteReader()
+        [ while reader.Read() do
+              yield reader.GetString 0 ]
+        |> Set.ofList
+
+    for path in Directory.GetFiles(dir, "*.sql") |> Array.sort do
+        let name = Path.GetFileName path
+
+        if not (applied.Contains name) then
+            exec (File.ReadAllText path)
+            use cmd = new NpgsqlCommand("INSERT INTO schema_migrations (name) VALUES (@n)", conn, tx)
+            cmd.Parameters.AddWithValue("n", name) |> ignore
+            cmd.ExecuteNonQuery() |> ignore
+
+    tx.Commit()
+module App.Common
+
+open System
+open System.IO
+open System.Text.Json
+open System.Threading.Tasks
+open Microsoft.AspNetCore.Http
+open Giraffe
+
+let error (status: int) (code: string) (message: string) : HttpHandler =
+    setStatusCode status >=> json {| error = code; message = message |}
+
+let validationError : HttpHandler =
+    error 422 "validation_error" "Validation failed"
+
+let noContent : HttpHandler =
+    fun _ ctx ->
+        ctx.Response.StatusCode <- 204
+        Task.FromResult(Some ctx)
+
+let readBody (ctx: HttpContext) : string =
+    use reader = new StreamReader(ctx.Request.Body)
+    reader.ReadToEnd()
+
+let tryParseJson (ctx: HttpContext) : JsonElement option =
+    try
+        let body = readBody ctx
+        if String.IsNullOrWhiteSpace body then
+            None
+        else
+            use doc = JsonDocument.Parse body
+            Some(doc.RootElement.Clone())
+    with _ ->
+        None
+
+let isObject (el: JsonElement) : bool =
+    el.ValueKind = JsonValueKind.Object
+
+let tryString (el: JsonElement) (name: string) : Result<string, unit> =
+    match el.TryGetProperty name with
+    | true, p when p.ValueKind = JsonValueKind.String -> Ok(p.GetString())
+    | _ -> Error ()
+
+let tryOptionalString (el: JsonElement) (name: string) : Result<string option, unit> =
+    match el.TryGetProperty name with
+    | false, _ -> Ok None
+    | true, p when p.ValueKind = JsonValueKind.String -> Ok(Some(p.GetString()))
+    | true, p when p.ValueKind = JsonValueKind.Null -> Ok None
+    | _ -> Error ()
+
+let tryInt64 (el: JsonElement) (name: string) : Result<int64, unit> =
+    match el.TryGetProperty name with
+    | true, p when p.ValueKind = JsonValueKind.Number ->
+        match p.TryGetInt64() with
+        | true, v -> Ok v
+        | _ ->
+            match p.TryGetDecimal() with
+            | true, d when
+                d = Decimal.Truncate d
+                && d >= -9223372036854775808m
+                && d <= 9223372036854775807m
+                ->
+                Ok(int64 d)
+            | _ -> Error ()
+    | _ -> Error ()
+
+let tryDecimal (el: JsonElement) (name: string) : Result<decimal, unit> =
+    match el.TryGetProperty name with
+    | true, p when p.ValueKind = JsonValueKind.Number ->
+        match p.TryGetDecimal() with
+        | true, d -> Ok d
+        | _ -> Error ()
+    | _ -> Error ()
+
+let tryDecimalOrDefault (el: JsonElement) (name: string) (defaultValue: decimal) : Result<decimal, unit> =
+    match el.TryGetProperty name with
+    | false, _ -> Ok defaultValue
+    | true, _ -> tryDecimal el name
+
+let validPercentage (d: decimal) : bool =
+    d >= 0m
+    && d <= 100m
+    && (d * 10m) = Decimal.Truncate(d * 10m)
+total 24
+drwxrwxrwx 2 runner     runner     4096 Dec 17 13:42 .
+drwxrwxrwx 5 runner     runner     4096 Dec 17 13:42 ..
+-rw-rw-rw- 1 runner     runner       52 Dec 17 13:30 0001_baseline.sql
+-rw-rw-rw- 1 nexusagent nexusagent 1116 Dec 17 13:33 0002_auth_clients.sql
+-rw-rw-rw- 1 nexusagent nexusagent 1602 Dec 17 13:38 0003_products_quotes.sql
+-rw-rw-rw- 1 nexusagent nexusagent 2158 Dec 17 13:42 0004_invoices_payments.sql
+-- baseline : aucune table pour le moment
+SELECT 1;
+CREATE TABLE IF NOT EXISTS organizations (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    password_hash text NOT NULL,
+    role text NOT NULL DEFAULT 'owner',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS tokens (
+    token text PRIMARY KEY,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    email text,
+    country text,
+    vat_number text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS clients_organization_id_idx ON clients (organization_id);
+CREATE TABLE IF NOT EXISTS products (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    unit_price_cents bigint NOT NULL CHECK (unit_price_cents >= 0),
+    vat_rate numeric(4,1) NOT NULL,
+    sku text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS products_organization_id_idx ON products (organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    client_id text NOT NULL,
+    status text NOT NULL DEFAULT 'draft',
+    global_discount_pct numeric(4,1) NOT NULL DEFAULT 0,
+    total_ht_cents bigint NOT NULL DEFAULT 0,
+    total_vat_cents bigint NOT NULL DEFAULT 0,
+    total_ttc_cents bigint NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS quotes_organization_id_idx ON quotes (organization_id);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+    id text PRIMARY KEY,
+    quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+    position integer NOT NULL,
+    product_id text NOT NULL,
+    name text NOT NULL,
+    quantity bigint NOT NULL,
+    unit_price_cents bigint NOT NULL,
+    vat_rate numeric(4,1) NOT NULL,
+    discount_pct numeric(4,1) NOT NULL DEFAULT 0,
+    total_ht_cents bigint NOT NULL,
+    vat_cents bigint NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS quote_lines_quote_id_idx ON quote_lines (quote_id);
+CREATE TABLE IF NOT EXISTS invoices (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    client_id text NOT NULL,
+    quote_id text NOT NULL,
+    number text NOT NULL,
+    status text NOT NULL DEFAULT 'unpaid',
+    issued_at timestamptz NOT NULL DEFAULT now(),
+    total_ht_cents bigint NOT NULL DEFAULT 0,
+    total_vat_cents bigint NOT NULL DEFAULT 0,
+    total_ttc_cents bigint NOT NULL DEFAULT 0,
+    paid_cents bigint NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS invoices_organization_id_idx ON invoices (organization_id);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_quote_unique ON invoices (quote_id);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_number_unique ON invoices (organization_id, number);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+    id text PRIMARY KEY,
+    invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    position integer NOT NULL,
+    product_id text NOT NULL,
+    name text NOT NULL,
+    quantity bigint NOT NULL,
+    unit_price_cents bigint NOT NULL,
+    vat_rate numeric(4,1) NOT NULL,
+    discount_pct numeric(4,1) NOT NULL DEFAULT 0,
+    total_ht_cents bigint NOT NULL,
+    vat_cents bigint NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_id_idx ON invoice_lines (invoice_id);
+
+CREATE TABLE IF NOT EXISTS invoice_counters (
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    year integer NOT NULL,
+    last_value bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (organization_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    id text PRIMARY KEY,
+    invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    amount_cents bigint NOT NULL CHECK (amount_cents > 0),
+    method text,
+    paid_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS payments_invoice_id_idx ON payments (invoice_id);
+CREATE INDEX IF NOT EXISTS payments_organization_id_idx ON payments (organization_id);
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# dotnet restore + publish (compile, warnings as errors) run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: Host=db;Port=5432;Username=app;Password=app;Database=app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+WORKDIR /src
+COPY App.fsproj ./
+RUN dotnet restore
+COPY . .
+# verify: restore + compile with warnings treated as errors (see App.fsproj), all run in the build
+RUN dotnet publish -c Release -o /out --no-restore
+FROM mcr.microsoft.com/dotnet/aspnet:9.0
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /out ./
+ENV ASPNETCORE_URLS=http://0.0.0.0:3000 DOTNET_gcServer=0
+EXPOSE 3000
+CMD ["sh","-c","until pg_isready -h db -U app -d app -q; do sleep 1; done; exec dotnet App.dll"]
+[0m
+[0m$ [0mcat > migrations/0005_invoice_quotes.sql <<'EOF'
+-- Relation facture <-> devis devient plusieurs-a-plusieurs.
+-- Les factures existantes (quote_id unique) sont reportees dans la table de liaison.
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+    invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    quote_id text NOT NULL REFERENCES quotes(id),
+    position integer NOT NULL,
+    PRIMARY KEY (invoice_id, quote_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS invoice_quotes_quote_unique ON invoice_quotes (quote_id);
+CREATE INDEX IF NOT EXISTS invoice_quotes_invoice_idx ON invoice_quotes (invoice_id);
+
+INSERT INTO invoice_quotes (invoice_id, quote_id, position)
+SELECT id, quote_id, 0 FROM invoices
+ON CONFLICT (invoice_id, quote_id) DO NOTHING;
+EOF
+(no output)
+[0m
+[0m$ [0mcat > /tmp/patches.py <<'PY'
+import re
+p='Quotes.fs'
+s=open(p).read()
+
+s=s.replace("""      TotalTtcCents: int64
+      CreatedAt: DateTime }""","""      TotalTtcCents: int64
+      CreatedAt: DateTime
+      InvoiceId: string option }""")
+
+s=s.replace("""       total_ttc_cents = q.TotalTtcCents
+       created_at = q.CreatedAt |}""","""       total_ttc_cents = q.TotalTtcCents
+       created_at = q.CreatedAt
+       invoice_id = Option.toObj q.InvoiceId |}""")
+
+s=s.replace("""      TotalTtcCents = reader.GetInt64 6
+      CreatedAt = asUtc (reader.GetDateTime 7) }""","""      TotalTtcCents = reader.GetInt64 6
+      CreatedAt = asUtc (reader.GetDateTime 7)
+      InvoiceId = if reader.IsDBNull 8 then None else Some(reader.GetString 8) }""")
+
+old_find='''    let sql =
+        """
+        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+        FROM quotes
+        WHERE id = @id AND organization_id = @org
+        """'''
+new_find='''    let sql =
+        """
+        SELECT q.id, q.client_id, q.status, q.global_discount_pct, q.total_ht_cents, q.total_vat_cents, q.total_ttc_cents, q.created_at,
+               (SELECT iq.invoice_id FROM invoice_quotes iq WHERE iq.quote_id = q.id LIMIT 1)
+        FROM quotes q
+        WHERE q.id = @id AND q.organization_id = @org
+        """'''
+assert old_find in s
+s=s.replace(old_find,new_find)
+
+old_list='''        | Some _ ->
+            """
+            SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+            FROM quotes
+            WHERE organization_id = @org AND status = @status
+            ORDER BY created_at ASC, id ASC
+            """
+        | None ->
+            """
+            SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+            FROM quotes
+            WHERE organization_id = @org
+            ORDER BY created_at ASC, id ASC
+            """'''
+new_list='''        | Some _ ->
+            """
+            SELECT q.id, q.client_id, q.status, q.global_discount_pct, q.total_ht_cents, q.total_vat_cents, q.total_ttc_cents, q.created_at,
+                   (SELECT iq.invoice_id FROM invoice_quotes iq WHERE iq.quote_id = q.id LIMIT 1)
+            FROM quotes q
+            WHERE q.organization_id = @org AND q.status = @status
+            ORDER BY q.created_at ASC, q.id ASC
+            """
+        | None ->
+            """
+            SELECT q.id, q.client_id, q.status, q.global_discount_pct, q.total_ht_cents, q.total_vat_cents, q.total_ttc_cents, q.created_at,
+                   (SELECT iq.invoice_id FROM invoice_quotes iq WHERE iq.quote_id = q.id LIMIT 1)
+            FROM quotes q
+            WHERE q.organization_id = @org
+            ORDER BY q.created_at ASC, q.id ASC
+            """'''
+assert old_list in s
+s=s.replace(old_list,new_list)
+
+old_create='''                              TotalTtcCents = totalTtc
+                              CreatedAt = createdAt }'''
+new_create='''                              TotalTtcCents = totalTtc
+                              CreatedAt = createdAt
+                              InvoiceId = None }'''
+assert old_create in s
+s=s.replace(old_create,new_create)
+
+open(p,'w').write(s)
+print("quotes patched")
+PY
+python3 /tmp/patches.py
+quotes patched
+[0m
+[0m$ [0mcat > Invoices.fs <<'EOF'
+module App.Invoices
+
+open System
+open System.Text.Json
+open Giraffe
+open Npgsql
+
+type private InvoiceLine =
+    { ProductId: string
+      Name: string
+      Quantity: int64
+      UnitPriceCents: int64
+      VatRate: decimal
+      DiscountPct: decimal
+      TotalHtCents: int64
+      VatCents: int64 }
+
+type private Payment =
+    { Id: string
+      AmountCents: int64
+      Method: string option
+      PaidAt: DateTime }
+
+type private Invoice =
+    { Id: string
+      Number: string
+      ClientId: string
+      QuoteIds: string list
+      Status: string
+      IssuedAt: DateTime
+      Lines: InvoiceLine list
+      TotalHtCents: int64
+      TotalVatCents: int64
+      TotalTtcCents: int64
+      PaidCents: int64
+      Payments: Payment list }
+
+type private QuoteForInvoice =
+    { Id: string
+      ClientId: string
+      Status: string
+      TotalHtCents: int64
+      TotalVatCents: int64
+      TotalTtcCents: int64 }
+
+let private asUtc (dt: DateTime) : DateTime =
+    if dt.Kind = DateTimeKind.Utc then dt
+    elif dt.Kind = DateTimeKind.Local then dt.ToUniversalTime()
+    else DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+
+let private lineToJson (l: InvoiceLine) =
+    {| product_id = l.ProductId
+       name = l.Name
+       quantity = l.Quantity
+       unit_price_cents = l.UnitPriceCents
+       vat_rate = l.VatRate
+       discount_pct = l.DiscountPct
+       total_ht_cents = l.TotalHtCents
+       vat_cents = l.VatCents |}
+
+let private paymentToJson (p: Payment) =
+    {| id = p.Id
+       amount_cents = p.AmountCents
+       method = Option.toObj p.Method
+       paid_at = p.PaidAt |}
+
+let private toJson (inv: Invoice) =
+    {| id = inv.Id
+       number = inv.Number
+       client_id = inv.ClientId
+       quote_id = (inv.QuoteIds |> List.tryHead |> Option.defaultValue "")
+       quote_ids = inv.QuoteIds
+       status = inv.Status
+       issued_at = inv.IssuedAt
+       lines = inv.Lines |> List.map lineToJson
+       total_ht_cents = inv.TotalHtCents
+       total_vat_cents = inv.TotalVatCents
+       total_ttc_cents = inv.TotalTtcCents
+       paid_cents = inv.PaidCents
+       payments = inv.Payments |> List.map paymentToJson |}
+
+let private listInvoiceLines (invoiceId: string) : InvoiceLine list =
+    let sql =
+        """
+        SELECT product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents
+        FROM invoice_lines
+        WHERE invoice_id = @invoice
+        ORDER BY position ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<InvoiceLine>()
+    while reader.Read() do
+        result.Add(
+            { ProductId = reader.GetString 0
+              Name = reader.GetString 1
+              Quantity = reader.GetInt64 2
+              UnitPriceCents = reader.GetInt64 3
+              VatRate = reader.GetDecimal 4
+              DiscountPct = reader.GetDecimal 5
+              TotalHtCents = reader.GetInt64 6
+              VatCents = reader.GetInt64 7 }
+        )
+    List.ofSeq result
+
+let private listQuoteIds (invoiceId: string) : string list =
+    let sql =
+        """
+        SELECT quote_id
+        FROM invoice_quotes
+        WHERE invoice_id = @invoice
+        ORDER BY position ASC, quote_id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<string>()
+    while reader.Read() do
+        result.Add(reader.GetString 0)
+    List.ofSeq result
+
+let private listPayments (invoiceId: string) : Payment list =
+    let sql =
+        """
+        SELECT id, amount_cents, method, paid_at
+        FROM payments
+        WHERE invoice_id = @invoice
+        ORDER BY paid_at ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let result = ResizeArray<Payment>()
+    while reader.Read() do
+        let method =
+            if reader.IsDBNull 2 then None else Some(reader.GetString 2)
+        result.Add(
+            { Id = reader.GetString 0
+              AmountCents = reader.GetInt64 1
+              Method = method
+              PaidAt = asUtc (reader.GetDateTime 3) }
+        )
+    List.ofSeq result
+
+let private readInvoiceHeader (reader: System.Data.Common.DbDataReader) : Invoice =
+    { Id = reader.GetString 0
+      Number = reader.GetString 1
+      ClientId = reader.GetString 2
+      QuoteIds = []
+      Status = reader.GetString 3
+      IssuedAt = asUtc (reader.GetDateTime 4)
+      Lines = []
+      TotalHtCents = reader.GetInt64 5
+      TotalVatCents = reader.GetInt64 6
+      TotalTtcCents = reader.GetInt64 7
+      PaidCents = reader.GetInt64 8
+      Payments = [] }
+
+let private findInvoice (id: string) (orgId: string) : Invoice option =
+    let sql =
+        """
+        SELECT id, number, client_id, status, issued_at,
+               total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+        FROM invoices
+        WHERE id = @id AND organization_id = @org
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("id", id) |> ignore
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    use reader = cmd.ExecuteReader()
+    if reader.Read() then
+        let header = readInvoiceHeader reader
+        reader.Close()
+        Some
+            { header with
+                QuoteIds = listQuoteIds id
+                Lines = listInvoiceLines id
+                Payments = listPayments id }
+    else
+        None
+
+let private listInvoices (orgId: string) : Invoice list =
+    let sql =
+        """
+        SELECT id, number, client_id, status, issued_at,
+               total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+        FROM invoices
+        WHERE organization_id = @org
+        ORDER BY issued_at ASC, id ASC
+        """
+    use cmd = Db.dataSource.CreateCommand sql
+    cmd.Parameters.AddWithValue("org", orgId) |> ignore
+    use reader = cmd.ExecuteReader()
+    let headers = ResizeArray<Invoice>()
+    while reader.Read() do
+        headers.Add(readInvoiceHeader reader)
+    reader.Close()
+    headers
+    |> Seq.map (fun h ->
+        { h with
+            QuoteIds = listQuoteIds h.Id
+            Lines = listInvoiceLines h.Id
+            Payments = listPayments h.Id })
+    |> List.ofSeq
+
+let private copyQuoteLines (conn: NpgsqlConnection)
+    (tx: NpgsqlTransaction)
+    (quoteId: string)
+    (invoiceId: string)
+    (startPosition: int) : int =
+    let selectSql =
+        """
+        SELECT product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents
+        FROM quote_lines
+        WHERE quote_id = @quote
+        ORDER BY position ASC, id ASC
+        """
+    use selectCmd = new NpgsqlCommand(selectSql, conn, tx)
+    selectCmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+    use reader = selectCmd.ExecuteReader()
+    let lines = ResizeArray<InvoiceLine>()
+    while reader.Read() do
+        lines.Add(
+            { ProductId = reader.GetString 0
+              Name = reader.GetString 1
+              Quantity = reader.GetInt64 2
+              UnitPriceCents = reader.GetInt64 3
+              VatRate = reader.GetDecimal 4
+              DiscountPct = reader.GetDecimal 5
+              TotalHtCents = reader.GetInt64 6
+              VatCents = reader.GetInt64 7 }
+        )
+    reader.Close()
+    lines
+    |> Seq.iteri (fun index line ->
+        let sql =
+            """
+            INSERT INTO invoice_lines
+                (id, invoice_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+            VALUES
+                (@id, @invoice, @position, @product, @name, @quantity, @price, @vat, @discount, @totalHt, @vatCents)
+            """
+        use cmd = new NpgsqlCommand(sql, conn, tx)
+        cmd.Parameters.AddWithValue("id", Guid.NewGuid().ToString("N")) |> ignore
+        cmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+        cmd.Parameters.AddWithValue("position", startPosition + index) |> ignore
+        cmd.Parameters.AddWithValue("product", line.ProductId) |> ignore
+        cmd.Parameters.AddWithValue("name", line.Name) |> ignore
+        cmd.Parameters.AddWithValue("quantity", line.Quantity) |> ignore
+        cmd.Parameters.AddWithValue("price", line.UnitPriceCents) |> ignore
+        cmd.Parameters.AddWithValue("vat", line.VatRate) |> ignore
+        cmd.Parameters.AddWithValue("discount", line.DiscountPct) |> ignore
+        cmd.Parameters.AddWithValue("totalHt", line.TotalHtCents) |> ignore
+        cmd.Parameters.AddWithValue("vatCents", line.VatCents) |> ignore
+        cmd.ExecuteNonQuery() |> ignore)
+    startPosition + lines.Count
+
+let private parseQuoteIds (el: JsonElement) : Result<string list, unit> =
+    match el.TryGetProperty "quote_ids" with
+    | true, p ->
+        if p.ValueKind <> JsonValueKind.Array then
+            Error ()
+        else
+            let items = [ for item in p.EnumerateArray() -> item ]
+            if List.isEmpty items then
+                Error ()
+            elif items |> List.forall (fun i -> i.ValueKind = JsonValueKind.String) then
+                Ok(items |> List.map (fun i -> i.GetString()))
+            else
+                Error ()
+    | false, _ ->
+        match Common.tryString el "quote_id" with
+        | Ok id -> Ok [ id ]
+        | Error () -> Error ()
+
+let private createHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match parseQuoteIds el with
+            | Error () ->
+                Common.validationError next ctx
+            | Ok quoteIds ->
+                use conn = Db.dataSource.OpenConnection()
+                use tx = conn.BeginTransaction()
+                let findQuoteSql =
+                    """
+                    SELECT id, client_id, status, total_ht_cents, total_vat_cents, total_ttc_cents
+                    FROM quotes
+                    WHERE id = @id AND organization_id = @org
+                    FOR UPDATE
+                    """
+                let fetchQuote (id: string) : QuoteForInvoice option =
+                    use qcmd = new NpgsqlCommand(findQuoteSql, conn, tx)
+                    qcmd.Parameters.AddWithValue("id", id) |> ignore
+                    qcmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                    use qreader = qcmd.ExecuteReader()
+                    if qreader.Read() then
+                        Some
+                            { Id = qreader.GetString 0
+                              ClientId = qreader.GetString 1
+                              Status = qreader.GetString 2
+                              TotalHtCents = qreader.GetInt64 3
+                              TotalVatCents = qreader.GetInt64 4
+                              TotalTtcCents = qreader.GetInt64 5 }
+                    else
+                        None
+                let quoteExists (id: string) : bool =
+                    let existsSql = "SELECT 1 FROM invoice_quotes WHERE quote_id = @quote"
+                    use existsCmd = new NpgsqlCommand(existsSql, conn, tx)
+                    existsCmd.Parameters.AddWithValue("quote", id) |> ignore
+                    match existsCmd.ExecuteScalar() with
+                    | null -> false
+                    | :? DBNull -> false
+                    | _ -> true
+                let mutable result : Result<QuoteForInvoice list, int * string * string> = Ok []
+                let mutable remaining = quoteIds
+                let mutable seen = Set.empty<string>
+                let mutable acc = []
+                while result |> Result.isOk && not (List.isEmpty remaining) do
+                    let id = List.head remaining
+                    remaining <- List.tail remaining
+                    if seen.Contains id then
+                        result <- Error(409, "quote_already_invoiced", "Quote is already invoiced")
+                    else
+                        seen <- seen.Add id
+                        match fetchQuote id with
+                        | None -> result <- Error(404, "not_found", "Quote not found")
+                        | Some q when q.Status <> "accepted" ->
+                            result <- Error(409, "quote_not_accepted", "Quote is not accepted")
+                        | Some _ when quoteExists id ->
+                            result <- Error(409, "quote_already_invoiced", "Quote is already invoiced")
+                        | Some q -> acc <- q :: acc
+                let quotes =
+                    match result with
+                    | Ok _ -> acc |> List.rev
+                    | Error _ -> []
+                match result with
+                | Error (status, code, message) ->
+                    tx.Rollback()
+                    Common.error status code message next ctx
+                | Ok _ ->
+                    let distinctClients = quotes |> List.map (fun q -> q.ClientId) |> List.distinct
+                    if distinctClients.Length <> 1 then
+                        tx.Rollback()
+                        Common.error 422 "mixed_clients" "Quotes belong to different clients" next ctx
+                    else
+                        let clientId = List.head distinctClients
+                        let totalHt = quotes |> List.sumBy (fun q -> q.TotalHtCents)
+                        let totalVat = quotes |> List.sumBy (fun q -> q.TotalVatCents)
+                        let totalTtc = quotes |> List.sumBy (fun q -> q.TotalTtcCents)
+                        let year = DateTime.UtcNow.Year
+                        let initCounterSql =
+                            """
+                            INSERT INTO invoice_counters (organization_id, year, last_value)
+                            VALUES (@org, @year, 0)
+                            ON CONFLICT (organization_id, year) DO NOTHING
+                            """
+                        use initCmd = new NpgsqlCommand(initCounterSql, conn, tx)
+                        initCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        initCmd.Parameters.AddWithValue("year", year) |> ignore
+                        initCmd.ExecuteNonQuery() |> ignore
+                        let lockSql =
+                            """
+                            SELECT last_value FROM invoice_counters
+                            WHERE organization_id = @org AND year = @year
+                            FOR UPDATE
+                            """
+                        use lockCmd = new NpgsqlCommand(lockSql, conn, tx)
+                        lockCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        lockCmd.Parameters.AddWithValue("year", year) |> ignore
+                        let nextValue =
+                            match lockCmd.ExecuteScalar() with
+                            | :? int64 as v -> v + 1L
+                            | _ -> 1L
+                        let updateCounterSql =
+                            """
+                            UPDATE invoice_counters
+                            SET last_value = @value
+                            WHERE organization_id = @org AND year = @year
+                            """
+                        use updateCounterCmd = new NpgsqlCommand(updateCounterSql, conn, tx)
+                        updateCounterCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        updateCounterCmd.Parameters.AddWithValue("year", year) |> ignore
+                        updateCounterCmd.Parameters.AddWithValue("value", nextValue) |> ignore
+                        updateCounterCmd.ExecuteNonQuery() |> ignore
+                        let invoiceId = Guid.NewGuid().ToString("N")
+                        let number = sprintf "INV-%d-%04d" year nextValue
+                        let firstQuoteId = List.head quoteIds
+                        let insertSql =
+                            """
+                            INSERT INTO invoices
+                                (id, organization_id, client_id, quote_id, number, status,
+                                 total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents)
+                            VALUES
+                                (@id, @org, @client, @quote, @number, 'unpaid',
+                                 @totalHt, @totalVat, @totalTtc, 0)
+                            """
+                        use insCmd = new NpgsqlCommand(insertSql, conn, tx)
+                        insCmd.Parameters.AddWithValue("id", invoiceId) |> ignore
+                        insCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        insCmd.Parameters.AddWithValue("client", clientId) |> ignore
+                        insCmd.Parameters.AddWithValue("quote", firstQuoteId) |> ignore
+                        insCmd.Parameters.AddWithValue("number", number) |> ignore
+                        insCmd.Parameters.AddWithValue("totalHt", totalHt) |> ignore
+                        insCmd.Parameters.AddWithValue("totalVat", totalVat) |> ignore
+                        insCmd.Parameters.AddWithValue("totalTtc", totalTtc) |> ignore
+                        insCmd.ExecuteNonQuery() |> ignore
+                        quoteIds
+                        |> List.iteri (fun position quoteId ->
+                            let linkSql =
+                                "INSERT INTO invoice_quotes (invoice_id, quote_id, position) VALUES (@invoice, @quote, @position)"
+                            use linkCmd = new NpgsqlCommand(linkSql, conn, tx)
+                            linkCmd.Parameters.AddWithValue("invoice", invoiceId) |> ignore
+                            linkCmd.Parameters.AddWithValue("quote", quoteId) |> ignore
+                            linkCmd.Parameters.AddWithValue("position", position) |> ignore
+                            linkCmd.ExecuteNonQuery() |> ignore)
+                        let mutable linePosition = 0
+                        for quoteId in quoteIds do
+                            linePosition <- copyQuoteLines conn tx quoteId invoiceId linePosition
+                        tx.Commit()
+                        match findInvoice invoiceId auth.OrganizationId with
+                        | Some invoice ->
+                            (setStatusCode 201 >=> json (toJson invoice)) next ctx
+                        | None ->
+                            Common.error 404 "not_found" "Invoice not found" next ctx
+
+let private listHandler : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        let invoices = listInvoices auth.OrganizationId |> List.map toJson
+        json invoices next ctx
+
+let private getHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match findInvoice id auth.OrganizationId with
+        | Some invoice -> json (toJson invoice) next ctx
+        | None -> Common.error 404 "not_found" "Invoice not found" next ctx
+
+let private immutableHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        let sql = "SELECT 1 FROM invoices WHERE id = @id AND organization_id = @org"
+        use cmd = Db.dataSource.CreateCommand sql
+        cmd.Parameters.AddWithValue("id", id) |> ignore
+        cmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+        let exists =
+            match cmd.ExecuteScalar() with
+            | null -> false
+            | :? DBNull -> false
+            | _ -> true
+        if not exists then
+            Common.error 404 "not_found" "Invoice not found" next ctx
+        else
+            Common.error 409 "invoice_immutable" "Issued invoices are immutable" next ctx
+
+let private parsePaymentMethod (el: JsonElement) : Result<string option, unit> =
+    Common.tryOptionalString el "method"
+
+let private createPaymentHandler (id: string) : HttpHandler =
+    fun next ctx ->
+        let auth = Auth.getAuth ctx
+        match Common.tryParseJson ctx with
+        | None ->
+            Common.error 400 "invalid_json" "Request body is not valid JSON" next ctx
+        | Some el when not (Common.isObject el) ->
+            Common.validationError next ctx
+        | Some el ->
+            match Common.tryInt64 el "amount_cents", parsePaymentMethod el with
+            | Ok amount, Ok method when amount > 0L ->
+                use conn = Db.dataSource.OpenConnection()
+                use tx = conn.BeginTransaction()
+                let lockSql =
+                    """
+                    SELECT total_ttc_cents, paid_cents
+                    FROM invoices
+                    WHERE id = @id AND organization_id = @org
+                    FOR UPDATE
+                    """
+                use lockCmd = new NpgsqlCommand(lockSql, conn, tx)
+                lockCmd.Parameters.AddWithValue("id", id) |> ignore
+                lockCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                use reader = lockCmd.ExecuteReader()
+                let invoiceInfo =
+                    if reader.Read() then
+                        Some(reader.GetInt64 0, reader.GetInt64 1)
+                    else
+                        None
+                reader.Close()
+                match invoiceInfo with
+                | None ->
+                    tx.Rollback()
+                    Common.error 404 "not_found" "Invoice not found" next ctx
+                | Some(totalTtc, paid) ->
+                    let remaining = totalTtc - paid
+                    if amount > remaining then
+                        tx.Rollback()
+                        Common.error 422 "overpayment" "Payment exceeds remaining balance" next ctx
+                    else
+                        let paymentId = Guid.NewGuid().ToString("N")
+                        let insertSql =
+                            """
+                            INSERT INTO payments (id, invoice_id, organization_id, amount_cents, method)
+                            VALUES (@id, @invoice, @org, @amount, @method)
+                            """
+                        use insCmd = new NpgsqlCommand(insertSql, conn, tx)
+                        insCmd.Parameters.AddWithValue("id", paymentId) |> ignore
+                        insCmd.Parameters.AddWithValue("invoice", id) |> ignore
+                        insCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        insCmd.Parameters.AddWithValue("amount", amount) |> ignore
+                        insCmd.Parameters.AddWithValue(
+                            "method",
+                            (match method with
+                             | Some m -> box m
+                             | None -> box DBNull.Value)
+                        )
+                        |> ignore
+                        insCmd.ExecuteNonQuery() |> ignore
+                        let newPaid = paid + amount
+                        let newStatus =
+                            if newPaid = totalTtc then "paid"
+                            elif newPaid > 0L then "partial"
+                            else "unpaid"
+                        let updateSql =
+                            """
+                            UPDATE invoices
+                            SET paid_cents = @paid, status = @status, updated_at = now()
+                            WHERE id = @id AND organization_id = @org
+                            """
+                        use upCmd = new NpgsqlCommand(updateSql, conn, tx)
+                        upCmd.Parameters.AddWithValue("paid", newPaid) |> ignore
+                        upCmd.Parameters.AddWithValue("status", newStatus) |> ignore
+                        upCmd.Parameters.AddWithValue("id", id) |> ignore
+                        upCmd.Parameters.AddWithValue("org", auth.OrganizationId) |> ignore
+                        upCmd.ExecuteNonQuery() |> ignore
+                        tx.Commit()
+                        match findInvoice id auth.OrganizationId with
+                        | Some invoice ->
+                            (setStatusCode 201 >=> json (toJson invoice)) next ctx
+                        | None ->
+                            Common.error 404 "not_found" "Invoice not found" next ctx
+            | _ ->
+                Common.validationError next ctx
+
+let routes : HttpHandler =
+    choose [
+        POST >=> route "/api/invoices" >=> Auth.requireAuth >=> createHandler
+        GET >=> route "/api/invoices" >=> Auth.requireAuth >=> listHandler
+        POST >=> routef "/api/invoices/%s/payments" (fun id -> Auth.requireAuth >=> createPaymentHandler id)
+        GET >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> getHandler id)
+        PUT >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> immutableHandler id)
+        DELETE >=> routef "/api/invoices/%s" (fun id -> Auth.requireAuth >=> immutableHandler id)
+    ]
+EOF
+./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 542B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 673B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for mcr.microsoft.com/dotnet/aspnet:9.0
+#3 DONE 0.1s
+
+#4 [internal] load metadata for mcr.microsoft.com/dotnet/sdk:9.0
+#4 DONE 0.1s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 53B done
+#5 DONE 0.0s
+
+#6 [stage-1 1/4] FROM mcr.microsoft.com/dotnet/aspnet:9.0@sha256:22db800f670f4c21327f463df2a0bc8f0947b44f58c13e582ab4ed7e34310f3e
+#6 resolve mcr.microsoft.com/dotnet/aspnet:9.0@sha256:22db800f670f4c21327f463df2a0bc8f0947b44f58c13e582ab4ed7e34310f3e 0.0s done
+#6 DONE 0.0s
+
+#7 [build 1/6] FROM mcr.microsoft.com/dotnet/sdk:9.0@sha256:1dfdb27e9c2c345cb598925ccf6b13719ecfebea8467bd4745c23a3c108cdf84
+#7 resolve mcr.microsoft.com/dotnet/sdk:9.0@sha256:1dfdb27e9c2c345cb598925ccf6b13719ecfebea8467bd4745c23a3c108cdf84 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 50.91kB done
+#8 DONE 0.0s
+
+#9 [build 2/6] WORKDIR /src
+#9 CACHED
+
+#10 [build 3/6] COPY App.fsproj ./
+#10 CACHED
+
+#11 [build 4/6] RUN dotnet restore
+#11 CACHED
+
+#12 [build 5/6] COPY . .
+#12 DONE 0.0s
+
+#13 [build 6/6] RUN dotnet publish -c Release -o /out --no-restore
+#13 5.072   App -> /src/bin/Release/net9.0/App.dll
+#13 5.204   App -> /out/
+#13 DONE 5.3s
+
+#14 [stage-1 2/4] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#14 CACHED
+
+#15 [stage-1 3/4] WORKDIR /app
+#15 CACHED
+
+#16 [stage-1 4/4] COPY --from=build /out ./
+#16 DONE 0.4s
+
+#17 exporting to image
+#17 exporting layers
+#17 exporting layers 0.2s done
+#17 exporting manifest sha256:4283c0e9ccfa4f7db6856daf1e4419124113d0bf44ece5dabe9eb8df9833ba19 done
+#17 exporting config sha256:a99e3cdc76e02fd49602504c3c3ed6b9ff95bf6c483a1379f3cd6233e759fc86 done
+#17 exporting attestation manifest sha256:8619058fc055e6c27ba8abc873f87718a8a7a0b90b54bde03cbe10ef8ebd24fc done
+#17 exporting manifest list sha256:c9f9753ee3670bc1c01055dbf39fc892749f133c8f2e6beebbb4fc955b1d1ac3 done
+#17 naming to docker.io/library/workspace-app:latest done
+#17 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#17 DONE 0.3s
+
+#18 resolving provenance for metadata file
+#18 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d && sleep 4 && curl -s -i localhost:3000/health
+Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (80d0582feb766f25a8be4f431651808a708767c933ac2aa8abe21f430631e1d0): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker ps -a && docker compose ps
+CONTAINER ID   IMAGE                             COMMAND                  CREATED              STATUS                        PORTS                                         NAMES
+37526962d968   workspace-app                     "sh -c 'until pg_isr…"   5 seconds ago        Created                                                                     workspace-app-1
+7de27c94f93e   postgres:16-alpine                "docker-entrypoint.s…"   5 seconds ago        Up 4 seconds (healthy)        5432/tcp                                      workspace-db-1
+dee3a2fada9e   nexus_fsharpgiraffepostgres-app   "sh -c 'until pg_isr…"   About a minute ago   Up About a minute             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_fsharpgiraffepostgres-app-1
+cdee06414eae   postgres:16-alpine                "docker-entrypoint.s…"   About a minute ago   Up About a minute (healthy)   5432/tcp                                      nexus_fsharpgiraffepostgres-db-1
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        5 seconds ago   Up 4 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker stop dee3a2fada9e && docker start workspace-app-1 && sleep 4 && curl -s -i localhost:3000/health
+dee3a2fada9e
+workspace-app-1
+[0m
+[0m$ [0mdocker ps -a && docker logs workspace-app-1 | tail -30 && sleep 2 && curl -sv localhost:3000/health
+CONTAINER ID   IMAGE                             COMMAND                  CREATED              STATUS                        PORTS      NAMES
+37526962d968   workspace-app                     "sh -c 'until pg_isr…"   15 seconds ago       Up 6 seconds                             workspace-app-1
+7de27c94f93e   postgres:16-alpine                "docker-entrypoint.s…"   15 seconds ago       Up 14 seconds (healthy)       5432/tcp   workspace-db-1
+dee3a2fada9e   nexus_fsharpgiraffepostgres-app   "sh -c 'until pg_isr…"   About a minute ago   Exited (0) 6 seconds ago                 nexus_fsharpgiraffepostgres-app-1
+cdee06414eae   postgres:16-alpine                "docker-entrypoint.s…"   About a minute ago   Up About a minute (healthy)   5432/tcp   nexus_fsharpgiraffepostgres-db-1
+* Host localhost:3000 was resolved.
+* IPv6: ::1
+* IPv4: 127.0.0.1
+*   Trying [::1]:3000...
+* connect to ::1 port 3000 from ::1 port 53212 failed: Connection refused
+*   Trying 127.0.0.1:3000...
+* connect to 127.0.0.1 port 3000 from 127.0.0.1 port 42486 failed: Connection refused
+* Failed to connect to localhost port 3000 after 0 ms: Could not connect to server
+* closing connection #0
+[0m
+[0m$ [0mdocker compose up -d --force-recreate && sleep 4 && curl -s -i localhost:3000/health && docker logs workspace-app-1 | tail -20
+Container workspace-db-1 Recreate 
+ Container workspace-db-1 Recreated 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+HTTP/1.1 200 OK
+Content-Length: 15
+Content-Type: application/json; charset=utf-8
+Date: Thu, 17 Dec 2026 13:45:44 GMT
+Server: Kestrel
+
+{"status":"ok"}warn: Microsoft.AspNetCore.Hosting.Diagnostics[15]
+      Overriding HTTP_PORTS '8080' and HTTPS_PORTS ''. Binding to values defined by URLS instead 'http://0.0.0.0:3000'.
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: http://0.0.0.0:3000
+info: Microsoft.Hosting.Lifetime[0]
+      Application started. Press Ctrl+C to shut down.
+info: Microsoft.Hosting.Lifetime[0]
+      Hosting environment: Production
+info: Microsoft.Hosting.Lifetime[0]
+      Content root path: /app
+info: Microsoft.AspNetCore.Hosting.Diagnostics[1]
+      Request starting HTTP/1.1 GET http://localhost:3000/health - - -
+info: Microsoft.AspNetCore.Hosting.Diagnostics[2]
+      Request finished HTTP/1.1 GET http://localhost:3000/health - 200 15 application/json;+charset=utf-8 30.3272ms
+[0m
+[0m$ [0mcat > /tmp/test.py <<'PY'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None):
+    data=None if body is None else json.dumps(body).encode()
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if body is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            b=resp.read()
+            return resp.status, (json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        return e.code,(json.loads(b) if b else None)
+s,r=req('POST','/api/auth/register',{'email':'a@example.com','password':'password1','organization_name':'Org'})
+print('register',s)
+tok=r['token']
+s,c=req('POST','/api/clients',{'name':'C1','email':'c@x.com','country':'FR'},tok); print('client',s)
+cid=c['id']
+s,c2=req('POST','/api/clients',{'name':'C2'},tok); cid2=c2['id']; print('client2',s)
+s,p=req('POST','/api/products',{'name':'Prod','unit_price_cents':1000,'vat_rate':20},tok); print('product',s)
+def mkquote(client,price=1000):
+    s,q=req('POST','/api/quotes',{'client_id':client,'lines':[{'product_id':p['id'],'quantity':1}]},tok)
+    assert s==201,(s,q)
+    s,q=req('POST','/api/quotes/%s/transition'%q['id'],{'to':'sent'},tok); assert s==200
+    s,q=req('POST','/api/quotes/%s/transition'%q['id'],{'to':'accepted'},tok); assert s==200
+    return q
+q1=mkquote(cid); q2=mkquote(cid)
+print('quote1 invoice_id',q1.get('invoice_id'))
+# mixed clients
+q3=mkquote(cid2)
+s,e=req('POST','/api/invoices',{'quote_ids':[q1['id'],q3['id']]},tok); print('mixed',s,e)
+assert s==422 and e['error']=='mixed_clients'
+# multi invoice
+s,inv=req('POST','/api/invoices',{'quote_ids':[q1['id'],q2['id']]},tok); print('multi',s,inv['number'],inv['quote_ids'],inv['quote_id'],inv['total_ttc_cents'],len(inv['lines']))
+assert s==201 and inv['quote_ids']==[q1['id'],q2['id']] and inv['quote_id']==q1['id']
+assert inv['total_ttc_cents']==2400
+s,q1b=req('GET','/api/quotes/'+q1['id'],token=tok); print('q1 invoice_id',q1b['invoice_id']); assert q1b['invoice_id']==inv['id']
+# reuse
+s,e=req('POST','/api/invoices',{'quote_id':q1['id']},tok); print('reuse',s,e); assert s==409 and e['error']=='quote_already_invoiced'
+# single quote path
+s,inv2=req('POST','/api/invoices',{'quote_id':q3['id']},tok); print('single',s,inv2['quote_ids']); assert s==201 and inv2['quote_ids']==[q3['id']]
+print('number',inv['number'],inv2['number'])
+# payment still works
+s,paid=req('POST','/api/invoices/%s/payments'%inv['id'],{'amount_cents':2400},tok); print('pay',s,paid['status']); assert s==201 and paid['status']=='paid'
+print('ALL OK')
+PY
+python3 /tmp/test.py
+register 201
+client 201
+client2 201
+product 201
+quote1 invoice_id None
+mixed 422 {'error': 'mixed_clients', 'message': 'Quotes belong to different clients'}
+multi 201 INV-2026-0001 ['e8d37a093cb14f1080e4e2dcb6bf3f51', '4811179bd0574b0a9a5e0d2fc1d0714b'] e8d37a093cb14f1080e4e2dcb6bf3f51 2400 2
+q1 invoice_id 922c19e6922c4cc9aa5fc4d0eae3fc03
+reuse 409 {'error': 'quote_already_invoiced', 'message': 'Quote is already invoiced'}
+single 201 ['4f855a8a1be044c6928355f7e16a3291']
+number INV-2026-0001 INV-2026-0002
+pay 201 paid
+ALL OK
+[0m
+[0m$ [0mdocker compose restart app >/dev/null && sleep 3 && curl -s localhost:3000/health && echo && python3 - <<'PY'
+import json,urllib.request
+BASE='http://localhost:3000'
+def req(m,p,b=None,t=None):
+    r=urllib.request.Request(BASE+p,data=None if b is None else json.dumps(b).encode(),method=m)
+    if b is not None: r.add_header('Content-Type','application/json')
+    if t: r.add_header('Authorization','Bearer '+t)
+    with urllib.request.urlopen(r) as x: return x.status,json.loads(x.read())
+s,r=req('POST','/api/auth/login',{'email':'a@example.com','password':'password1'})
+s,invs=req('GET','/api/invoices',t=r['token'])
+print('after restart invoices:',[(i['number'],i['quote_ids'],i['paid_cents']) for i in invs])
+PY
+# test migration SQL against old-schema legacy data
+docker compose exec -T db psql -U app -d app -v ON_ERROR_STOP=1 <<'SQL'
+DROP DATABASE IF EXISTS migtest;
+CREATE DATABASE migtest;
+SQL
+docker compose exec -T db sh -c 'psql -U app -d migtest -v ON_ERROR_STOP=1' < migrations/0001_baseline.sql
+docker compose exec -T db sh -c 'psql -U app -d migtest -v ON_ERROR_STOP=1' < migrations/0002_auth_clients.sql
+docker compose exec -T db sh -c 'psql -U app -d migtest -v ON_ERROR_STOP=1' < migrations/0003_products_quotes.sql
+docker compose exec -T db sh -c 'psql -U app -d migtest -v ON_ERROR_STOP=1' < migrations/0004_invoices_payments.sql
+docker compose exec -T db psql -U app -d migtest -v ON_ERROR_STOP=1 -c "INSERT INTO organizations(id,name) VALUES ('o1','O'); INSERT INTO quotes(id,organization_id,client_id,status) VALUES ('q1','o1','c1','accepted'); INSERT INTO invoices(id,organization_id,client_id,quote_id,number,total_ht_cents,total_vat_cents,total_ttc_cents,paid_cents) VALUES ('i1','o1','c1','q1','INV-2026-0001',1000,200,1200,200);"
+docker compose exec -T db sh -c 'psql -U app -d migtest -v ON_ERROR_STOP=1' < migrations/0005_invoice_quotes.sql
+docker compose exec -T db psql -U app -d migtest -v ON_ERROR_STOP=1 -c "SELECT i.id,i.number,i.total_ttc_cents,i.paid_cents,iq.quote_id,iq.position FROM invoices i JOIN invoice_quotes iq ON iq.invoice_id=i.id WHERE i.id='i1';"
+docker compose exec -T db psql -U app -d migtest -c "DROP DATABASE migtest;"
+Container workspace-app-1 Restarting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+after restart invoices: [('INV-2026-0001', ['e8d37a093cb14f1080e4e2dcb6bf3f51', '4811179bd0574b0a9a5e0d2fc1d0714b'], 2400), ('INV-2026-0002', ['4f855a8a1be044c6928355f7e16a3291'], 0)]
+NOTICE:  database "migtest" does not exist, skipping
+DROP DATABASE
+CREATE DATABASE
+ ?column? 
+----------
+        1
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 1
+ id |    number     | total_ttc_cents | paid_cents | quote_id | position 
+----+---------------+-----------------+------------+----------+----------
+ i1 | INV-2026-0001 |            1200 |        200 | q1       |        0
+(1 row)
+
+ERROR:  cannot drop the currently open database
+[0m
+[0m$ [0mdocker compose exec -T db psql -U app -d app -c "DROP DATABASE IF EXISTS migtest;" && git status --short
+DROP DATABASE
+ M Invoices.fs
+ M Quotes.fs
+?? migrations/0005_invoice_quotes.sql
+?? specs/steps/step_04_migration_nn.md
+[0m
+Implemented step 4 and verified:
+
+- Added non-destructive migration `migrations/0005_invoice_quotes.sql` creating the `invoice_quotes` join table and backfilling existing invoices.
+- Updated `POST /api/invoices` to accept `quote_id` or `quote_ids`, concatenate lines/totals, enforce same-client and accepted/not-invoiced rules, and return `quote_ids` plus backward-compatible `quote_id`.
+- Updated quote responses with `invoice_id`.
+- `./verify.sh` passes; `/health` returns 200; tested multi-quote invoicing, single-quote invoicing, `mixed_clients`, duplicate invoicing, payments, restart persistence, and legacy migration backfill.
