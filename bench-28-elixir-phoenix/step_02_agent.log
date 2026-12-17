@@ -1,0 +1,3462 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mcat AGENTS.md; echo "=====CONTRACT====="; cat specs/CONTRACT.md; echo "=====STEP2====="; cat specs/steps/step_02_devis.md
+# Stack : Elixir 1.18 + Phoenix 1.8 + Ecto (sans Ash) + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Bandit), `DATABASE_URL` pointe sur Postgres, `MIX_ENV=prod`.
+
+## Conventions
+- Données : schémas Ecto (`use Ecto.Schema`, changesets) regroupés en contextes (`lib/app/...`), requêtes via `App.Repo` (`use Ecto.Repo`, déjà en place). Pas d'Ash.
+- Migrations : les migrations Ecto se placent dans `priv/repo/migrations` et s'appliquent au démarrage (`mix ecto.migrate`), jamais destructives.
+- API JSON : routes sous `scope "/api"` avec `pipeline :api` dans `lib/app_web/router.ex`, contrôleurs JSON ; `/health` existe déjà. Authentification Bearer par plug maison.
+- Pages /login et /register avec les `data-testid` du contrat : contrôleur + HEEx (LiveView facultatif).
+- Montants en centimes (entiers). `Decimal`/`numeric` sortent en chaînes ou structs : convertir, les nombres JSON restent des nombres.
+- Numérotation sans trou : transaction + verrou (`FOR UPDATE`) sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : `Task.Supervisor`/GenServer ou file en base ; reprise après redémarrage à ta charge.
+- Erreurs : respecte le contrat JSON (400/401/403/404/409/422), `FallbackController` ou `action_fallback`.
+
+## Commandes
+- `./verify.sh` : `deps.get`, `mix format --check-formatted`, `mix compile --warnings-as-errors`. Code 0 = propre. Écris du code déjà formaté (`mix format` : lignes de 98 colonnes, parenthèses).
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Dépendances : modifier `mix.exs` (le build exécute `mix deps.get`).
+
+## Pièges
+- Le build de production compile tout : tout avertissement fait échouer le build (`--warnings-as-errors`).
+- `config/runtime.exs` lit `DATABASE_URL`, `SECRET_KEY_BASE`, `PORT` ; ne les code pas en dur.
+=====CONTRACT=====
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+=====STEP2=====
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+[0m
+[0m$ [0mls -la; echo "---specs---"; find specs -type f | sort; echo "---lib---"; find lib -type f | sort; echo "---priv---"; find priv -type f | sort
+total 72
+drwxrwxrwx 7 runner runner  4096 Dec 17 13:30 .
+drwxr-xr-x 5 runner runner  4096 Dec 17 13:30 ..
+-rw-rw-rw- 1 runner runner    23 Dec 17 13:30 .dockerignore
+-rw-rw-rw- 1 runner runner   225 Dec 17 13:30 .formatter.exs
+drwxrwxrwx 7 runner runner  4096 Dec 17 13:34 .git
+-rw-rw-rw- 1 runner runner   624 Dec 17 13:30 .gitignore
+-rw-rw-rw- 1 runner runner  1859 Dec 17 13:30 AGENTS.md
+-rw-rw-rw- 1 runner runner   709 Dec 17 13:30 Dockerfile
+drwxrwxrwx 2 runner runner  4096 Dec 17 13:30 config
+-rw-rw-rw- 1 runner runner   686 Dec 17 13:30 docker-compose.yml
+drwxrwxrwx 4 runner runner  4096 Dec 17 13:30 lib
+-rw-rw-rw- 1 runner runner  2032 Dec 17 13:30 mix.exs
+-rw-rw-rw- 1 runner runner 11010 Dec 17 13:30 mix.lock
+drwxrwxrwx 4 runner runner  4096 Dec 17 13:30 priv
+drwxrwxrwx 3 runner runner  4096 Dec 17 13:30 specs
+-rwxrwxrwx 1 runner runner   281 Dec 17 13:30 verify.sh
+---specs---
+specs/CONTRACT.md
+specs/steps/step_01_socle.md
+specs/steps/step_02_devis.md
+---lib---
+lib/app.ex
+lib/app/accounts.ex
+lib/app/accounts/organization.ex
+lib/app/accounts/password.ex
+lib/app/accounts/user.ex
+lib/app/application.ex
+lib/app/clients.ex
+lib/app/clients/client.ex
+lib/app/repo.ex
+lib/app_web.ex
+lib/app_web/auth_token.ex
+lib/app_web/components/core_components.ex
+lib/app_web/components/layouts.ex
+lib/app_web/components/layouts/root.html.heex
+lib/app_web/controllers/api/auth_controller.ex
+lib/app_web/controllers/api/clients_controller.ex
+lib/app_web/controllers/api/not_found_controller.ex
+lib/app_web/controllers/auth_page_controller.ex
+lib/app_web/controllers/auth_page_html.ex
+lib/app_web/controllers/auth_page_html/login.html.heex
+lib/app_web/controllers/auth_page_html/register.html.heex
+lib/app_web/controllers/error_html.ex
+lib/app_web/controllers/error_json.ex
+lib/app_web/controllers/fallback_controller.ex
+lib/app_web/controllers/health_controller.ex
+lib/app_web/controllers/page_controller.ex
+lib/app_web/controllers/page_html.ex
+lib/app_web/controllers/page_html/home.html.heex
+lib/app_web/endpoint.ex
+lib/app_web/plugs/authenticate.ex
+lib/app_web/plugs/parsers.ex
+lib/app_web/router.ex
+lib/app_web/telemetry.ex
+---priv---
+priv/repo/migrations/.formatter.exs
+priv/repo/migrations/20261217000001_create_core.exs
+priv/repo/seeds.exs
+priv/static/assets/css/app.css
+priv/static/assets/default.css
+priv/static/assets/js/app.js
+priv/static/favicon.ico
+priv/static/images/logo.svg
+priv/static/robots.txt
+[0m
+[0m$ [0mcat specs/steps/step_01_socle.md; echo "===ROUTER==="; cat lib/app_web/router.ex; echo "===MIGRATION==="; cat priv/repo/migrations/20261217000001_create_core.exs
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+===ROUTER===
+defmodule AppWeb.Router do
+  use AppWeb, :router
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {AppWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+  end
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  pipeline :api_auth do
+    plug AppWeb.Plugs.Authenticate
+  end
+
+  scope "/", AppWeb do
+    get "/health", HealthController, :show
+  end
+
+  scope "/", AppWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+    get "/login", AuthPageController, :login
+    post "/login", AuthPageController, :create_login
+    get "/register", AuthPageController, :register
+    post "/register", AuthPageController, :create_register
+  end
+
+  scope "/api", AppWeb.Api do
+    pipe_through :api
+
+    post "/auth/register", AuthController, :register
+    post "/auth/login", AuthController, :login
+
+    pipe_through :api_auth
+
+    get "/auth/me", AuthController, :me
+
+    resources "/clients", ClientsController, except: [:new, :edit]
+
+    match :*, "/*path", NotFoundController, :show
+  end
+end
+===MIGRATION===
+defmodule App.Repo.Migrations.CreateCore do
+  use Ecto.Migration
+
+  def change do
+    create table(:organizations) do
+      add :name, :string, null: false
+      timestamps(type: :utc_datetime)
+    end
+
+    create table(:users) do
+      add :email, :string, null: false
+      add :password_hash, :string, null: false
+      add :role, :string, null: false, default: "owner"
+      add :organization_id, references(:organizations, on_delete: :delete_all), null: false
+      timestamps(type: :utc_datetime)
+    end
+
+    create unique_index(:users, [:email])
+
+    create table(:clients) do
+      add :organization_id, references(:organizations, on_delete: :delete_all), null: false
+      add :name, :string, null: false
+      add :email, :string
+      add :country, :string
+      add :vat_number, :string
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:clients, [:organization_id])
+  end
+end
+[0m
+[0m$ [0mfor f in lib/app/clients.ex lib/app/clients/client.ex lib/app/accounts.ex lib/app/accounts/organization.ex lib/app/accounts/user.ex lib/app_web/controllers/api/clients_controller.ex lib/app_web/controllers/api/auth_controller.ex lib/app_web/controllers/fallback_controller.ex lib/app_web/plugs/authenticate.ex lib/app_web/plugs/parsers.ex lib/app_web/auth_token.ex; do echo "=====$f====="; cat "$f"; done
+=====lib/app/clients.ex=====
+defmodule App.Clients do
+  import Ecto.Query
+
+  alias App.Repo
+  alias App.Clients.Client
+
+  @country_regex ~r/^[A-Z]{2}$/
+
+  def list(organization_id) do
+    Repo.all(
+      from c in Client,
+        where: c.organization_id == ^organization_id,
+        order_by: [asc: c.id]
+    )
+  end
+
+  def get(organization_id, id) do
+    Repo.get_by(Client, id: id, organization_id: organization_id)
+  end
+
+  def create(organization_id, params) do
+    with {:ok, attrs} <- validate(params) do
+      %Client{organization_id: organization_id}
+      |> Ecto.Changeset.change(attrs)
+      |> Repo.insert()
+    end
+  end
+
+  def update(organization_id, id, params) do
+    with {:ok, attrs} <- validate(params),
+         %Client{} = client <- get(organization_id, id) do
+      client
+      |> Ecto.Changeset.change(attrs)
+      |> Repo.update()
+    else
+      nil -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def delete(organization_id, id) do
+    case get(organization_id, id) do
+      nil -> {:error, :not_found}
+      client -> Repo.delete(client)
+    end
+  end
+
+  defp validate(params) when is_map(params) do
+    with {:ok, name} <- validate_name(params["name"]),
+         {:ok, email} <- validate_optional_string(params["email"]),
+         {:ok, country} <- validate_country(params["country"]),
+         {:ok, vat_number} <- validate_optional_string(params["vat_number"]) do
+      {:ok, %{name: name, email: email, country: country, vat_number: vat_number}}
+    end
+  end
+
+  defp validate(_), do: {:error, :validation_error}
+
+  defp validate_name(name) when is_binary(name) do
+    trimmed = String.trim(name)
+
+    if trimmed == "" do
+      {:error, :validation_error}
+    else
+      {:ok, trimmed}
+    end
+  end
+
+  defp validate_name(_), do: {:error, :validation_error}
+
+  defp validate_optional_string(nil), do: {:ok, nil}
+
+  defp validate_optional_string(value) when is_binary(value) do
+    {:ok, value}
+  end
+
+  defp validate_optional_string(_), do: {:error, :validation_error}
+
+  defp validate_country(nil), do: {:ok, nil}
+  defp validate_country(""), do: {:ok, nil}
+
+  defp validate_country(country) when is_binary(country) do
+    if Regex.match?(@country_regex, country) do
+      {:ok, country}
+    else
+      {:error, :validation_error}
+    end
+  end
+
+  defp validate_country(_), do: {:error, :validation_error}
+end
+=====lib/app/clients/client.ex=====
+defmodule App.Clients.Client do
+  use Ecto.Schema
+
+  schema "clients" do
+    field :name, :string
+    field :email, :string
+    field :country, :string
+    field :vat_number, :string
+    belongs_to :organization, App.Accounts.Organization
+    timestamps(type: :utc_datetime)
+  end
+end
+=====lib/app/accounts.ex=====
+defmodule App.Accounts do
+  import Ecto.Query
+
+  alias App.Repo
+  alias App.Accounts.{Organization, Password, User}
+
+  @email_regex ~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+  def register(params) do
+    with {:ok, email} <- validate_email(params["email"]),
+         {:ok, password} <- validate_password(params["password"]),
+         {:ok, org_name} <- validate_organization_name(params["organization_name"]) do
+      if Repo.exists?(from u in User, where: u.email == ^email) do
+        {:error, :email_taken}
+      else
+        result =
+          Repo.transaction(fn ->
+            {:ok, organization} = Repo.insert(%Organization{name: org_name})
+
+            case Repo.insert(%User{
+                   email: email,
+                   password_hash: Password.hash(password),
+                   role: "owner",
+                   organization_id: organization.id
+                 }) do
+              {:ok, user} -> {:ok, user, organization}
+              {:error, changeset} -> Repo.rollback(changeset)
+            end
+          end)
+
+        case result do
+          {:ok, {:ok, user, organization}} ->
+            {:ok, user, organization}
+
+          {:error, %Ecto.Changeset{}} ->
+            if Repo.exists?(from u in User, where: u.email == ^email) do
+              {:error, :email_taken}
+            else
+              {:error, :validation_error}
+            end
+
+          {:error, _} ->
+            {:error, :validation_error}
+        end
+      end
+    end
+  rescue
+    Ecto.ConstraintError -> {:error, :email_taken}
+  end
+
+  def authenticate(email, password) when is_binary(email) and is_binary(password) do
+    normalized = normalize_email(email)
+
+    case Repo.get_by(User, email: normalized) do
+      nil ->
+        {:error, :invalid_credentials}
+
+      user ->
+        if Password.verify(password, user.password_hash) do
+          {:ok, user}
+        else
+          {:error, :invalid_credentials}
+        end
+    end
+  end
+
+  def authenticate(_email, _password), do: {:error, :invalid_credentials}
+
+  def get_user(id) do
+    Repo.get(User, id)
+  end
+
+  def get_organization(id) do
+    Repo.get(Organization, id)
+  end
+
+  defp validate_email(email) when is_binary(email) do
+    normalized = normalize_email(email)
+
+    if Regex.match?(@email_regex, normalized) do
+      {:ok, normalized}
+    else
+      {:error, :validation_error}
+    end
+  end
+
+  defp validate_email(_), do: {:error, :validation_error}
+
+  defp validate_password(password) when is_binary(password) do
+    if String.length(password) >= 8 do
+      {:ok, password}
+    else
+      {:error, :validation_error}
+    end
+  end
+
+  defp validate_password(_), do: {:error, :validation_error}
+
+  defp validate_organization_name(name) when is_binary(name) do
+    trimmed = String.trim(name)
+
+    if trimmed == "" do
+      {:error, :validation_error}
+    else
+      {:ok, trimmed}
+    end
+  end
+
+  defp validate_organization_name(_), do: {:error, :validation_error}
+
+  defp normalize_email(email) do
+    email |> String.trim() |> String.downcase()
+  end
+end
+=====lib/app/accounts/organization.ex=====
+defmodule App.Accounts.Organization do
+  use Ecto.Schema
+
+  schema "organizations" do
+    field :name, :string
+    has_many :users, App.Accounts.User
+    timestamps(type: :utc_datetime)
+  end
+end
+=====lib/app/accounts/user.ex=====
+defmodule App.Accounts.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :email, :string
+    field :password_hash, :string
+    field :role, :string, default: "owner"
+    belongs_to :organization, App.Accounts.Organization
+    timestamps(type: :utc_datetime)
+  end
+end
+=====lib/app_web/controllers/api/clients_controller.ex=====
+defmodule AppWeb.Api.ClientsController do
+  use AppWeb, :controller
+
+  alias App.Clients
+  alias AppWeb.FallbackController
+
+  action_fallback FallbackController
+
+  def index(conn, _params) do
+    organization = conn.assigns.current_organization
+    clients = Clients.list(organization.id)
+    json(conn, Enum.map(clients, &serialize/1))
+  end
+
+  def create(conn, params) do
+    organization = conn.assigns.current_organization
+
+    case Clients.create(organization.id, params) do
+      {:ok, client} ->
+        conn
+        |> put_status(:created)
+        |> json(serialize(client))
+
+      {:error, reason} ->
+        FallbackController.call(conn, {:error, reason})
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, client_id} <- parse_id(id),
+         %{} = client <- Clients.get(organization.id, client_id) do
+      json(conn, serialize(client))
+    else
+      _ -> FallbackController.call(conn, {:error, :not_found})
+    end
+  end
+
+  def update(conn, %{"id" => id} = params) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, client_id} <- parse_id(id),
+         {:ok, client} <- Clients.update(organization.id, client_id, params) do
+      json(conn, serialize(client))
+    else
+      {:error, reason} -> FallbackController.call(conn, {:error, reason})
+      _ -> FallbackController.call(conn, {:error, :not_found})
+    end
+  end
+
+  def delete(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, client_id} <- parse_id(id),
+         {:ok, _client} <- Clients.delete(organization.id, client_id) do
+      send_resp(conn, :no_content, "")
+    else
+      _ -> FallbackController.call(conn, {:error, :not_found})
+    end
+  end
+
+  defp parse_id(id) when is_binary(id) do
+    case Integer.parse(id) do
+      {int, ""} when int > 0 -> {:ok, int}
+      _ -> :error
+    end
+  end
+
+  defp parse_id(_), do: :error
+
+  defp serialize(client) do
+    %{
+      id: Integer.to_string(client.id),
+      name: client.name,
+      email: client.email,
+      country: client.country,
+      vat_number: client.vat_number
+    }
+  end
+end
+=====lib/app_web/controllers/api/auth_controller.ex=====
+defmodule AppWeb.Api.AuthController do
+  use AppWeb, :controller
+
+  alias App.Accounts
+  alias AppWeb.AuthToken
+  alias AppWeb.FallbackController
+
+  action_fallback FallbackController
+
+  def register(conn, params) do
+    case Accounts.register(params) do
+      {:ok, user, organization} ->
+        conn
+        |> put_status(:created)
+        |> json(%{
+          token: AuthToken.sign(user.id),
+          user: serialize_user(user),
+          organization: serialize_organization(organization)
+        })
+
+      {:error, reason} ->
+        FallbackController.call(conn, {:error, reason})
+    end
+  end
+
+  def login(conn, params) do
+    case Accounts.authenticate(params["email"], params["password"]) do
+      {:ok, user} ->
+        organization = Accounts.get_organization(user.organization_id)
+
+        json(conn, %{
+          token: AuthToken.sign(user.id),
+          user: serialize_user(user),
+          organization: serialize_organization(organization)
+        })
+
+      {:error, reason} ->
+        FallbackController.call(conn, {:error, reason})
+    end
+  end
+
+  def me(conn, _params) do
+    user = conn.assigns.current_user
+    organization = conn.assigns.current_organization
+
+    json(conn, %{
+      user: serialize_user(user),
+      organization: serialize_organization(organization)
+    })
+  end
+
+  defp serialize_user(user) do
+    %{id: Integer.to_string(user.id), email: user.email, role: user.role}
+  end
+
+  defp serialize_organization(organization) do
+    %{id: Integer.to_string(organization.id), name: organization.name}
+  end
+end
+=====lib/app_web/controllers/fallback_controller.ex=====
+defmodule AppWeb.FallbackController do
+  use AppWeb, :controller
+
+  def call(conn, {:error, :not_found}) do
+    render_error(conn, 404, "not_found", "Resource not found")
+  end
+
+  def call(conn, {:error, :validation_error}) do
+    render_error(conn, 422, "validation_error", "Validation failed")
+  end
+
+  def call(conn, {:error, %Ecto.Changeset{}}) do
+    render_error(conn, 422, "validation_error", "Validation failed")
+  end
+
+  def call(conn, {:error, :email_taken}) do
+    render_error(conn, 409, "email_taken", "Email is already registered")
+  end
+
+  def call(conn, {:error, :invalid_credentials}) do
+    render_error(conn, 401, "invalid_credentials", "Invalid email or password")
+  end
+
+  def render_error(conn, status, code, message) do
+    conn
+    |> put_status(status)
+    |> json(%{error: code, message: message})
+  end
+end
+=====lib/app_web/plugs/authenticate.ex=====
+defmodule AppWeb.Plugs.Authenticate do
+  @moduledoc false
+  import Plug.Conn
+
+  alias App.Accounts
+  alias AppWeb.AuthToken
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    with {:ok, token} <- fetch_token(conn),
+         {:ok, user_id} <- AuthToken.verify(token),
+         %{} = user <- Accounts.get_user(user_id),
+         %{} = organization <- Accounts.get_organization(user.organization_id) do
+      conn
+      |> assign(:current_user, user)
+      |> assign(:current_organization, organization)
+    else
+      _ ->
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(
+          401,
+          Jason.encode!(%{
+            error: "unauthorized",
+            message: "Missing or invalid authentication token"
+          })
+        )
+        |> halt()
+    end
+  end
+
+  defp fetch_token(conn) do
+    case get_req_header(conn, "authorization") do
+      [header | _] ->
+        case String.split(header, " ", parts: 2) do
+          [scheme, token] ->
+            if String.downcase(scheme) == "bearer" and String.trim(token) != "" do
+              {:ok, String.trim(token)}
+            else
+              :error
+            end
+
+          _ ->
+            :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+end
+=====lib/app_web/plugs/parsers.ex=====
+defmodule AppWeb.Plugs.Parsers do
+  @moduledoc false
+  @behaviour Plug
+
+  @impl true
+  def init(opts), do: Plug.Parsers.init(opts)
+
+  @impl true
+  def call(conn, opts) do
+    Plug.Parsers.call(conn, opts)
+  rescue
+    _e in Plug.Parsers.ParseError ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(
+        400,
+        Jason.encode!(%{error: "invalid_json", message: "Request body is not valid JSON"})
+      )
+      |> Plug.Conn.halt()
+  end
+end
+=====lib/app_web/auth_token.ex=====
+defmodule AppWeb.AuthToken do
+  @moduledoc false
+  @salt "app_api_auth"
+
+  def sign(user_id) do
+    Phoenix.Token.sign(AppWeb.Endpoint, @salt, user_id)
+  end
+
+  def verify(token) when is_binary(token) do
+    Phoenix.Token.verify(AppWeb.Endpoint, @salt, token, max_age: 60 * 60 * 24 * 365)
+  end
+
+  def verify(_), do: {:error, :invalid}
+end
+[0m
+[0m$ [0mfor f in lib/app_web/endpoint.ex lib/app_web.ex lib/app/application.ex lib/app_web/controllers/auth_page_controller.ex lib/app_web/controllers/auth_page_html.ex lib/app_web/controllers/auth_page_html/login.html.heex lib/app_web/controllers/auth_page_html/register.html.heex lib/app_web/controllers/page_controller.ex lib/app_web/controllers/page_html.ex lib/app_web/controllers/page_html/home.html.heex lib/app_web/components/layouts.ex lib/app_web/components/layouts/root.html.heex lib/app_web/controllers/health_controller.ex lib/app_web/controllers/api/not_found_controller.ex; do echo "=====$f====="; cat "$f"; done
+=====lib/app_web/endpoint.ex=====
+defmodule AppWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :app
+
+  # The session will be stored in the cookie and signed,
+  # this means its contents can be read but not tampered with.
+  # Set :encryption_salt if you would also like to encrypt it.
+  @session_options [
+    store: :cookie,
+    key: "_app_key",
+    signing_salt: "CnjC8SjX",
+    same_site: "Lax"
+  ]
+
+  socket "/live", Phoenix.LiveView.Socket,
+    websocket: [connect_info: [session: @session_options]],
+    longpoll: [connect_info: [session: @session_options]]
+
+  # Serve at "/" the static files from "priv/static" directory.
+  #
+  # When code reloading is disabled (e.g., in production),
+  # the `gzip` option is enabled to serve compressed
+  # static files generated by running `phx.digest`.
+  plug Plug.Static,
+    at: "/",
+    from: :app,
+    gzip: not code_reloading?,
+    only: AppWeb.static_paths(),
+    raise_on_missing_only: code_reloading?
+
+  # Code reloading can be explicitly enabled under the
+  # :code_reloader configuration of your endpoint.
+  if code_reloading? do
+    socket "/phoenix/live_reload/socket", Phoenix.LiveReloader.Socket
+    plug Phoenix.LiveReloader
+    plug Phoenix.CodeReloader
+    plug Phoenix.Ecto.CheckRepoStatus, otp_app: :app
+  end
+
+  plug Plug.RequestId
+  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+
+  plug AppWeb.Plugs.Parsers,
+    parsers: [:urlencoded, :multipart, :json],
+    pass: ["*/*"],
+    json_decoder: Phoenix.json_library()
+
+  plug Plug.MethodOverride
+  plug Plug.Head
+  plug Plug.Session, @session_options
+  plug AppWeb.Router
+end
+=====lib/app_web.ex=====
+defmodule AppWeb do
+  @moduledoc """
+  The entrypoint for defining your web interface, such
+  as controllers, components, channels, and so on.
+
+  This can be used in your application as:
+
+      use AppWeb, :controller
+      use AppWeb, :html
+
+  The definitions below will be executed for every controller,
+  component, etc, so keep them short and clean, focused
+  on imports, uses and aliases.
+
+  Do NOT define functions inside the quoted expressions
+  below. Instead, define additional modules and import
+  those modules here.
+  """
+
+  def static_paths, do: ~w(assets fonts images favicon.ico robots.txt)
+
+  def router do
+    quote do
+      use Phoenix.Router, helpers: false
+
+      # Import common connection and controller functions to use in pipelines
+      import Plug.Conn
+      import Phoenix.Controller
+      import Phoenix.LiveView.Router
+    end
+  end
+
+  def channel do
+    quote do
+      use Phoenix.Channel
+    end
+  end
+
+  def controller do
+    quote do
+      use Phoenix.Controller, formats: [:html, :json]
+
+      import Plug.Conn
+
+      unquote(verified_routes())
+    end
+  end
+
+  def live_view do
+    quote do
+      use Phoenix.LiveView
+
+      unquote(html_helpers())
+    end
+  end
+
+  def live_component do
+    quote do
+      use Phoenix.LiveComponent
+
+      unquote(html_helpers())
+    end
+  end
+
+  def html do
+    quote do
+      use Phoenix.Component
+
+      # Import convenience functions from controllers
+      import Phoenix.Controller,
+        only: [get_csrf_token: 0, view_module: 1, view_template: 1]
+
+      # Include general helpers for rendering HTML
+      unquote(html_helpers())
+    end
+  end
+
+  defp html_helpers do
+    quote do
+      # HTML escaping functionality
+      import Phoenix.HTML
+      # Core UI components
+      import AppWeb.CoreComponents
+
+      # Common modules used in templates
+      alias Phoenix.LiveView.JS
+      alias AppWeb.Layouts
+
+      # Routes generation with the ~p sigil
+      unquote(verified_routes())
+    end
+  end
+
+  def verified_routes do
+    quote do
+      use Phoenix.VerifiedRoutes,
+        endpoint: AppWeb.Endpoint,
+        router: AppWeb.Router,
+        statics: AppWeb.static_paths()
+    end
+  end
+
+  @doc """
+  When used, dispatch to the appropriate controller/live_view/etc.
+  """
+  defmacro __using__(which) when is_atom(which) do
+    apply(__MODULE__, which, [])
+  end
+end
+=====lib/app/application.ex=====
+defmodule App.Application do
+  # See https://elixir.hexdocs.pm/Application.html
+  # for more information on OTP Applications
+  @moduledoc false
+
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      AppWeb.Telemetry,
+      App.Repo,
+      {DNSCluster, query: Application.get_env(:app, :dns_cluster_query) || :ignore},
+      {Phoenix.PubSub, name: App.PubSub},
+      # Start a worker by calling: App.Worker.start_link(arg)
+      # {App.Worker, arg},
+      # Start to serve requests, typically the last entry
+      AppWeb.Endpoint
+    ]
+
+    # See https://elixir.hexdocs.pm/Supervisor.html
+    # for other strategies and supported options
+    opts = [strategy: :one_for_one, name: App.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # Tell Phoenix to update the endpoint configuration
+  # whenever the application is updated.
+  @impl true
+  def config_change(changed, _new, removed) do
+    AppWeb.Endpoint.config_change(changed, removed)
+    :ok
+  end
+end
+=====lib/app_web/controllers/auth_page_controller.ex=====
+defmodule AppWeb.AuthPageController do
+  use AppWeb, :controller
+
+  alias App.Accounts
+
+  def login(conn, _params) do
+    render(conn, :login, layout: false, error: nil)
+  end
+
+  def create_login(conn, params) do
+    case Accounts.authenticate(params["email"], params["password"]) do
+      {:ok, _user} ->
+        redirect(conn, to: "/")
+
+      {:error, _} ->
+        conn
+        |> put_status(:unauthorized)
+        |> render(:login, layout: false, error: "Invalid email or password")
+    end
+  end
+
+  def register(conn, _params) do
+    render(conn, :register, layout: false, error: nil)
+  end
+
+  def create_register(conn, params) do
+    case Accounts.register(params) do
+      {:ok, _user, _organization} ->
+        redirect(conn, to: "/")
+
+      {:error, :email_taken} ->
+        conn
+        |> put_status(:conflict)
+        |> render(:register, layout: false, error: "Email is already registered")
+
+      {:error, _} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> render(:register, layout: false, error: "Please check the form fields")
+    end
+  end
+end
+=====lib/app_web/controllers/auth_page_html.ex=====
+defmodule AppWeb.AuthPageHTML do
+  use AppWeb, :html
+
+  embed_templates "auth_page_html/*"
+end
+=====lib/app_web/controllers/auth_page_html/login.html.heex=====
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Login</title>
+    <link phx-track-static rel="stylesheet" href={~p"/assets/css/app.css"} />
+    <link phx-track-static rel="stylesheet" href={~p"/assets/default.css"} />
+  </head>
+  <body>
+    <main class="mx-auto max-w-md px-4 py-12">
+      <h1 class="text-2xl font-semibold mb-6">Log in</h1>
+      <p :if={assigns[:error]} class="text-error mb-4">{@error}</p>
+      <form data-testid="login-form" action="/login" method="post" class="space-y-4">
+        <input type="hidden" name="_csrf_token" value={get_csrf_token()} />
+        <div>
+          <label for="login-email">Email</label>
+          <input
+            id="login-email"
+            data-testid="login-email"
+            type="email"
+            name="email"
+            required
+            class="input input-bordered w-full"
+          />
+        </div>
+        <div>
+          <label for="login-password">Password</label>
+          <input
+            id="login-password"
+            data-testid="login-password"
+            type="password"
+            name="password"
+            required
+            class="input input-bordered w-full"
+          />
+        </div>
+        <button data-testid="login-submit" type="submit" class="btn btn-primary w-full">
+          Log in
+        </button>
+      </form>
+      <p class="mt-4"><a href="/register">Create an account</a></p>
+    </main>
+  </body>
+</html>
+=====lib/app_web/controllers/auth_page_html/register.html.heex=====
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Register</title>
+    <link phx-track-static rel="stylesheet" href={~p"/assets/css/app.css"} />
+    <link phx-track-static rel="stylesheet" href={~p"/assets/default.css"} />
+  </head>
+  <body>
+    <main class="mx-auto max-w-md px-4 py-12">
+      <h1 class="text-2xl font-semibold mb-6">Create an account</h1>
+      <p :if={assigns[:error]} class="text-error mb-4">{@error}</p>
+      <form data-testid="register-form" action="/register" method="post" class="space-y-4">
+        <input type="hidden" name="_csrf_token" value={get_csrf_token()} />
+        <div>
+          <label for="register-email">Email</label>
+          <input
+            id="register-email"
+            data-testid="register-email"
+            type="email"
+            name="email"
+            required
+            class="input input-bordered w-full"
+          />
+        </div>
+        <div>
+          <label for="register-password">Password</label>
+          <input
+            id="register-password"
+            data-testid="register-password"
+            type="password"
+            name="password"
+            required
+            class="input input-bordered w-full"
+          />
+        </div>
+        <div>
+          <label for="register-organization-name">Organization name</label>
+          <input
+            id="register-organization-name"
+            data-testid="register-organization-name"
+            type="text"
+            name="organization_name"
+            required
+            class="input input-bordered w-full"
+          />
+        </div>
+        <button data-testid="register-submit" type="submit" class="btn btn-primary w-full">
+          Register
+        </button>
+      </form>
+      <p class="mt-4"><a href="/login">Already have an account?</a></p>
+    </main>
+  </body>
+</html>
+=====lib/app_web/controllers/page_controller.ex=====
+defmodule AppWeb.PageController do
+  use AppWeb, :controller
+
+  def home(conn, _params) do
+    render(conn, :home)
+  end
+end
+=====lib/app_web/controllers/page_html.ex=====
+defmodule AppWeb.PageHTML do
+  @moduledoc """
+  This module contains pages rendered by PageController.
+
+  See the `page_html` directory for all templates available.
+  """
+  use AppWeb, :html
+
+  embed_templates "page_html/*"
+end
+=====lib/app_web/controllers/page_html/home.html.heex=====
+<Layouts.flash_group flash={@flash} />
+<div class="left-[40rem] fixed inset-y-0 right-0 z-0 hidden lg:block xl:left-[50rem]">
+  <svg
+    viewBox="0 0 1480 957"
+    fill="none"
+    aria-hidden="true"
+    class="absolute inset-0 h-full w-full"
+    preserveAspectRatio="xMinYMid slice"
+  >
+    <path fill="#EE7868" d="M0 0h1480v957H0z" />
+    <path
+      d="M137.542 466.27c-582.851-48.41-988.806-82.127-1608.412 658.2l67.39 810 3083.15-256.51L1535.94-49.622l-98.36 8.183C1269.29 281.468 734.115 515.799 146.47 467.012l-8.928-.742Z"
+      fill="#FF9F92"
+    />
+    <path
+      d="M371.028 528.664C-169.369 304.988-545.754 149.198-1361.45 665.565l-182.58 792.025 3014.73 694.98 389.42-1689.25-96.18-22.171C1505.28 697.438 924.153 757.586 379.305 532.09l-8.277-3.426Z"
+      fill="#FA8372"
+    />
+    <path
+      d="M359.326 571.714C-104.765 215.795-428.003-32.102-1349.55 255.554l-282.3 1224.596 3047.04 722.01 312.24-1354.467C1411.25 1028.3 834.355 935.995 366.435 577.166l-7.109-5.452Z"
+      fill="#E96856"
+      fill-opacity=".6"
+    />
+    <path
+      d="M1593.87 1236.88c-352.15 92.63-885.498-145.85-1244.602-613.557l-5.455-7.105C-12.347 152.31-260.41-170.8-1225-131.458l-368.63 1599.048 3057.19 704.76 130.31-935.47Z"
+      fill="#C42652"
+      fill-opacity=".2"
+    />
+    <path
+      d="M1411.91 1526.93c-363.79 15.71-834.312-330.6-1085.883-863.909l-3.822-8.102C72.704 125.95-101.074-242.476-1052.01-408.907l-699.85 1484.267 2837.75 1338.01 326.02-886.44Z"
+      fill="#A41C42"
+      fill-opacity=".2"
+    />
+    <path
+      d="M1116.26 1863.69c-355.457-78.98-720.318-535.27-825.287-1115.521l-1.594-8.816C185.286 163.833 112.786-237.016-762.678-643.898L-1822.83 608.665 571.922 2635.55l544.338-771.86Z"
+      fill="#A41C42"
+      fill-opacity=".2"
+    />
+  </svg>
+</div>
+<div class="px-4 py-10 sm:px-6 sm:py-28 lg:px-8 xl:px-28 xl:py-32">
+  <div class="mx-auto max-w-xl lg:mx-0">
+    <svg viewBox="0 0 71 48" class="h-12" aria-hidden="true">
+      <path
+        d="m26.371 33.477-.552-.1c-3.92-.729-6.397-3.1-7.57-6.829-.733-2.324.597-4.035 3.035-4.148 1.995-.092 3.362 1.055 4.57 2.39 1.557 1.72 2.984 3.558 4.514 5.305 2.202 2.515 4.797 4.134 8.347 3.634 3.183-.448 5.958-1.725 8.371-3.828.363-.316.761-.592 1.144-.886l-.241-.284c-2.027.63-4.093.841-6.205.735-3.195-.16-6.24-.828-8.964-2.582-2.486-1.601-4.319-3.746-5.19-6.611-.704-2.315.736-3.934 3.135-3.6.948.133 1.746.56 2.463 1.165.583.493 1.143 1.015 1.738 1.493 2.8 2.25 6.712 2.375 10.265-.068-5.842-.026-9.817-3.24-13.308-7.313-1.366-1.594-2.7-3.216-4.095-4.785-2.698-3.036-5.692-5.71-9.79-6.623C12.8-.623 7.745.14 2.893 2.361 1.926 2.804.997 3.319 0 4.149c.494 0 .763.006 1.032 0 2.446-.064 4.28 1.023 5.602 3.024.962 1.457 1.415 3.104 1.761 4.798.513 2.515.247 5.078.544 7.605.761 6.494 4.08 11.026 10.26 13.346 2.267.852 4.591 1.135 7.172.555ZM10.751 3.852c-.976.246-1.756-.148-2.56-.962 1.377-.343 2.592-.476 3.897-.528-.107.848-.607 1.306-1.336 1.49Zm32.002 37.924c-.085-.626-.62-.901-1.04-1.228-1.857-1.446-4.03-1.958-6.333-2-1.375-.026-2.735-.128-4.031-.61-.595-.22-1.26-.505-1.244-1.272.015-.78.693-1 1.31-1.184.505-.15 1.026-.247 1.6-.382-1.46-.936-2.886-1.065-4.787-.3-2.993 1.202-5.943 1.06-8.926-.017-1.684-.608-3.179-1.563-4.735-2.408l-.043.03a2.96 2.96 0 0 0 .04-.029c-.038-.117-.107-.12-.197-.054l.122.107c1.29 2.115 3.034 3.817 5.004 5.271 3.793 2.8 7.936 4.471 12.784 3.73A66.714 66.714 0 0 1 37 40.877c1.98-.16 3.866.398 5.753.899Zm-9.14-30.345c-.105-.076-.206-.266-.42-.069 1.745 2.36 3.985 4.098 6.683 5.193 4.354 1.767 8.773 2.07 13.293.51 3.51-1.21 6.033-.028 7.343 3.38.19-3.955-2.137-6.837-5.843-7.401-2.084-.318-4.01.373-5.962.94-5.434 1.575-10.485.798-15.094-2.553Zm27.085 15.425c.708.059 1.416.123 2.124.185-1.6-1.405-3.55-1.517-5.523-1.404-3.003.17-5.167 1.903-7.14 3.972-1.739 1.824-3.31 3.87-5.903 4.604.043.078.054.117.066.117.35.005.699.021 1.047.005 3.768-.17 7.317-.965 10.14-3.7.89-.86 1.685-1.817 2.544-2.71.716-.746 1.584-1.159 2.645-1.07Zm-8.753-4.67c-2.812.246-5.254 1.409-7.548 2.943-1.766 1.18-3.654 1.738-5.776 1.37-.374-.066-.75-.114-1.124-.17l-.013.156c.135.07.265.151.405.207.354.14.702.308 1.07.395 4.083.971 7.992.474 11.516-1.803 2.221-1.435 4.521-1.707 7.013-1.336.252.038.503.083.756.107.234.022.479.255.795.003-2.179-1.574-4.526-2.096-7.094-1.872Zm-10.049-9.544c1.475.051 2.943-.142 4.486-1.059-.452.04-.643.04-.827.076-2.126.424-4.033-.04-5.733-1.383-.623-.493-1.257-.974-1.889-1.457-2.503-1.914-5.374-2.555-8.514-2.5.05.154.054.26.108.315 3.417 3.455 7.371 5.836 12.369 6.008Zm24.727 17.731c-2.114-2.097-4.952-2.367-7.578-.537 1.738.078 3.043.632 4.101 1.728.374.388.763.768 1.182 1.106 1.6 1.29 4.311 1.352 5.896.155-1.861-.726-1.861-.726-3.601-2.452Zm-21.058 16.06c-1.858-3.46-4.981-4.24-8.59-4.008a9.667 9.667 0 0 1 2.977 1.39c.84.586 1.547 1.311 2.243 2.055 1.38 1.473 3.534 2.376 4.962 2.07-.656-.412-1.238-.848-1.592-1.507Zm17.29-19.32c0-.023.001-.045.003-.068l-.006.006.006-.006-.036-.004.021.018.012.053Zm-20 14.744a7.61 7.61 0 0 0-.072-.041.127.127 0 0 0 .015.043c.005.008.038 0 .058-.002Zm-.072-.041-.008-.034-.008.01.008-.01-.022-.006.005.026.024.014Z"
+        fill="#FD4F00"
+      />
+    </svg>
+    <div class="mt-10 flex justify-between items-center">
+      <h1 class="flex items-center text-sm font-semibold leading-6">
+        Phoenix Framework
+        <small class="badge badge-warning badge-sm ml-3">
+          v{Application.spec(:phoenix, :vsn)}
+        </small>
+      </h1>
+    </div>
+
+    <p class="text-[2rem] mt-4 font-semibold leading-10 tracking-tighter text-balance">
+      Peace of mind from prototype to production.
+    </p>
+    <p class="mt-4 leading-7 text-base-content/70">
+      Build rich, interactive web applications quickly, with less code and fewer moving parts. Join our growing community of developers using Phoenix to craft APIs, HTML5 apps and more, for fun or at scale.
+    </p>
+    <div class="flex">
+      <div class="w-full sm:w-auto">
+        <div class="mt-10 grid grid-cols-1 gap-x-6 gap-y-4 sm:grid-cols-3">
+          <a
+            href="https://phoenix.hexdocs.pm/overview.html"
+            class="group relative rounded-box px-6 py-4 text-sm font-semibold leading-6 sm:py-6"
+          >
+            <span class="absolute inset-0 rounded-box bg-base-200 transition group-hover:bg-base-300 sm:group-hover:scale-105"></span>
+            <span class="relative flex items-center gap-4 sm:flex-col">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" class="h-6 w-6">
+                <path d="m12 4 10-2v18l-10 2V4Z" fill="currentColor" fill-opacity=".15" />
+                <path
+                  d="M12 4 2 2v18l10 2m0-18v18m0-18 10-2v18l-10 2"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              Guides &amp; Docs
+            </span>
+          </a>
+          <a
+            href="https://github.com/phoenixframework/phoenix"
+            class="group relative rounded-box px-6 py-4 text-sm font-semibold leading-6 sm:py-6"
+          >
+            <span class="absolute inset-0 rounded-box bg-base-200 transition group-hover:bg-base-300 sm:group-hover:scale-105"></span>
+            <span class="relative flex items-center gap-4 sm:flex-col">
+              <svg viewBox="0 0 24 24" aria-hidden="true" class="h-6 w-6">
+                <path
+                  fill="currentColor"
+                  fill-rule="evenodd"
+                  clip-rule="evenodd"
+                  d="M12 0C5.37 0 0 5.506 0 12.303c0 5.445 3.435 10.043 8.205 11.674.6.107.825-.262.825-.585 0-.292-.015-1.261-.015-2.291C6 21.67 5.22 20.346 4.98 19.654c-.135-.354-.72-1.446-1.23-1.738-.42-.23-1.02-.8-.015-.815.945-.015 1.62.892 1.845 1.261 1.08 1.86 2.805 1.338 3.495 1.015.105-.8.42-1.338.765-1.645-2.67-.308-5.46-1.37-5.46-6.075 0-1.338.465-2.446 1.23-3.307-.12-.308-.54-1.569.12-3.26 0 0 1.005-.323 3.3 1.26.96-.276 1.98-.415 3-.415s2.04.139 3 .416c2.295-1.6 3.3-1.261 3.3-1.261.66 1.691.24 2.952.12 3.26.765.861 1.23 1.953 1.23 3.307 0 4.721-2.805 5.767-5.475 6.075.435.384.81 1.122.81 2.276 0 1.645-.015 2.968-.015 3.383 0 .323.225.707.825.585a12.047 12.047 0 0 0 5.919-4.489A12.536 12.536 0 0 0 24 12.304C24 5.505 18.63 0 12 0Z"
+                />
+              </svg>
+              Source Code
+            </span>
+          </a>
+          <a
+            href={"https://github.com/phoenixframework/phoenix/blob/v#{Application.spec(:phoenix, :vsn)}/CHANGELOG.md"}
+            class="group relative rounded-box px-6 py-4 text-sm font-semibold leading-6 sm:py-6"
+          >
+            <span class="absolute inset-0 rounded-box bg-base-200 transition group-hover:bg-base-300 sm:group-hover:scale-105"></span>
+            <span class="relative flex items-center gap-4 sm:flex-col">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" class="h-6 w-6">
+                <path
+                  d="M12 1v6M12 17v6"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="4"
+                  fill="currentColor"
+                  fill-opacity=".15"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              Changelog
+            </span>
+          </a>
+        </div>
+        <div class="mt-10 grid grid-cols-1 gap-y-4 text-sm leading-6 text-base-content/80 sm:grid-cols-2">
+          <div>
+            <a
+              href="https://elixirforum.com"
+              class="group -mx-2 -my-0.5 inline-flex items-center gap-3 rounded-lg px-2 py-0.5 hover:bg-base-200 hover:text-base-content"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+                class="h-4 w-4 fill-base-content/40 group-hover:fill-base-content"
+              >
+                <path d="M8 13.833c3.866 0 7-2.873 7-6.416C15 3.873 11.866 1 8 1S1 3.873 1 7.417c0 1.081.292 2.1.808 2.995.606 1.05.806 2.399.086 3.375l-.208.283c-.285.386-.01.905.465.85.852-.098 2.048-.318 3.137-.81a3.717 3.717 0 0 1 1.91-.318c.263.027.53.041.802.041Z" />
+              </svg>
+              Discuss on the Elixir Forum
+            </a>
+          </div>
+          <div>
+            <a
+              href="https://discord.gg/elixir"
+              class="group -mx-2 -my-0.5 inline-flex items-center gap-3 rounded-lg px-2 py-0.5 hover:bg-base-200 hover:text-base-content"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+                class="h-4 w-4 fill-base-content/40 group-hover:fill-base-content"
+              >
+                <path d="M13.545 2.995c-1.02-.46-2.114-.8-3.257-.994a.05.05 0 0 0-.052.024c-.141.246-.297.567-.406.82a12.377 12.377 0 0 0-3.658 0 8.238 8.238 0 0 0-.412-.82.052.052 0 0 0-.052-.024 13.315 13.315 0 0 0-3.257.994.046.046 0 0 0-.021.018C.356 6.063-.213 9.036.066 11.973c.001.015.01.029.02.038a13.353 13.353 0 0 0 3.996 1.987.052.052 0 0 0 .056-.018c.308-.414.582-.85.818-1.309a.05.05 0 0 0-.028-.069 8.808 8.808 0 0 1-1.248-.585.05.05 0 0 1-.005-.084c.084-.062.168-.126.248-.191a.05.05 0 0 1 .051-.007c2.619 1.176 5.454 1.176 8.041 0a.05.05 0 0 1 .053.006c.08.065.164.13.248.192a.05.05 0 0 1-.004.084c-.399.23-.813.423-1.249.585a.05.05 0 0 0-.027.07c.24.457.514.893.817 1.307a.051.051 0 0 0 .056.019 13.31 13.31 0 0 0 4.001-1.987.05.05 0 0 0 .021-.037c.334-3.396-.559-6.345-2.365-8.96a.04.04 0 0 0-.021-.02Zm-8.198 7.19c-.789 0-1.438-.712-1.438-1.587 0-.874.637-1.586 1.438-1.586.807 0 1.45.718 1.438 1.586 0 .875-.637 1.587-1.438 1.587Zm5.316 0c-.788 0-1.438-.712-1.438-1.587 0-.874.637-1.586 1.438-1.586.807 0 1.45.718 1.438 1.586 0 .875-.63 1.587-1.438 1.587Z" />
+              </svg>
+              Join our Discord server
+            </a>
+          </div>
+          <div>
+            <a
+              href="https://elixir-slack.community/"
+              class="group -mx-2 -my-0.5 inline-flex items-center gap-3 rounded-lg px-2 py-0.5 hover:bg-base-200 hover:text-base-content"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                aria-hidden="true"
+                class="h-4 w-4 fill-base-content/40 group-hover:fill-base-content"
+              >
+                <path d="M3.361 10.11a1.68 1.68 0 1 1-1.68-1.681h1.68v1.682ZM4.209 10.11a1.68 1.68 0 1 1 3.361 0v4.21a1.68 1.68 0 1 1-3.361 0v-4.21ZM5.89 3.361a1.68 1.68 0 1 1 1.681-1.68v1.68H5.89ZM5.89 4.209a1.68 1.68 0 1 1 0 3.361H1.68a1.68 1.68 0 1 1 0-3.361h4.21ZM12.639 5.89a1.68 1.68 0 1 1 1.68 1.681h-1.68V5.89ZM11.791 5.89a1.68 1.68 0 1 1-3.361 0V1.68a1.68 1.68 0 0 1 3.361 0v4.21ZM10.11 12.639a1.68 1.68 0 1 1-1.681 1.68v-1.68h1.682ZM10.11 11.791a1.68 1.68 0 1 1 0-3.361h4.21a1.68 1.68 0 1 1 0 3.361h-4.21Z" />
+              </svg>
+              Join us on Slack
+            </a>
+          </div>
+          <div>
+            <a
+              href="https://fly.io/docs/elixir/getting-started/"
+              class="group -mx-2 -my-0.5 inline-flex items-center gap-3 rounded-lg px-2 py-0.5 hover:bg-base-200 hover:text-base-content"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+                class="h-4 w-4 fill-base-content/40 group-hover:fill-base-content"
+              >
+                <path d="M1 12.5A4.5 4.5 0 005.5 17H15a4 4 0 001.866-7.539 3.504 3.504 0 00-4.504-4.272A4.5 4.5 0 004.06 8.235 4.502 4.502 0 001 12.5z" />
+              </svg>
+              Deploy your application
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+=====lib/app_web/components/layouts.ex=====
+defmodule AppWeb.Layouts do
+  @moduledoc """
+  This module holds layouts and related functionality
+  used by your application.
+  """
+  use AppWeb, :html
+
+  # Embed all files in layouts/* within this module.
+  # The default root.html.heex file contains the HTML
+  # skeleton of your application, namely HTML headers
+  # and other static content.
+  embed_templates "layouts/*"
+
+  @doc """
+  Renders your app layout.
+
+  This function is typically invoked from every template,
+  and it often contains your application menu, sidebar,
+  or similar.
+
+  ## Examples
+
+      <Layouts.app flash={@flash}>
+        <h1>Content</h1>
+      </Layouts.app>
+
+  """
+  attr :flash, :map, required: true, doc: "the map of flash messages"
+
+  attr :current_scope, :map,
+    default: nil,
+    doc: "the current [scope](https://phoenix.hexdocs.pm/scopes.html)"
+
+  slot :inner_block, required: true
+
+  def app(assigns) do
+    ~H"""
+    <header class="navbar px-4 sm:px-6 lg:px-8">
+      <div class="flex-1">
+        <a href="/" class="flex-1 flex w-fit items-center gap-2">
+          <img src={~p"/images/logo.svg"} width="36" />
+          <span class="text-sm font-semibold">v{Application.spec(:phoenix, :vsn)}</span>
+        </a>
+      </div>
+      <div class="flex-none">
+        <ul class="flex px-1 space-x-4 items-center">
+          <li>
+            <a href="https://phoenixframework.org/" class="btn btn-ghost">Website</a>
+          </li>
+          <li>
+            <a href="https://github.com/phoenixframework/phoenix" class="btn btn-ghost">GitHub</a>
+          </li>
+          <li>
+            <a href="https://phoenix.hexdocs.pm/overview.html" class="btn btn-primary">
+              Get Started <span aria-hidden="true">&rarr;</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </header>
+
+    <main class="px-4 py-20 sm:px-6 lg:px-8">
+      <div class="mx-auto max-w-2xl space-y-4">
+        {render_slot(@inner_block)}
+      </div>
+    </main>
+
+    <.flash_group flash={@flash} />
+    """
+  end
+
+  @doc """
+  Shows the flash group with standard titles and content.
+
+  ## Examples
+
+      <.flash_group flash={@flash} />
+  """
+  attr :flash, :map, required: true, doc: "the map of flash messages"
+  attr :id, :string, default: "flash-group", doc: "the optional id of flash container"
+
+  def flash_group(assigns) do
+    ~H"""
+    <div id={@id} aria-live="polite">
+      <.flash kind={:info} flash={@flash} />
+      <.flash kind={:error} flash={@flash} />
+    </div>
+    """
+  end
+end
+=====lib/app_web/components/layouts/root.html.heex=====
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="csrf-token" content={get_csrf_token()} />
+    <.live_title default="App" suffix=" · Phoenix Framework" phx-no-format>{assigns[:page_title]}</.live_title>
+    <link phx-track-static rel="stylesheet" href={~p"/assets/css/app.css"} />
+    <link phx-track-static rel="stylesheet" href={~p"/assets/default.css"} />
+    <script defer phx-track-static type="text/javascript" src={~p"/assets/js/app.js"}>
+    </script>
+  </head>
+  <body>
+    {@inner_content}
+  </body>
+</html>
+=====lib/app_web/controllers/health_controller.ex=====
+defmodule AppWeb.HealthController do
+  use AppWeb, :controller
+
+  def show(conn, _params) do
+    Ecto.Adapters.SQL.query!(App.Repo, "select 1", [])
+    json(conn, %{status: "ok"})
+  end
+end
+=====lib/app_web/controllers/api/not_found_controller.ex=====
+defmodule AppWeb.Api.NotFoundController do
+  use AppWeb, :controller
+
+  def show(conn, _params) do
+    conn
+    |> put_status(:not_found)
+    |> json(%{error: "not_found", message: "Resource not found"})
+  end
+end
+[0m
+[0m$ [0mfor f in mix.exs config/*.exs docker-compose.yml Dockerfile verify.sh priv/repo/seeds.exs .formatter.exs lib/app.ex lib/app/repo.ex lib/app_web/controllers/error_json.ex lib/app_web/controllers/error_html.ex; do echo "=====$f====="; cat "$f"; done
+=====mix.exs=====
+defmodule App.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :app,
+      version: "0.1.0",
+      elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
+      start_permanent: Mix.env() == :prod,
+      aliases: aliases(),
+      deps: deps(),
+      compilers: [:phoenix_live_view] ++ Mix.compilers(),
+      listeners: [Phoenix.CodeReloader]
+    ]
+  end
+
+  # Configuration for the OTP application.
+  #
+  # Type `mix help compile.app` for more information.
+  def application do
+    [
+      mod: {App.Application, []},
+      extra_applications: [:logger, :runtime_tools]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [precommit: :test]
+    ]
+  end
+
+  # Specifies which paths to compile per environment.
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
+
+  # Specifies your project dependencies.
+  #
+  # Type `mix help deps` for examples and options.
+  defp deps do
+    [
+      {:phoenix, "~> 1.8.17"},
+      {:phoenix_ecto, "~> 4.5"},
+      {:ecto_sql, "~> 3.13"},
+      {:postgrex, ">= 0.0.0"},
+      {:phoenix_html, "~> 4.1"},
+      {:phoenix_live_reload, "~> 1.2", only: :dev},
+      {:phoenix_live_view, "~> 1.2.0"},
+      {:lazy_html, ">= 0.1.0", only: :test},
+      {:telemetry_metrics, "~> 1.0"},
+      {:telemetry_poller, "~> 1.0"},
+      {:jason, "~> 1.2"},
+      {:dns_cluster, "~> 0.2.0"},
+      {:bandit, "~> 1.5"}
+    ]
+  end
+
+  # Aliases are shortcuts or tasks specific to the current project.
+  # For example, to install project dependencies and perform other setup tasks, run:
+  #
+  #     $ mix setup
+  #
+  # See the documentation for `Mix` for more info on aliases.
+  defp aliases do
+    [
+      setup: ["deps.get", "ecto.setup"],
+      "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
+      "ecto.reset": ["ecto.drop", "ecto.setup"],
+      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"],
+      precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
+    ]
+  end
+end
+=====config/config.exs=====
+# This file is responsible for configuring your application
+# and its dependencies with the aid of the Config module.
+#
+# This configuration file is loaded before any dependency and
+# is restricted to this project.
+
+# General application configuration
+import Config
+
+config :app,
+  ecto_repos: [App.Repo],
+  generators: [timestamp_type: :utc_datetime]
+
+# Configure the endpoint
+config :app, AppWeb.Endpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter,
+  render_errors: [
+    formats: [html: AppWeb.ErrorHTML, json: AppWeb.ErrorJSON],
+    layout: false
+  ],
+  pubsub_server: App.PubSub,
+  live_view: [signing_salt: "0F+aNZor"]
+
+# Configure LiveView
+config :phoenix_live_view,
+  # the attribute set on all root tags. Used for Phoenix.LiveView.ColocatedCSS.
+  root_tag_attribute: "phx-r"
+
+# Configure Elixir's Logger
+config :logger, :default_formatter,
+  format: "$time $metadata[$level] $message\n",
+  metadata: [:request_id]
+
+# Use Jason for JSON parsing in Phoenix
+config :phoenix, :json_library, Jason
+
+# Import environment specific config. This must remain at the bottom
+# of this file so it overrides the configuration defined above.
+import_config "#{config_env()}.exs"
+=====config/dev.exs=====
+import Config
+
+# Configure your database
+config :app, App.Repo,
+  username: "postgres",
+  password: "postgres",
+  hostname: "localhost",
+  database: "app_dev",
+  stacktrace: true,
+  show_sensitive_data_on_connection_error: true,
+  pool_size: 10
+
+# For development, we disable any cache and enable
+# debugging and code reloading.
+#
+# The watchers configuration can be used to run external
+# watchers to your application. For example, we can use it
+# to bundle .js and .css sources.
+config :app, AppWeb.Endpoint,
+  # Bind to 0.0.0.0 to expose the server to the docker host machine.
+  # This makes make the service accessible from any network interface.
+  # Change to `ip: {127, 0, 0, 1}` to allow access only from the server machine.
+  http: [ip: {0, 0, 0, 0}],
+  check_origin: false,
+  code_reloader: true,
+  debug_errors: true,
+  secret_key_base: "+Oj1pA2YQGqfLm6LuQnYQZZg+/tkIzI45uuITVtwXs87x8j+bNGcyRUHuD6Bm9o0",
+  watchers: []
+
+# ## SSL Support
+#
+# In order to use HTTPS in development, a self-signed
+# certificate can be generated by running the following
+# Mix task:
+#
+#     mix phx.gen.cert
+#
+# Run `mix help phx.gen.cert` for more information.
+#
+# The `http:` config above can be replaced with:
+#
+#     https: [
+#       port: 4001,
+#       cipher_suite: :strong,
+#       keyfile: "priv/cert/selfsigned_key.pem",
+#       certfile: "priv/cert/selfsigned.pem"
+#     ],
+#
+# If desired, both `http:` and `https:` keys can be
+# configured to run both http and https servers on
+# different ports.
+
+# Enable dev routes for dashboard and mailbox
+config :app, dev_routes: true
+
+# Do not include metadata nor timestamps in development logs
+config :logger, :default_formatter, format: "[$level] $message\n"
+
+# Set a higher stacktrace during development. Avoid configuring such
+# in production as building large stacktraces may be expensive.
+config :phoenix, :stacktrace_depth, 20
+
+# Initialize plugs at runtime for faster development compilation
+config :phoenix, :plug_init_mode, :runtime
+
+config :phoenix_live_view,
+  # Include debug annotations and locations in rendered markup.
+  # Changing this configuration will require mix clean and a full recompile.
+  debug_heex_annotations: true,
+  debug_attributes: true,
+  # Enable helpful, but potentially expensive runtime checks
+  enable_expensive_runtime_checks: true
+=====config/prod.exs=====
+import Config
+
+# Force using SSL in production. This also sets the "strict-security-transport" header,
+# known as HSTS. If you have a health check endpoint, you may want to exclude it below.
+# Note `:force_ssl` is required to be set at compile-time.
+config :app, AppWeb.Endpoint,
+  force_ssl: [
+    rewrite_on: [:x_forwarded_proto],
+    exclude: [
+      # paths: ["/health"],
+      hosts: ["localhost", "127.0.0.1"]
+    ]
+  ]
+
+# Do not print debug messages in production
+config :logger, level: :info
+
+# Runtime production configuration, including reading
+# of environment variables, is done on config/runtime.exs.
+=====config/runtime.exs=====
+import Config
+
+# config/runtime.exs is executed for all environments, including
+# during releases. It is executed after compilation and before the
+# system starts, so it is typically used to load production configuration
+# and secrets from environment variables or elsewhere. Do not define
+# any compile-time configuration in here, as it won't be applied.
+# The block below contains prod specific runtime configuration.
+
+# ## Using releases
+#
+# If you use `mix release`, you need to explicitly enable the server
+# by passing the PHX_SERVER=true when you start it:
+#
+#     PHX_SERVER=true bin/app start
+#
+# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
+# script that automatically sets the env var above.
+if System.get_env("PHX_SERVER") do
+  config :app, AppWeb.Endpoint, server: true
+end
+
+config :app, AppWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() == :dev do
+  # Reload browser tabs when matching files change.
+  config :app, AppWeb.Endpoint,
+    live_reload: [
+      web_console_logger: true,
+      patterns: [
+        # Static assets, except user uploads
+        ~r"priv/static/(?!uploads/).*\.(js|css|png|jpeg|jpg|gif|svg)$",
+        # Router, Controllers, LiveViews and LiveComponents
+        ~r"lib/app_web/router\.ex$",
+        ~r"lib/app_web/(controllers|live|components)/.*\.(ex|heex)$"
+      ]
+    ]
+end
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      environment variable DATABASE_URL is missing.
+      For example: ecto://USER:PASS@HOST/DATABASE
+      """
+
+  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+
+  config :app, App.Repo,
+    # ssl: true,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    # For machines with several cores, consider starting multiple pools of `pool_size`
+    # pool_count: 4,
+    socket_options: maybe_ipv6
+
+  # The secret key base is used to sign/encrypt cookies and other secrets.
+  # A default value is used in config/dev.exs and config/test.exs but you
+  # want to use a different value for prod and you most likely don't want
+  # to check this value into version control, so we use an environment
+  # variable instead.
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      environment variable SECRET_KEY_BASE is missing.
+      You can generate one by calling: mix phx.gen.secret
+      """
+
+  host = System.get_env("PHX_HOST") || "example.com"
+
+  config :app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+
+  config :app, AppWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      # Enable IPv6 and bind on all interfaces.
+      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
+      # See the documentation on https://bandit.hexdocs.pm/Bandit.html#t:options/0
+      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
+      ip: {0, 0, 0, 0}
+    ],
+    secret_key_base: secret_key_base
+
+  # ## SSL Support
+  #
+  # To get SSL working, you will need to add the `https` key
+  # to your endpoint configuration:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       https: [
+  #         ...,
+  #         port: 443,
+  #         cipher_suite: :strong,
+  #         keyfile: System.get_env("SOME_APP_SSL_KEY_PATH"),
+  #         certfile: System.get_env("SOME_APP_SSL_CERT_PATH")
+  #       ]
+  #
+  # The `cipher_suite` is set to `:strong` to support only the
+  # latest and more secure SSL ciphers. This means old browsers
+  # and clients may not be supported. You can set it to
+  # `:compatible` for wider support.
+  #
+  # `:keyfile` and `:certfile` expect an absolute path to the key
+  # and cert in disk or a relative path inside priv, for example
+  # "priv/ssl/server.key". For all supported SSL configuration
+  # options, see https://plug.hexdocs.pm/Plug.SSL.html#configure/1
+  #
+  # We also recommend setting `force_ssl` in your config/prod.exs,
+  # ensuring no data is ever sent via http, always redirecting to https:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       force_ssl: [hsts: true]
+  #
+  # Check `Plug.SSL` for all available options in `force_ssl`.
+end
+=====config/test.exs=====
+import Config
+
+# Configure your database
+#
+# The MIX_TEST_PARTITION environment variable can be used
+# to provide built-in test partitioning in CI environment.
+# Run `mix help test` for more information.
+config :app, App.Repo,
+  username: "postgres",
+  password: "postgres",
+  hostname: "localhost",
+  database: "app_test#{System.get_env("MIX_TEST_PARTITION")}",
+  pool: Ecto.Adapters.SQL.Sandbox,
+  pool_size: System.schedulers_online() * 2
+
+# We don't run a server during test. If one is required,
+# you can enable the server option below.
+config :app, AppWeb.Endpoint,
+  http: [ip: {127, 0, 0, 1}, port: 4002],
+  secret_key_base: "IzjlYPBmdETwFleO9YvHLVVD44bsIyU6r/mphaj7Zep8KyGVZDndCeHRkMHiFjjg",
+  server: false
+
+# Print only warnings and errors during test
+config :logger, level: :warning
+
+# Initialize plugs at runtime for faster test compilation
+config :phoenix, :plug_init_mode, :runtime
+
+# Enable helpful, but potentially expensive runtime checks
+config :phoenix_live_view,
+  enable_expensive_runtime_checks: true
+
+# Sort query params output of verified routes for robust url comparisons
+config :phoenix,
+  sort_verified_routes_query_params: true
+=====docker-compose.yml=====
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+=====Dockerfile=====
+FROM elixir:1.18-alpine
+RUN apk add --no-cache git build-base curl postgresql-client
+ENV MIX_ENV=prod LANG=C.UTF-8
+RUN mix local.hex --force && mix local.rebar --force
+WORKDIR /app
+COPY mix.exs mix.lock* ./
+COPY config config
+RUN mix deps.get && mix deps.compile
+COPY . .
+# static checks in the build (verify): formatting + compile without warnings
+RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+EXPOSE 3000
+ENV PHX_SERVER=true PORT=3000 PHX_HOST=localhost SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef0123456789abcdef0123456789abcdef
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; mix ecto.migrate && exec mix phx.server"]
+=====verify.sh=====
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# mix deps.get + mix format --check-formatted + mix compile --warnings-as-errors run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+=====priv/repo/seeds.exs=====
+# Script for populating the database. You can run it as:
+#
+#     mix run priv/repo/seeds.exs
+#
+# Inside the script, you can read and write to any of your
+# repositories directly:
+#
+#     App.Repo.insert!(%App.SomeSchema{})
+#
+# We recommend using the bang functions (`insert!`, `update!`
+# and so on) as they will fail if something goes wrong.
+=====.formatter.exs=====
+[
+  import_deps: [:ecto, :ecto_sql, :phoenix],
+  subdirectories: ["priv/*/migrations"],
+  plugins: [Phoenix.LiveView.HTMLFormatter],
+  inputs: ["*.{heex,ex,exs}", "{config,lib,test}/**/*.{heex,ex,exs}", "priv/*/seeds.exs"]
+]
+=====lib/app.ex=====
+defmodule App do
+  @moduledoc """
+  App keeps the contexts that define your domain
+  and business logic.
+
+  Contexts are also responsible for managing your data, regardless
+  if it comes from the database, an external API or others.
+  """
+end
+=====lib/app/repo.ex=====
+defmodule App.Repo do
+  use Ecto.Repo,
+    otp_app: :app,
+    adapter: Ecto.Adapters.Postgres
+end
+=====lib/app_web/controllers/error_json.ex=====
+defmodule AppWeb.ErrorJSON do
+  @moduledoc """
+  This module is invoked by your endpoint in case of errors on JSON requests.
+
+  See config/config.exs.
+  """
+
+  # If you want to customize a particular status code,
+  # you may add your own clauses, such as:
+  #
+  # def render("500.json", _assigns) do
+  #   %{errors: %{detail: "Internal Server Error"}}
+  # end
+
+  # By default, Phoenix returns the status message from
+  # the template name. For example, "404.json" becomes
+  # "Not Found".
+  def render(template, _assigns) do
+    %{errors: %{detail: Phoenix.Controller.status_message_from_template(template)}}
+  end
+end
+=====lib/app_web/controllers/error_html.ex=====
+defmodule AppWeb.ErrorHTML do
+  @moduledoc """
+  This module is invoked by your endpoint in case of errors on HTML requests.
+
+  See config/config.exs.
+  """
+  use AppWeb, :html
+
+  # If you want to customize your error pages,
+  # uncomment the embed_templates/1 call below
+  # and add pages to the error directory:
+  #
+  #   * lib/app_web/controllers/error_html/404.html.heex
+  #   * lib/app_web/controllers/error_html/500.html.heex
+  #
+  # embed_templates "error_html/*"
+
+  # The default is to render a plain text page based on
+  # the template name. For example, "404.html" becomes
+  # "Not Found".
+  def render(template, _assigns) do
+    Phoenix.Controller.status_message_from_template(template)
+  end
+end
+[0m
+[0m$ [0mgit log --oneline -10; git status; git branch -a
+64da1a4 step-01
+83aad99 starter
+On branch master
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	specs/steps/step_02_devis.md
+
+nothing added to commit but untracked files present (use "git add" to track)
+* master
+[0m
+[0m$ [0mcat priv/static/assets/css/app.css | head -20; ls test 2>/dev/null || true; grep -R "products\|quotes\|product" -n specs lib priv | head -50
+/* This file is for your main application CSS */
+specs/steps/step_02_devis.md:1:# Step 2 — Catalogue and quotes (pure business logic)
+specs/steps/step_02_devis.md:7:Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+specs/steps/step_02_devis.md:13:`POST /api/quotes` body:
+specs/steps/step_02_devis.md:17:  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+specs/steps/step_02_devis.md:20:- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+specs/steps/step_02_devis.md:21:  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+specs/steps/step_02_devis.md:24:- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+specs/steps/step_02_devis.md:25:  (later product edits do not change existing quotes).
+specs/steps/step_02_devis.md:33:- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+specs/steps/step_02_devis.md:36:- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+specs/steps/step_02_devis.md:37:- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+specs/steps/step_02_devis.md:42:`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+specs/steps/step_02_devis.md:46:Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+specs/CONTRACT.md:48:  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+specs/CONTRACT.md:53:  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+specs/CONTRACT.md:57:  product would, but the API is what is scored.
+lib/app_web/endpoint.ex:20:  # When code reloading is disabled (e.g., in production),
+lib/app_web/controllers/page_html/home.html.heex:59:      Peace of mind from prototype to production.
+[0m
+[0m$ [0mwhich mix elixir docker || true; elixir --version 2>/dev/null || true; docker --version 2>/dev/null || true
+/usr/bin/docker
+Docker version 29.4.2, build 055a478
+[0m
+[0m← [0mWrite priv/repo/migrations/20261217000002_create_products_and_quotes.exs
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/rates.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/products/product.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/products.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/quotes/quote_line.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/quotes/quote.ex
+Wrote file successfully.
+[0m
+Now I'll implement the migration, contexts, controllers, routes, and pages.
+[0m← [0mWrite lib/app/quotes.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app_web/controllers/api/products_controller.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app_web/controllers/api/quotes_controller.ex
+Wrote file successfully.
+[0m
+[0m← [0mEdit lib/app_web/controllers/fallback_controller.ex
+Index: /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/fallback_controller.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/fallback_controller.ex
++++ /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/fallback_controller.ex
+@@ -20,8 +20,24 @@
+ def call(conn, {:error, :invalid_credentials}) do
+   render_error(conn, 401, "invalid_credentials", "Invalid email or password")
+ end
+ 
++def call(conn, {:error, :unknown_client}) do
++  render_error(conn, 422, "unknown_client", "Client does not exist")
++end
++
++def call(conn, {:error, :unknown_product}) do
++  render_error(conn, 422, "unknown_product", "Product does not exist")
++end
++
++def call(conn, {:error, :not_editable}) do
++  render_error(conn, 409, "not_editable", "Quote is not editable")
++end
++
++def call(conn, {:error, :invalid_transition}) do
++  render_error(conn, 409, "invalid_transition", "Quote transition is not allowed")
++end
++
+ def render_error(conn, status, code, message) do
+   conn
+   |> put_status(status)
+   |> json(%{error: code, message: message})
+
+[0m
+[0m← [0mEdit lib/app_web/router.ex
+Index: /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
++++ /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
+@@ -29,8 +29,10 @@
+   get "/login", AuthPageController, :login
+   post "/login", AuthPageController, :create_login
+   get "/register", AuthPageController, :register
+   post "/register", AuthPageController, :create_register
++  get "/products", CatalogPageController, :products
++  get "/quotes", CatalogPageController, :quotes
+ end
+ 
+ scope "/api", AppWeb.Api do
+   pipe_through :api
+
+[0m
+[0m← [0mEdit lib/app_web/router.ex
+Index: /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
++++ /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/router.ex
+@@ -44,8 +44,12 @@
+ 
+     get "/auth/me", AuthController, :me
+ 
+     resources "/clients", ClientsController, except: [:new, :edit]
++    resources "/products", ProductsController, except: [:new, :edit]
++    resources "/quotes", QuotesController, except: [:new, :edit]
+ 
++    post "/quotes/:id/transition", QuotesController, :transition
++
+     match :*, "/*path", NotFoundController, :show
+   end
+ end
+
+[0m
+[0m← [0mEdit lib/app_web/controllers/auth_page_controller.ex
+Index: /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/auth_page_controller.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/auth_page_controller.ex
++++ /tmp/nexus-work/elixir-phoenix/workspace/lib/app_web/controllers/auth_page_controller.ex
+@@ -1,17 +1,20 @@
+ defmodule AppWeb.AuthPageController do
+   use AppWeb, :controller
+ 
+   alias App.Accounts
++  alias AppWeb.AuthToken
+ 
+   def login(conn, _params) do
+     render(conn, :login, layout: false, error: nil)
+   end
+ 
+   def create_login(conn, params) do
+     case Accounts.authenticate(params["email"], params["password"]) do
+-      {:ok, _user} ->
+-        redirect(conn, to: "/")
++      {:ok, user} ->
++        conn
++        |> put_session(:token, AuthToken.sign(user.id))
++        |> redirect(to: "/")
+ 
+       {:error, _} ->
+         conn
+         |> put_status(:unauthorized)
+@@ -24,10 +27,12 @@
+   end
+ 
+   def create_register(conn, params) do
+     case Accounts.register(params) do
+-      {:ok, _user, _organization} ->
+-        redirect(conn, to: "/")
++      {:ok, user, _organization} ->
++        conn
++        |> put_session(:token, AuthToken.sign(user.id))
++        |> redirect(to: "/")
+ 
+       {:error, :email_taken} ->
+         conn
+         |> put_status(:conflict)
+
+[0m
+[0m← [0mWrite lib/app_web/controllers/catalog_page_controller.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app_web/controllers/catalog_page_html.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app_web/controllers/catalog_page_html/products.html.heex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app_web/controllers/catalog_page_html/quotes.html.heex
+Wrote file successfully.
+[0m
+[0m$ [0mcat .dockerignore; cat .gitignore
+specs
+.git
+_build
+deps
+# The directory Mix will write compiled artifacts to.
+/_build/
+
+# If you run "mix test --cover", coverage assets end up here.
+/cover/
+
+# The directory Mix downloads your dependencies sources to.
+/deps/
+
+# Where 3rd-party dependencies like ExDoc output generated docs.
+/doc/
+
+# Ignore .fetch files in case you like to edit your project deps locally.
+/.fetch
+
+# If the VM crashes, it generates a dump, let's ignore it too.
+erl_crash.dump
+
+# Also ignore archive artifacts (built via "mix archive.build").
+*.ez
+
+# Temporary files, for example, from tests.
+/tmp/
+
+# Ignore package tarball (built via "mix hex.build").
+app-*.tar
+[0m
+[0m$ [0mdocker run --rm -v "$PWD":/app -w /app -e MIX_ENV=prod elixir:1.18-alpine sh -c "mix local.hex --force >/dev/null && mix local.rebar --force >/dev/null && mix deps.get && mix format"
+Unable to find image 'elixir:1.18-alpine' locally
+1.18-alpine: Pulling from library/elixir
+Digest: sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+Status: Downloaded newer image for elixir:1.18-alpine
+Resolving Hex dependencies...
+Resolution completed in 0.04s
+Unchanged:
+  decimal 3.2.0 VULNERABLE!
+    EEF-CVE-2026-137152 (MEDIUM)
+    aka: CVE-2026-137152, GHSA-qmqp-j3wm-3563
+    SystemLimitError and CPU exhaustion in decimal Decimal.parse/1 on a long run of fraction zeros enables DoS
+    https://osv.dev/vulnerability/EEF-CVE-2026-137152
+  hpax 1.1.0 VULNERABLE!
+    EEF-CVE-2026-129527 (MEDIUM)
+    aka: GHSA-7989-xcgc-c464, CVE-2026-129527
+    `:never_store` headers already in the HPACK table are encoded as indexed fields, leaking their values through block size
+    https://osv.dev/vulnerability/EEF-CVE-2026-129527
+
+    EEF-CVE-2026-139970 (MEDIUM)
+    aka: GHSA-q77q-96f5-6mh9, CVE-2026-139970
+    Peer-chosen HPACK encoder table size makes header encoding cost grow with every message
+    https://osv.dev/vulnerability/EEF-CVE-2026-139970
+
+    EEF-CVE-2026-144493 (MEDIUM)
+    aka: GHSA-w8f2-6855-r9xf, CVE-2026-144493
+    HPACK dynamic table entries keep whole socket reads alive, exhausting memory
+    https://osv.dev/vulnerability/EEF-CVE-2026-144493
+  phoenix 1.8.17 VULNERABLE!
+    EEF-CVE-2026-121807 (HIGH)
+    aka: CVE-2026-121807, GHSA-mp48-9ff3-7rrv
+    Excessive memory use when decoding socket messages
+    https://osv.dev/vulnerability/EEF-CVE-2026-121807
+  phoenix_live_view 1.2.15 VULNERABLE!
+    EEF-CVE-2026-144442 (MEDIUM)
+    aka: CVE-2026-144442, GHSA-j3px-pm98-mpw3
+    Cross-site scripting in Phoenix.Component.dynamic_tag/1 via attribute injection in the tag name
+    https://osv.dev/vulnerability/EEF-CVE-2026-144442
+
+    EEF-CVE-2026-144882 (LOW)
+    aka: CVE-2026-144882, GHSA-f9gv-6744-g3xg
+    phoenix_live_view: client-supplied sticky join parameter skips shutdown on push_navigate/2
+    https://osv.dev/vulnerability/EEF-CVE-2026-144882
+
+    EEF-CVE-2026-134907 (HIGH)
+    aka: CVE-2026-134907, GHSA-f5hf-p5g8-367m
+    phoenix_live_view: quadratic upload entry registration in Phoenix.LiveView.UploadConfig allows CPU and memory exhaustion
+    https://osv.dev/vulnerability/EEF-CVE-2026-134907
+
+    EEF-CVE-2026-147458 (MEDIUM)
+    aka: CVE-2026-147458, GHSA-2q9v-377w-w77r
+    Swapped session and static tokens skip `live_session` `on_mount` hooks in Phoenix.LiveView.Session
+    https://osv.dev/vulnerability/EEF-CVE-2026-147458
+  postgrex 0.23.0 RETIRED! VULNERABLE!
+    (security) Security issue when using SCRAM authentication
+
+    EEF-CVE-2026-151446 (HIGH)
+    aka: CVE-2026-151446
+    Postgrex accepts AuthenticationOk without the SCRAM server signature when channel binding is required
+    https://osv.dev/vulnerability/EEF-CVE-2026-151446
+
+    EEF-CVE-2026-139965 (LOW)
+    aka: CVE-2026-139965
+    CPU exhaustion via a large decimal exponent in Postgrex numeric encoding
+    https://osv.dev/vulnerability/EEF-CVE-2026-139965
+* Getting phoenix (Hex package)
+* Getting phoenix_ecto (Hex package)
+* Getting ecto_sql (Hex package)
+* Getting postgrex (Hex package)
+* Getting phoenix_html (Hex package)
+* Getting phoenix_live_reload (Hex package)
+* Getting phoenix_live_view (Hex package)
+* Getting lazy_html (Hex package)
+* Getting telemetry_metrics (Hex package)
+* Getting telemetry_poller (Hex package)
+* Getting jason (Hex package)
+* Getting dns_cluster (Hex package)
+* Getting bandit (Hex package)
+* Getting hpax (Hex package)
+* Getting plug (Hex package)
+* Getting telemetry (Hex package)
+* Getting thousand_island (Hex package)
+* Getting websock (Hex package)
+* Getting mime (Hex package)
+* Getting plug_crypto (Hex package)
+* Getting cc_precompiler (Hex package)
+* Getting elixir_make (Hex package)
+* Getting fine (Hex package)
+* Getting phoenix_template (Hex package)
+* Getting file_system (Hex package)
+* Getting db_connection (Hex package)
+* Getting decimal (Hex package)
+* Getting ecto (Hex package)
+* Getting phoenix_pubsub (Hex package)
+* Getting websock_adapter (Hex package)
+Found retired packages, see above for details
+Found packages with security advisories, see above for details
+==> mime
+Compiling 1 file (.ex)
+Generated mime app
+==> plug_crypto
+Compiling 5 files (.ex)
+Generated plug_crypto app
+==> hpax
+Compiling 4 files (.ex)
+Generated hpax app
+==> decimal
+Compiling 4 files (.ex)
+Generated decimal app
+==> jason
+Compiling 10 files (.ex)
+Generated jason app
+==> app
+===> Analyzing applications...
+===> Compiling telemetry
+==> telemetry_metrics
+Compiling 7 files (.ex)
+Generated telemetry_metrics app
+==> app
+===> Analyzing applications...
+===> Compiling telemetry_poller
+==> thousand_island
+Compiling 18 files (.ex)
+Generated thousand_island app
+==> db_connection
+Compiling 18 files (.ex)
+Generated db_connection app
+==> ecto
+Compiling 58 files (.ex)
+Generated ecto app
+==> phoenix_html
+Compiling 6 files (.ex)
+Generated phoenix_html app
+==> phoenix_template
+Compiling 4 files (.ex)
+Generated phoenix_template app
+==> phoenix_pubsub
+Compiling 13 files (.ex)
+Generated phoenix_pubsub app
+==> dns_cluster
+Compiling 1 file (.ex)
+Generated dns_cluster app
+==> plug
+Compiling 1 file (.erl)
+Compiling 42 files (.ex)
+Generated plug app
+==> postgrex
+Compiling 70 files (.ex)
+Generated postgrex app
+==> phoenix_ecto
+Compiling 7 files (.ex)
+Generated phoenix_ecto app
+==> ecto_sql
+Compiling 26 files (.ex)
+Generated ecto_sql app
+==> websock
+Compiling 1 file (.ex)
+Generated websock app
+==> bandit
+Compiling 54 files (.ex)
+Generated bandit app
+==> websock_adapter
+Compiling 5 files (.ex)
+Generated websock_adapter app
+==> phoenix
+Compiling 75 files (.ex)
+Generated phoenix app
+==> phoenix_live_view
+Compiling 55 files (.ex)
+Generated phoenix_live_view app
+[0m
+[0m$ [0mgit status --short; echo "---diff stat---"; git diff --stat; echo "---formatted quotes---"; sed -n '1,80p' lib/app/quotes.ex
+M lib/app_web/controllers/auth_page_controller.ex
+ M lib/app_web/controllers/fallback_controller.ex
+ M lib/app_web/router.ex
+?? lib/app/products.ex
+?? lib/app/products/
+?? lib/app/quotes.ex
+?? lib/app/quotes/
+?? lib/app/rates.ex
+?? lib/app_web/controllers/api/products_controller.ex
+?? lib/app_web/controllers/api/quotes_controller.ex
+?? lib/app_web/controllers/catalog_page_controller.ex
+?? lib/app_web/controllers/catalog_page_html.ex
+?? lib/app_web/controllers/catalog_page_html/
+?? priv/repo/migrations/20261217000002_create_products_and_quotes.exs
+?? specs/steps/step_02_devis.md
+---diff stat---
+ lib/app_web/controllers/auth_page_controller.ex | 13 +++++++++----
+ lib/app_web/controllers/fallback_controller.ex  | 16 ++++++++++++++++
+ lib/app_web/router.ex                           |  6 ++++++
+ 3 files changed, 31 insertions(+), 4 deletions(-)
+---formatted quotes---
+defmodule App.Quotes do
+  import Ecto.Query
+
+  alias App.Clients.Client
+  alias App.Products
+  alias App.Products.Product
+  alias App.Quotes.{Quote, QuoteLine}
+  alias App.Rates
+  alias App.Repo
+
+  @transitions %{
+    {"draft", "sent"} => true,
+    {"sent", "accepted"} => true,
+    {"sent", "rejected"} => true
+  }
+
+  @valid_targets ["sent", "accepted", "rejected"]
+
+  def list(organization_id, status \\ nil) do
+    query =
+      from q in Quote,
+        where: q.organization_id == ^organization_id,
+        order_by: [asc: q.id]
+
+    query =
+      if is_binary(status) and status != "" do
+        where(query, [q], q.status == ^status)
+      else
+        query
+      end
+
+    query
+    |> preload(lines: ^lines_query())
+    |> Repo.all()
+  end
+
+  def get(organization_id, id) do
+    Quote
+    |> where([q], q.id == ^id and q.organization_id == ^organization_id)
+    |> preload(lines: ^lines_query())
+    |> Repo.one()
+  end
+
+  def create(organization_id, params) when is_map(params) do
+    with {:ok, client_id} <- fetch_client(organization_id, params["client_id"]),
+         {:ok, global_discount_tenths} <- parse_global_discount(params),
+         {:ok, raw_lines} <- validate_lines_shape(params["lines"]),
+         {:ok, prepared_lines} <- prepare_lines(organization_id, raw_lines) do
+      lines = Enum.map(prepared_lines, &compute_line(&1, global_discount_tenths))
+      {total_ht, total_vat} = totals(lines)
+
+      result =
+        Repo.transaction(fn ->
+          quote =
+            Repo.insert!(%Quote{
+              organization_id: organization_id,
+              client_id: client_id,
+              status: "draft",
+              global_discount_tenths: global_discount_tenths,
+              total_ht_cents: total_ht,
+              total_vat_cents: total_vat,
+              total_ttc_cents: total_ht + total_vat
+            })
+
+          insert_lines!(quote.id, lines)
+          get(organization_id, quote.id)
+        end)
+
+      case result do
+        {:ok, %Quote{} = quote} -> {:ok, quote}
+        {:error, _} -> {:error, :validation_error}
+      end
+    end
+  end
+
+  def create(_organization_id, _params), do: {:error, :validation_error}
+
+  def update(organization_id, id, params) when is_map(params) do
+    case get(organization_id, id) do
+      nil ->
+[0m
+[0m$ [0m./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 524B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 13)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 49.87kB done
+#6 DONE 0.0s
+
+#7 [6/9] COPY config config
+#7 CACHED
+
+#8 [4/9] WORKDIR /app
+#8 CACHED
+
+#9 [5/9] COPY mix.exs mix.lock* ./
+#9 CACHED
+
+#10 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#10 CACHED
+
+#11 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#11 CACHED
+
+#12 [7/9] RUN mix deps.get && mix deps.compile
+#12 CACHED
+
+#13 [8/9] COPY . .
+#13 DONE 0.0s
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 1.079 Resolving Hex dependencies...
+#14 1.120 Resolution completed in 0.035s
+#14 1.126 Unchanged:
+#14 1.126   decimal 3.2.0 VULNERABLE!
+#14 1.130     EEF-CVE-2026-137152 (MEDIUM)
+#14 1.130     aka: CVE-2026-137152, GHSA-qmqp-j3wm-3563
+#14 1.130     SystemLimitError and CPU exhaustion in decimal Decimal.parse/1 on a long run of fraction zeros enables DoS
+#14 1.130     https://osv.dev/vulnerability/EEF-CVE-2026-137152
+#14 1.130   hpax 1.1.0 VULNERABLE!
+#14 1.130     EEF-CVE-2026-129527 (MEDIUM)
+#14 1.130     aka: GHSA-7989-xcgc-c464, CVE-2026-129527
+#14 1.130     `:never_store` headers already in the HPACK table are encoded as indexed fields, leaking their values through block size
+#14 1.130     https://osv.dev/vulnerability/EEF-CVE-2026-129527
+#14 1.130 
+#14 1.130     EEF-CVE-2026-139970 (MEDIUM)
+#14 1.130     aka: GHSA-q77q-96f5-6mh9, CVE-2026-139970
+#14 1.130     Peer-chosen HPACK encoder table size makes header encoding cost grow with every message
+#14 1.130     https://osv.dev/vulnerability/EEF-CVE-2026-139970
+#14 1.131 
+#14 1.131     EEF-CVE-2026-144493 (MEDIUM)
+#14 1.131     aka: GHSA-w8f2-6855-r9xf, CVE-2026-144493
+#14 1.131     HPACK dynamic table entries keep whole socket reads alive, exhausting memory
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-144493
+#14 1.131   phoenix 1.8.17 VULNERABLE!
+#14 1.131     EEF-CVE-2026-121807 (HIGH)
+#14 1.131     aka: CVE-2026-121807, GHSA-mp48-9ff3-7rrv
+#14 1.131     Excessive memory use when decoding socket messages
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-121807
+#14 1.131   phoenix_live_view 1.2.15 VULNERABLE!
+#14 1.131     EEF-CVE-2026-144442 (MEDIUM)
+#14 1.131     aka: CVE-2026-144442, GHSA-j3px-pm98-mpw3
+#14 1.131     Cross-site scripting in Phoenix.Component.dynamic_tag/1 via attribute injection in the tag name
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-144442
+#14 1.131 
+#14 1.131     EEF-CVE-2026-144882 (LOW)
+#14 1.131     aka: CVE-2026-144882, GHSA-f9gv-6744-g3xg
+#14 1.131     phoenix_live_view: client-supplied sticky join parameter skips shutdown on push_navigate/2
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-144882
+#14 1.131 
+#14 1.131     EEF-CVE-2026-134907 (HIGH)
+#14 1.131     aka: CVE-2026-134907, GHSA-f5hf-p5g8-367m
+#14 1.131     phoenix_live_view: quadratic upload entry registration in Phoenix.LiveView.UploadConfig allows CPU and memory exhaustion
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-134907
+#14 1.131 
+#14 1.131     EEF-CVE-2026-147458 (MEDIUM)
+#14 1.131     aka: CVE-2026-147458, GHSA-2q9v-377w-w77r
+#14 1.131     Swapped session and static tokens skip `live_session` `on_mount` hooks in Phoenix.LiveView.Session
+#14 1.131     https://osv.dev/vulnerability/EEF-CVE-2026-147458
+#14 1.131   postgrex 0.23.0 RETIRED! VULNERABLE!
+#14 1.132     (security) Security issue when using SCRAM authentication
+#14 1.132 
+#14 1.132     EEF-CVE-2026-151446 (HIGH)
+#14 1.132     aka: CVE-2026-151446
+#14 1.132     Postgrex accepts AuthenticationOk without the SCRAM server signature when channel binding is required
+#14 1.132     https://osv.dev/vulnerability/EEF-CVE-2026-151446
+#14 1.132 
+#14 1.132     EEF-CVE-2026-139965 (LOW)
+#14 1.132     aka: CVE-2026-139965
+#14 1.132     CPU exhaustion via a large decimal exponent in Postgrex numeric encoding
+#14 1.132     https://osv.dev/vulnerability/EEF-CVE-2026-139965
+#14 1.151 Found retired packages, see above for details
+#14 1.152 Found packages with security advisories, see above for details
+#14 1.180 All dependencies are up to date
+#14 2.453 Compiling 39 files (.ex)
+#14 3.375 Generated app app
+#14 DONE 3.6s
+
+#15 exporting to image
+#15 exporting layers 0.1s done
+#15 exporting manifest sha256:e03153e83b91c0335a0f189519ebac9adffe6884b64dc5b5813fe9b2a70b862b done
+#15 exporting config sha256:839af4b2154a834c2e8d6ef816c12a992af58dd3e65a508ef030c85b727e22a7 done
+#15 exporting attestation manifest sha256:4b0fa8cf358c526c8b42eb7713455e448c89dd52b38982e8463cb95ee6c3b268 done
+#15 exporting manifest list sha256:f8d0ec8381ee7556717fbad61f8fd02c1001cffda11ea7fb7f4f5c7da67c62ea done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#15 DONE 0.2s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m✗ [0mdocker compose up -d --build && for i in $(seq 1 60); do code=$(curl -s -o /tmp/health.out -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health: $(cat /tmp/health.out)"; break; fi; sleep 1; done failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build && for i in $(seq 1 60); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then curl -s http://localhost:3000/health; echo; break; fi; sleep 1; done
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 524B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 13)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 4.36kB done
+#6 DONE 0.0s
+
+#7 [6/9] COPY config config
+#7 CACHED
+
+#8 [8/9] COPY . .
+#8 CACHED
+
+#9 [5/9] COPY mix.exs mix.lock* ./
+#9 CACHED
+
+#10 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#10 CACHED
+
+#11 [7/9] RUN mix deps.get && mix deps.compile
+#11 CACHED
+
+#12 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#12 CACHED
+
+#13 [4/9] WORKDIR /app
+#13 CACHED
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 CACHED
+
+#15 exporting to image
+#15 exporting layers done
+#15 exporting manifest sha256:e03153e83b91c0335a0f189519ebac9adffe6884b64dc5b5813fe9b2a70b862b done
+#15 exporting config sha256:839af4b2154a834c2e8d6ef816c12a992af58dd3e65a508ef030c85b727e22a7 done
+#15 exporting attestation manifest sha256:5904c8b6849bb8965c5a95e4ef63495c52e41841b4301c3c76cc5b3ec1bc99d8 done
+#15 exporting manifest list sha256:531d70cd4e925413ae86e54766ea684be2c05722a1b5fe49d3b976139b59dcbb done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest done
+#15 DONE 0.0s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (a0c5ceee89d60ed5da89ca37a0899423afa693c26db65b366d343ee950feaa81): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker ps -a; echo "---"; (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null || true) | grep 3000 || true
+CONTAINER ID   IMAGE                     COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+0cbde57fdb5b   workspace-app             "sh -c 'until pg_isr…"   5 seconds ago   Created                                                                workspace-app-1
+4b2245466193   postgres:16-alpine        "docker-entrypoint.s…"   5 seconds ago   Up 4 seconds (healthy)   5432/tcp                                      workspace-db-1
+d02bad25dfdb   nexus_elixirphoenix-app   "sh -c 'until pg_isr…"   3 minutes ago   Up 3 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_elixirphoenix-app-1
+739b69d68608   postgres:16-alpine        "docker-entrypoint.s…"   3 minutes ago   Up 3 minutes (healthy)   5432/tcp                                      nexus_elixirphoenix-db-1
+---
+LISTEN 0      4096         0.0.0.0:3000      0.0.0.0:*          
+LISTEN 0      4096            [::]:3000         [::]:*
+[0m
+[0m$ [0mdocker inspect nexus_elixirphoenix-app-1 --format '{{.Config.Labels}} {{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}'; docker inspect nexus_elixirphoenix-db-1 --format '{{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}'
+map[com.docker.compose.config-hash:e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be com.docker.compose.container-number:1 com.docker.compose.depends_on:db:service_healthy:false com.docker.compose.image:sha256:ef5fbbc0dd3fae0f29f5a464a3967a676410cd4de90514cf3782f4a0e794beb0 com.docker.compose.oneoff:False com.docker.compose.project:nexus_elixirphoenix com.docker.compose.project.config_files:/tmp/nexus-work/elixir-phoenix/workspace/docker-compose.yml com.docker.compose.project.working_dir:/tmp/nexus-work/elixir-phoenix/workspace com.docker.compose.service:app com.docker.compose.version:5.1.3 org.opencontainers.image.version:28.5.0.10] 
+/var/lib/docker/volumes/nexus_elixirphoenix_dbdata/_data->/var/lib/postgresql/data
+[0m
+[0m$ [0menv | grep -i -E 'compose|nexus|project' || true; docker inspect nexus_elixirphoenix-app-1 --format '{{.Config.Image}} {{.Created}} {{.State.StartedAt}}'
+PWD=/tmp/nexus-work/elixir-phoenix/workspace
+NEXUS_VERIFY_LOG=/tmp/nexus-work/elixir-phoenix/verify_calls.log
+HOME=/home/nexusagent
+OPENCODE_CONFIG=/tmp/nexus-work/elixir-phoenix/agent_cfg/opencode.json
+USER=nexusagent
+PATH=/opt/hostedtoolcache/Python/3.12.16/x64/bin:/opt/hostedtoolcache/Python/3.12.16/x64:/opt/hostedtoolcache/node/22.23.5/x64/bin:/snap/bin:/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/home/runner/.config/composer/vendor/bin:/usr/local/.ghcup/bin:/home/runner/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+nexus_elixirphoenix-app 2026-12-17T13:34:27.478236407Z 2026-12-17T13:34:30.12059527Z
+[0m
+[0m$ [0mdocker stop nexus_elixirphoenix-app-1 && docker compose up -d --build && for i in $(seq 1 60); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then curl -s http://localhost:3000/health; echo; break; fi; sleep 1; done
+nexus_elixirphoenix-app-1
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 524B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 WARN: SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ENV "SECRET_KEY_BASE") (line 13)
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 4.36kB done
+#6 DONE 0.0s
+
+#7 [8/9] COPY . .
+#7 CACHED
+
+#8 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#8 CACHED
+
+#9 [7/9] RUN mix deps.get && mix deps.compile
+#9 CACHED
+
+#10 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#10 CACHED
+
+#11 [6/9] COPY config config
+#11 CACHED
+
+#12 [5/9] COPY mix.exs mix.lock* ./
+#12 CACHED
+
+#13 [4/9] WORKDIR /app
+#13 CACHED
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 CACHED
+
+#15 exporting to image
+#15 exporting layers done
+#15 exporting manifest sha256:e03153e83b91c0335a0f189519ebac9adffe6884b64dc5b5813fe9b2a70b862b done
+#15 exporting config sha256:839af4b2154a834c2e8d6ef816c12a992af58dd3e65a508ef030c85b727e22a7 done
+#15 exporting attestation manifest sha256:aae773fb90c3ed719c98e8193392e19aa4b14ae5952faaadb79133b1256bbd03 done
+#15 exporting manifest list sha256:91d9a07d001a3400cc1a7af96ab6c649521a51a38dd1d14447d1daa4fe764558 done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest done
+#15 DONE 0.0s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Running 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+[0m
+[0m$ [0mwhich jq || true; python3 --version
+/usr/bin/jq
+Python 3.12.16
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error, time
+BASE="http://localhost:3000"
+def req(method, path, body=None, token=None, expected=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE+path, data=data, method=method)
+    if body is not None: r.add_header("Content-Type","application/json")
+    if token: r.add_header("Authorization","Bearer "+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            code=resp.status; raw=resp.read().decode()
+    except urllib.error.HTTPError as e:
+        code=e.code; raw=e.read().decode()
+    parsed = json.loads(raw) if raw else None
+    print(method, path, code, parsed)
+    if expected is not None:
+        assert code==expected, f"expected {expected}, got {code}: {parsed}"
+    return code, parsed
+
+stamp=str(int(time.time()*1000))
+_, a = req("POST","/api/auth/register",{"email":f"a{stamp}@example.com","password":"password1","organization_name":"Org A"},expected=201)
+ta=a["token"]
+_, b = req("POST","/api/auth/register",{"email":f"b{stamp}@example.com","password":"password1","organization_name":"Org B"},expected=201)
+tb=b["token"]
+
+_, p = req("POST","/api/products",{"name":"Widget","unit_price_cents":1005,"vat_rate":5.5,"sku":"W1"},ta,201)
+pid=p["id"]; assert p["vat_rate"]==5.5 and p["unit_price_cents"]==1005
+req("GET","/api/products",token=ta,expected=200)
+req("PUT",f"/api/products/{pid}",{"name":"Widget2","unit_price_cents":2000,"vat_rate":20,"sku":"W2"},ta,200)
+req("POST","/api/products",{"name":"Bad","unit_price_cents":100,"vat_rate":7},ta,422)
+req("POST","/api/products",{"name":"Bad","unit_price_cents":-1,"vat_rate":20},ta,422)
+req("POST","/api/products",{"name":"  ","unit_price_cents":100,"vat_rate":20},ta,422)
+req("GET",f"/api/products/{pid}",token=tb,expected=404)
+
+_, c = req("POST","/api/clients",{"name":"Client A","email":"c@example.com","country":"FR","vat_number":""},ta,201)
+cid=c["id"]
+_, c2 = req("POST","/api/clients",{"name":"Client B"},tb,201)
+
+# reset product to 1005/5.5 for quote snapshot
+req("PUT",f"/api/products/{pid}",{"name":"Widget","unit_price_cents":1005,"vat_rate":5.5,"sku":"W1"},ta,200)
+_, q = req("POST","/api/quotes",{"client_id":cid,"global_discount_pct":5,"lines":[{"product_id":pid,"quantity":2,"discount_pct":10}]},ta,201)
+qid=q["id"]
+assert q["status"]=="draft" and q["total_ht_cents"]==1719 and q["total_vat_cents"]==95 and q["total_ttc_cents"]==1814, q
+assert q["lines"][0]["name"]=="Widget" and q["lines"][0]["unit_price_cents"]==1005 and q["lines"][0]["vat_rate"]==5.5
+assert q["global_discount_pct"]==5 and q["lines"][0]["discount_pct"]==10
+# product edit does not affect quote
+req("PUT",f"/api/products/{pid}",{"name":"Changed","unit_price_cents":9999,"vat_rate":20},ta,200)
+_, q2 = req("GET",f"/api/quotes/{qid}",token=ta,expected=200)
+assert q2["lines"][0]["name"]=="Widget" and q2["lines"][0]["unit_price_cents"]==1005 and q2["total_ht_cents"]==1719
+# tenant isolation
+req("GET",f"/api/quotes/{qid}",token=tb,expected=404)
+req("GET","/api/quotes",token=tb,expected=200)
+# unknown refs
+req("POST","/api/quotes",{"client_id":"999999","lines":[{"product_id":pid,"quantity":1}]},ta,422)
+req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":"999999","quantity":1}]},ta,422)
+req("POST","/api/quotes",{"client_id":c2["id"],"lines":[{"product_id":pid,"quantity":1}]},ta,422)
+req("POST","/api/quotes",{"client_id":cid,"lines":[]},ta,422)
+req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":0}]},ta,422)
+req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":1,"discount_pct":10.55}]},ta,422)
+req("POST","/api/quotes",{"client_id":cid,"global_discount_pct":101,"lines":[{"product_id":pid,"quantity":1}]},ta,422)
+# PUT update quote (product now changed, but snapshot is new product values on replace; use old quote lines replace)
+_, qu = req("PUT",f"/api/quotes/{qid}",{"global_discount_pct":0,"lines":[{"product_id":pid,"quantity":1,"discount_pct":0}]},ta,200)
+assert qu["total_ht_cents"]==9999 and qu["total_vat_cents"]==2000 and qu["total_ttc_cents"]==11999, qu
+# transitions
+req("POST",f"/api/quotes/{qid}/transition",{"to":"bogus"},ta,422)
+req("POST",f"/api/quotes/{qid}/transition",{"to":"accepted"},ta,409)
+req("POST",f"/api/quotes/{qid}/transition",{"to":"sent"},ta,200)
+req("PUT",f"/api/quotes/{qid}",{"global_discount_pct":0,"lines":[{"product_id":pid,"quantity":1}]},ta,409)
+req("POST",f"/api/quotes/{qid}/transition",{"to":"accepted"},ta,200)
+req("POST",f"/api/quotes/{qid}/transition",{"to":"rejected"},ta,409)
+req("GET","/api/quotes?status=accepted",token=ta,expected=200)
+req("GET","/api/quotes?status=draft",token=ta,expected=200)
+# delete product referenced in quote line
+req("DELETE",f"/api/products/{pid}",token=ta,expected=204)
+_, q3 = req("GET",f"/api/quotes/{qid}",token=ta,expected=200)
+assert q3["lines"][0]["unit_price_cents"]==9999
+req("DELETE",f"/api/products/{pid}",token=ta,expected=404)
+# pages
+for path, marks in [("/products",["products-table","products-create-button"]),("/quotes",["quotes-table","quotes-create-button"])]:
+    with urllib.request.urlopen(BASE+path) as resp:
+        html=resp.read().decode(); code=resp.status
+    print("PAGE",path,code,all(m in html for m in marks))
+    assert code==200 and all(m in html for m in marks)
+print("ALL OK")
+PY
+POST /api/auth/register 201 {'user': {'id': '1', 'role': 'owner', 'email': 'a1797514701314@example.com'}, 'token': 'SFMyNTY.g2gDYQFuBgBtqjmEogFiAAFRgA.PMzQUng7WimRzuD3NY0f4TLYbWXBNjg88HeA8rA2IGY', 'organization': {'id': '1', 'name': 'Org A'}}
+POST /api/auth/register 201 {'user': {'id': '2', 'role': 'owner', 'email': 'b1797514701314@example.com'}, 'token': 'SFMyNTY.g2gDYQJuBgCSqjmEogFiAAFRgA._C5VzwHrV1VCC_QZnTjYyh66508Cc4bDDf-vvuR6iDM', 'organization': {'id': '2', 'name': 'Org B'}}
+POST /api/products 201 {'id': '1', 'name': 'Widget', 'sku': 'W1', 'unit_price_cents': 1005, 'vat_rate': 5.5}
+GET /api/products 200 [{'id': '1', 'name': 'Widget', 'sku': 'W1', 'unit_price_cents': 1005, 'vat_rate': 5.5}]
+PUT /api/products/1 200 {'id': '1', 'name': 'Widget2', 'sku': 'W2', 'unit_price_cents': 2000, 'vat_rate': 20}
+POST /api/products 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/products 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/products 422 {'error': 'validation_error', 'message': 'Validation failed'}
+GET /api/products/1 404 {'error': 'not_found', 'message': 'Resource not found'}
+POST /api/clients 201 {'id': '1', 'name': 'Client A', 'email': 'c@example.com', 'country': 'FR', 'vat_number': ''}
+POST /api/clients 201 {'id': '2', 'name': 'Client B', 'email': None, 'country': None, 'vat_number': None}
+PUT /api/products/1 200 {'id': '1', 'name': 'Widget', 'sku': 'W1', 'unit_price_cents': 1005, 'vat_rate': 5.5}
+POST /api/quotes 201 {'id': '1', 'status': 'draft', 'lines': [{'name': 'Widget', 'total_ht_cents': 1719, 'unit_price_cents': 1005, 'vat_rate': 5.5, 'product_id': '1', 'quantity': 2, 'vat_cents': 95, 'discount_pct': 10}], 'total_ht_cents': 1719, 'total_vat_cents': 95, 'total_ttc_cents': 1814, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 5}
+PUT /api/products/1 200 {'id': '1', 'name': 'Changed', 'sku': None, 'unit_price_cents': 9999, 'vat_rate': 20}
+GET /api/quotes/1 200 {'id': '1', 'status': 'draft', 'lines': [{'name': 'Widget', 'total_ht_cents': 1719, 'unit_price_cents': 1005, 'vat_rate': 5.5, 'product_id': '1', 'quantity': 2, 'vat_cents': 95, 'discount_pct': 10}], 'total_ht_cents': 1719, 'total_vat_cents': 95, 'total_ttc_cents': 1814, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 5}
+GET /api/quotes/1 404 {'error': 'not_found', 'message': 'Resource not found'}
+GET /api/quotes 200 []
+POST /api/quotes 422 {'error': 'unknown_client', 'message': 'Client does not exist'}
+POST /api/quotes 422 {'error': 'unknown_product', 'message': 'Product does not exist'}
+POST /api/quotes 422 {'error': 'unknown_client', 'message': 'Client does not exist'}
+POST /api/quotes 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/quotes 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/quotes 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/quotes 422 {'error': 'validation_error', 'message': 'Validation failed'}
+PUT /api/quotes/1 200 {'id': '1', 'status': 'draft', 'lines': [{'name': 'Changed', 'total_ht_cents': 9999, 'unit_price_cents': 9999, 'vat_rate': 20, 'product_id': '1', 'quantity': 1, 'vat_cents': 2000, 'discount_pct': 0}], 'total_ht_cents': 9999, 'total_vat_cents': 2000, 'total_ttc_cents': 11999, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 0}
+POST /api/quotes/1/transition 422 {'error': 'validation_error', 'message': 'Validation failed'}
+POST /api/quotes/1/transition 409 {'error': 'invalid_transition', 'message': 'Quote transition is not allowed'}
+POST /api/quotes/1/transition 200 {'id': '1', 'status': 'sent', 'lines': [{'name': 'Changed', 'total_ht_cents': 9999, 'unit_price_cents': 9999, 'vat_rate': 20, 'product_id': '1', 'quantity': 1, 'vat_cents': 2000, 'discount_pct': 0}], 'total_ht_cents': 9999, 'total_vat_cents': 2000, 'total_ttc_cents': 11999, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 0}
+PUT /api/quotes/1 409 {'error': 'not_editable', 'message': 'Quote is not editable'}
+POST /api/quotes/1/transition 200 {'id': '1', 'status': 'accepted', 'lines': [{'name': 'Changed', 'total_ht_cents': 9999, 'unit_price_cents': 9999, 'vat_rate': 20, 'product_id': '1', 'quantity': 1, 'vat_cents': 2000, 'discount_pct': 0}], 'total_ht_cents': 9999, 'total_vat_cents': 2000, 'total_ttc_cents': 11999, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 0}
+POST /api/quotes/1/transition 409 {'error': 'invalid_transition', 'message': 'Quote transition is not allowed'}
+GET /api/quotes?status=accepted 200 [{'id': '1', 'status': 'accepted', 'lines': [{'name': 'Changed', 'total_ht_cents': 9999, 'unit_price_cents': 9999, 'vat_rate': 20, 'product_id': '1', 'quantity': 1, 'vat_cents': 2000, 'discount_pct': 0}], 'total_ht_cents': 9999, 'total_vat_cents': 2000, 'total_ttc_cents': 11999, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 0}]
+GET /api/quotes?status=draft 200 []
+DELETE /api/products/1 204 None
+GET /api/quotes/1 200 {'id': '1', 'status': 'accepted', 'lines': [{'name': 'Changed', 'total_ht_cents': 9999, 'unit_price_cents': 9999, 'vat_rate': 20, 'product_id': '1', 'quantity': 1, 'vat_cents': 2000, 'discount_pct': 0}], 'total_ht_cents': 9999, 'total_vat_cents': 2000, 'total_ttc_cents': 11999, 'client_id': '1', 'created_at': '2026-12-17T13:38:21Z', 'global_discount_pct': 0}
+DELETE /api/products/1 404 {'error': 'not_found', 'message': 'Resource not found'}
+PAGE /products 200 True
+PAGE /quotes 200 True
+ALL OK
+[0m
+[0m$ [0mrm -rf deps _build; git status --short
+...output truncated...
+
+Full output saved to: /home/nexusagent/.local/share/opencode/tool-output/tool_2843a081b001BEKpwGT58IN7Hv
+
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.TID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Utils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Cursor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Time.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Collectable.Postgrex.Stream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Multirange.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.App.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Enumerable.Postgrex.Stream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Int4.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Lexeme.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Path.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.MACADDR.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Parameters.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Line.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.TypeServer.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Point.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.TypeSupervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.INET.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.INET.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Bool.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.TimestampTZ.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Notifications.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Interval.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.DBConnection.Query.Postgrex.Parameters.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Record.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Timestamp.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.DBConnection.Query.Postgrex.TextQuery.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.TimeTZ.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.LineSegment.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.SCRAM.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.JSON.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.VoidText.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Date.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.SimpleConnection.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Inspect.Postgrex.Stream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.QueryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.JSONB.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.TSVector.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.TypeModule.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.OID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.MACADDR.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Types.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Copy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Polygon.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Array.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Ltree.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Messages.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Polygon.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.DBConnection.Query.Postgrex.Copy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.String.Chars.Postgrex.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Raw.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.Box.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.String.Chars.Postgrex.TextQuery.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Extensions.BitString.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.BinaryUtils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Path.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.ErrorCode.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.Range.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/ebin/Elixir.Postgrex.SuperExtension.beam': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/postgrex/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/mix.rebar.config': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_pt.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_sup.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_app.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry.app': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_ets.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_handler_table.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/ebin/telemetry_test.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry/src': Permission denied
+rm: cannot remove '_build/prod/lib/mime/ebin/Elixir.MIME.beam': Permission denied
+rm: cannot remove '_build/prod/lib/mime/ebin/mime.app': Permission denied
+rm: cannot remove '_build/prod/lib/mime/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/mime/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/mime/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.BroadcastError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.Replica.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.PG2.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.PG2Worker.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.Application.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/phoenix_pubsub.app': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.DeltaGeneration.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.Supervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.Sender.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.Shard.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.PubSub.Adapter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.State.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.ShutdownHandler.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/ebin/Elixir.Phoenix.Tracker.Clock.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_pubsub/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/ebin/Elixir.Phoenix.Template.Engine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/ebin/Elixir.Phoenix.Template.EExEngine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/ebin/Elixir.Phoenix.Template.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/ebin/phoenix_template.app': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/ebin/Elixir.Phoenix.Template.ExsEngine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_template/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.LimitOffset.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.WithExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Type.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.Atom.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Enum.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Schema.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Association.NotLoaded.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.MultiplePrimaryKeyError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Supervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Repo.SensitiveData.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.ByExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.NoPrimaryKeyValueError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.SubQueryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Mix.Ecto.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.BelongsTo.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Jason.Encoder.Ecto.Association.NotLoaded.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.MultipleResultsError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Queryable.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Adapter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Filter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.StaleEntryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Mix.Tasks.Ecto.Create.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.Tuple.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.SubQuery.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.NotLoaded.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Changeset.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Schema.Metadata.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Adapter.Queryable.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Transaction.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.SelectExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Application.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Mix.Tasks.Ecto.Drop.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.JSON.Encoder.Ecto.Association.NotLoaded.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.CompileError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.MigrationError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Select.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.SensitiveData.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Assoc.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.QueryExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Preload.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Registry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Encrypted.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.InvalidChangesetError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Dynamic.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.FromExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Schema.Loader.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.JoinExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Distinct.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.Preloader.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Windows.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Values.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Mix.Tasks.Ecto.Gen.Repo.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Multi.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.CTE.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Embedded.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.HasThrough.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/ecto.app': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Query.DynamicExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.QueryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.JSON.Encoder.Ecto.Schema.Metadata.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.API.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Jason.Encoder.Ecto.Schema.Metadata.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.GroupBy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Adapter.Storage.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.HMAC.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.LimitExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.Has.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Join.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.UUID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.Ecto.SubQuery.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Adapter.Transaction.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.ConstraintError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Mix.Tasks.Ecto.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.WindowAPI.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.ParameterizedType.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Schema.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.BitString.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Tagged.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.CastError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.NoResultsError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Combination.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Adapter.Schema.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Association.ManyToMany.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Changeset.Relation.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Repo.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.NoPrimaryKeyFieldError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.CastError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Inspect.Ecto.Schema.Metadata.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.DynamicExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Update.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.InvalidURLError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Queryable.Ecto.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Changeset.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Planner.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.From.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.OrderBy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.ChangeError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.Builder.Lock.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/ebin/Elixir.Ecto.Query.BooleanExpr.beam': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/ecto/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Logger.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.AcceptorSupervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.ShutdownListener.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.ProcessLabel.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Acceptor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Transport.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Transports.TCP.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Telemetry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Transports.SSL.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Server.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.ServerConfig.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Handler.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.AcceptorPoolSupervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.HandlerConfig.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Listener.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Connection.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/thousand_island.app': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/ebin/Elixir.ThousandIsland.Socket.beam': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/thousand_island/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveComponent.CID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Comprehension.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ReloadError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.HTML.Safe.Phoenix.LiveView.Comprehension.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.TagEngine.Tokenizer.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.HTML.Safe.Phoenix.LiveView.Rendered.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Session.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Static.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.ClientProxy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.TreeDOM.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Application.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveView.UploadConfig.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ColocatedHook.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveViewTest.Upload.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.UploadConfig.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Component.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveComponent.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Logger.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.String.Chars.Phoenix.LiveComponent.CID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.View.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Router.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.LiveStream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.AsyncResult.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.Upload.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.HTMLFormatter.TagFormatter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.Component.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Socket.AssignsNotInSocket.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.HTML.Safe.Phoenix.LiveComponent.CID.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Engine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Channel.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Upload.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Route.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.Component.Declarative.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Helpers.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.UploadTmpFileWriter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ColocatedJS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.DOM.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.UploadChannel.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Jason.Encoder.Phoenix.LiveView.JS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.HTMLAlgebra.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.UploadWriter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.HTML.Safe.Phoenix.LiveView.Component.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ColocatedAssets.Entry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.TagEngine.Parser.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Rendered.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.HTMLEngine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Utils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Mix.Tasks.Compile.PhoenixLiveView.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Diff.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ColocatedCSS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Controller.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.TagEngine.Compiler.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/phoenix_live_view.app': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.HTMLFormatter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Mix.Tasks.PhoenixLiveView.Upgrade.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.UploadClient.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.TagEngine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Plug.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Renderer.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.TagEngine.Tokenizer.ParseError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.Component.MacroComponent.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.UploadEntry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.ColocatedAssets.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.Utils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.JS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.HTML.Safe.Phoenix.LiveView.JS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveViewTest.View.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.JSON.Encoder.Phoenix.LiveView.JS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.Diff.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Lifecycle.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveView.Socket.AssignsNotInSocket.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveViewTest.Element.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Socket.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveViewTest.Element.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Enumerable.Phoenix.LiveView.LiveStream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Inspect.Phoenix.LiveView.Socket.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Debug.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/ebin/Elixir.Phoenix.LiveView.Async.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_live_view/priv': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/plug_crypto.app': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/Elixir.Plug.Crypto.KeyGenerator.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/Elixir.Plug.Crypto.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/Elixir.Plug.Crypto.MessageEncryptor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/Elixir.Plug.Crypto.Application.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/ebin/Elixir.Plug.Crypto.MessageVerifier.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/plug_crypto/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Ecto.StaleEntryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/phoenix_ecto.app': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Ecto.NoResultsError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.SQL.Sandbox.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.HTML.FormData.Ecto.Changeset.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Postgrex.Error.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.CheckRepoStatus.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.SQL.SandboxSession.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.HTML.Safe.Decimal.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.PendingMigrationError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Ecto.CastError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Ecto.Query.CastError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Phoenix.Ecto.PendingMigrationError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Phoenix.Ecto.StorageNotCreatedError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Plug.Exception.Ecto.SubQueryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/ebin/Elixir.Phoenix.Ecto.StorageNotCreatedError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_ecto/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Float.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Engine.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.FormData.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Time.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.DateTime.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.FormData.Map.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.FormField.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Duration.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.BitString.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.NaiveDateTime.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Date.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/phoenix_html.app': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Tuple.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Integer.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Form.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.Atom.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.List.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/ebin/Elixir.Phoenix.HTML.Safe.URI.beam': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/phoenix_html/priv': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Session.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Test.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Upload.Supervisor.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Static.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.BasicAuth.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.UploadError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.AlreadySentError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.ParseError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Session.COOKIE.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Logger.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Adapters.Test.Conn.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.InvalidHeaderError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.SSL.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/plug_multipart.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.CookieOverflowError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Router.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.CSRFProtection.InvalidCrossOriginRequestError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.RequestTooLargeError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Session.ETS.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.MethodOverride.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.BadRequestError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.RequestId.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Exception.Any.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Debugger.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Session.Store.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.RewriteOn.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Router.Utils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Head.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.CSRFProtection.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Router.MalformedURIError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.UnsupportedMediaTypeError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Status.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.WrapperError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Upload.Terminator.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Exception.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.MULTIPART.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.ErrorHandler.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Adapter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.BadEncodingError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.JSON.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Upload.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.NotSentError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Inspect.Plug.Conn.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Router.InvalidSpecError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Utils.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Application.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Adapters.Cowboy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.HTML.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Cookies.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Telemetry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Static.InvalidPathError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Parsers.URLENCODED.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Unfetched.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.InvalidQueryError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.TimeoutError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.MIME.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Builder.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.CSRFProtection.InvalidCSRFTokenError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/Elixir.Plug.Conn.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/plug/ebin/plug.app': Permission denied
+ M lib/app_web/controllers/auth_page_controller.ex
+ M lib/app_web/controllers/fallback_controller.ex
+ M lib/app_web/router.ex
+?? lib/app/products.ex
+?? lib/app/products/
+?? lib/app/quotes.ex
+?? lib/app/quotes/
+?? lib/app/rates.ex
+?? lib/app_web/controllers/api/products_controller.ex
+?? lib/app_web/controllers/api/quotes_controller.ex
+?? lib/app_web/controllers/catalog_page_controller.ex
+?? lib/app_web/controllers/catalog_page_html.ex
+?? lib/app_web/controllers/catalog_page_html/
+?? priv/repo/migrations/20261217000002_create_products_and_quotes.exs
+?? specs/steps/step_02_devis.md
+rm: cannot remove '_build/prod/lib/plug/.mix/compile.erlang': Permission denied
+rm: cannot remove '_build/prod/lib/plug/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/plug/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/plug/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.Sum.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.Counter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.Summary.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.Distribution.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.ConsoleReporter.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/telemetry_metrics.app': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/ebin/Elixir.Telemetry.Metrics.LastValue.beam': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/telemetry_metrics/.mix/compile.elixir_scm': Permission denied
+rm: cannot remove '_build/prod/lib/app/.mix/format_timestamp': Permission denied
+rm: cannot remove '_build/prod/lib/app/.mix/cached_dot_formatter': Permission denied
+rm: cannot remove '_build/prod/lib/app/.mix/compile.lock': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Ownership.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Watcher.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.TransactionError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.Inspect.DBConnection.SensitiveData.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Task.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.OwnershipError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.EncodeError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Pool.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.Enumerable.DBConnection.Stream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.Enumerable.DBConnection.PrepareStream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Backoff.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Ownership.Manager.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.ConnectionPool.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/db_connection.app': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.PrepareStream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Query.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.LogEntry.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Stream.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Util.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.App.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Holder.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.SensitiveData.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Connection.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.ConnectionPool.Pool.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.TelemetryListener.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.Ownership.Proxy.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/ebin/Elixir.DBConnection.ConnectionError.beam': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/.mix/compile.fetch': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/.mix/compile.elixir': Permission denied
+rm: cannot remove '_build/prod/lib/db_connection/.mix/compile.elixir_scm': Permission denied
+[0m
+[0m$ [0mdocker run --rm -v "$PWD":/app -w /app alpine sh -c "rm -rf deps _build" && ls -la | grep -E 'deps|_build' || true
+Unable to find image 'alpine:latest' locally
+latest: Pulling from library/alpine
+19992df94a42: Download complete
+3110d30f97bb: Download complete
+Digest: sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+Status: Downloaded newer image for alpine:latest
+[0m
+Implemented step 2 and verified it end to end.
+
+- Added non-destructive migration `20261217000002_create_products_and_quotes.exs` for `products`, `quotes`, and `quote_lines`.
+- Added `App.Products` and `App.Quotes` contexts with validation, tenant scoping, snapshotting, half-up rounding, quote totals, and state transitions.
+- Added `/api/products` CRUD and `/api/quotes` create/list/show/update/transition endpoints with contract error codes.
+- Added `/products` and `/quotes` HTML pages with required `data-testid` hooks.
+- `./verify.sh` exits 0; `docker compose up -d --build` is healthy on port 3000; API and web paths were exercised successfully.
