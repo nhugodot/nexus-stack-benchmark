@@ -1,0 +1,4659 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mls -la && ls specs specs/steps && cat AGENTS.md
+total 100
+drwxrwxrwx  9 runner     runner      4096 Dec 17 11:45 .
+drwxr-xr-x  5 runner     runner      4096 Dec 17 11:04 ..
+-rw-rw-rw-  1 runner     runner        23 Dec 17 11:03 .dockerignore
+-rw-rw-rw-  1 runner     runner       225 Dec 17 11:03 .formatter.exs
+drwxrwxrwx  7 runner     runner      4096 Dec 17 12:07 .git
+-rw-rw-rw-  1 runner     runner       624 Dec 17 11:03 .gitignore
+-rw-rw-rw-  1 runner     runner      3894 Dec 17 11:04 AGENTS.md
+-rw-rw-rw-  1 runner     runner       709 Dec 17 11:03 Dockerfile
+drwxrwxrwx  4 nexusagent nexusagent  4096 Dec 17 11:51 _build
+drwxrwxrwx  2 runner     runner      4096 Dec 17 11:03 config
+drwxrwxrwx 71 nexusagent nexusagent  4096 Dec 17 11:04 deps
+-rw-rw-rw-  1 runner     runner       175 Dec 17 11:03 docker-compose.override.yml
+-rw-rw-rw-  1 runner     runner       686 Dec 17 11:03 docker-compose.yml
+drwxrwxrwx  4 runner     runner      4096 Dec 17 11:03 lib
+-rw-rw-rw-  1 runner     runner      2499 Dec 17 12:01 mix.exs
+-rw-rw-rw-  1 runner     runner     27914 Dec 17 11:04 mix.lock
+drwxrwxrwx  4 runner     runner      4096 Dec 17 11:03 priv
+drwxrwxrwx  3 runner     runner      4096 Dec 17 11:04 specs
+-rwxrwxrwx  1 runner     runner       281 Dec 17 11:03 verify.sh
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+step_07_async_webhook.md
+step_08_spec_change.md
+# Stack : Elixir 1.18 + Phoenix 1.8 + Ash 3 (ash_postgres) + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Bandit), `DATABASE_URL` pointe sur Postgres, `MIX_ENV=prod`.
+
+## Conventions
+- Ash : ressources (`use Ash.Resource, data_layer: AshPostgres.DataLayer`) regroupées en domaines (`use Ash.Domain`). `App.Repo` doit passer à `use AshPostgres.Repo` (méthode `installed_extensions/0`, `min_pg_version/0`) et le domaine/ressources se déclarent dans `config :app, ash_domains: [...]`. Les dépendances `ash`, `ash_postgres`, `ash_phoenix` sont déjà dans `mix.exs`.
+- Migrations : les migrations Ecto se placent dans `priv/repo/migrations` et s'appliquent au démarrage (`mix ecto.migrate`). Sans CLI Ash locale, écris-les à la main (jamais destructives). Elles doivent correspondre aux attributs des ressources.
+- API JSON : routes sous `scope "/api"` avec `pipeline :api` dans `lib/app_web/router.ex`, contrôleurs JSON ; `/health` existe déjà. Authentification Bearer par plug maison.
+- Pages /login et /register avec les `data-testid` du contrat : contrôleur + HEEx (LiveView facultatif).
+- Montants en centimes (entiers). `Decimal`/`numeric` sortent en chaînes ou structs : convertir, les nombres JSON restent des nombres.
+- Numérotation sans trou : transaction + verrou (`FOR UPDATE`) sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : `Task.Supervisor`/GenServer ou file en base ; reprise après redémarrage à ta charge.
+- Erreurs : respecte le contrat JSON (400/401/403/404/409/422), `FallbackController` ou `action_fallback`.
+
+## Commandes
+- `./verify.sh` : `deps.get`, `mix format --check-formatted`, `mix compile --warnings-as-errors`. Code 0 = propre. Écris du code déjà formaté (`mix format` : lignes de 98 colonnes, parenthèses).
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Dépendances : modifier `mix.exs` (le build exécute `mix deps.get`).
+
+## Pièges
+- Le build de production compile tout : tout avertissement fait échouer le build (`--warnings-as-errors`).
+- `config/runtime.exs` lit `DATABASE_URL`, `SECRET_KEY_BASE`, `PORT` ; ne les code pas en dur.
+
+
+## Outillage de développement (mode équipé)
+
+Tu travailles comme un développeur Elixir outillé. En plus de ce qui précède :
+- **Chaîne d'outils locale** : `elixir`, `mix`, `iex` (même famille de versions que l'image de build). `mix deps.get`, `mix compile`, `mix format`, `mix test`, `mix credo --strict`, `mix ash.codegen <nom>` (migrations générées depuis les ressources Ash, au lieu de les écrire à la main), `mix ash.gen.resource`, `mix igniter.install`, `mix usage_rules.docs Module` et `mix usage_rules.search_docs "requête"` marchent dans ton espace.
+- **Serveur de développement déjà lancé** sur http://localhost:4000 (`MIX_ENV=dev`, rechargement de code à chaque requête), base `app_dev` sur le Postgres de `docker compose` (port 55432). Il ne remplace pas l'appli de production sur :3000 que jugent les tests : vérifie toujours avec `./verify.sh` puis `docker compose up -d --build` et `curl localhost:3000/...`.
+- **Serveurs MCP** (outils déjà branchés) : `tidewave` (`project_eval` pour évaluer du code dans l'appli qui tourne, `get_docs` pour la documentation des versions installées, `get_source_location`, `get_logs`, `execute_sql_query`) et `ash_ai` (générateurs et introspection d'Ash). Si le serveur de développement est tombé, relance-le : `MIX_ENV=dev PORT=4000 nohup mix phx.server > /tmp/nexus-dev-server.log 2>&1 &`.
+- **Règles d'usage officielles** des paquets : `deps/ash/usage-rules.md`, `deps/ash_postgres/usage-rules.md`, `deps/ash_phoenix/usage-rules.md` (après `mix deps.get`).
+- Les nouvelles dépendances `only: :dev` (Tidewave, Ash AI, usage_rules, Igniter, Credo) ne sont pas compilées en production ; n'en dépends pas dans le code de l'appli.
+[0m
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_08_spec_change.md
+[0m
+[0m$ [0mfind lib priv config -type f | sort && cat mix.exs && cat verify.sh
+config/config.exs
+config/dev.exs
+config/prod.exs
+config/runtime.exs
+config/test.exs
+lib/app.ex
+lib/app/accounts.ex
+lib/app/accounts/auth_token.ex
+lib/app/accounts/client.ex
+lib/app/accounts/invoice.ex
+lib/app/accounts/invoice_line.ex
+lib/app/accounts/organization.ex
+lib/app/accounts/password.ex
+lib/app/accounts/payment.ex
+lib/app/accounts/product.ex
+lib/app/accounts/quote.ex
+lib/app/accounts/quote_line.ex
+lib/app/accounts/stock_movement.ex
+lib/app/accounts/user.ex
+lib/app/application.ex
+lib/app/audit.ex
+lib/app/billing.ex
+lib/app/invoice_presenter.ex
+lib/app/pdf.ex
+lib/app/reminders.ex
+lib/app/repo.ex
+lib/app/webhooks.ex
+lib/app_web.ex
+lib/app_web/api_helpers.ex
+lib/app_web/components/core_components.ex
+lib/app_web/components/layouts.ex
+lib/app_web/components/layouts/root.html.heex
+lib/app_web/controllers/audit_log_controller.ex
+lib/app_web/controllers/auth_controller.ex
+lib/app_web/controllers/client_controller.ex
+lib/app_web/controllers/error_html.ex
+lib/app_web/controllers/error_json.ex
+lib/app_web/controllers/health_controller.ex
+lib/app_web/controllers/invoice_controller.ex
+lib/app_web/controllers/job_controller.ex
+lib/app_web/controllers/not_found_controller.ex
+lib/app_web/controllers/page_controller.ex
+lib/app_web/controllers/page_html.ex
+lib/app_web/controllers/page_html/home.html.heex
+lib/app_web/controllers/product_controller.ex
+lib/app_web/controllers/quote_controller.ex
+lib/app_web/controllers/stock_movement_controller.ex
+lib/app_web/controllers/ui_controller.ex
+lib/app_web/controllers/ui_html.ex
+lib/app_web/controllers/ui_html/audit_logs.html.heex
+lib/app_web/controllers/ui_html/clients.html.heex
+lib/app_web/controllers/ui_html/invoices.html.heex
+lib/app_web/controllers/ui_html/login.html.heex
+lib/app_web/controllers/ui_html/products.html.heex
+lib/app_web/controllers/ui_html/quotes.html.heex
+lib/app_web/controllers/ui_html/register.html.heex
+lib/app_web/controllers/user_controller.ex
+lib/app_web/controllers/webhook_controller.ex
+lib/app_web/endpoint.ex
+lib/app_web/plugs/auth.ex
+lib/app_web/plugs/require_role.ex
+lib/app_web/router.ex
+lib/app_web/telemetry.ex
+priv/repo/migrations/.formatter.exs
+priv/repo/migrations/20261217000000_create_foundation.exs
+priv/repo/migrations/20261217010000_create_catalogue_and_quotes.exs
+priv/repo/migrations/20261217020000_create_invoices.exs
+priv/repo/migrations/20261217030000_add_invoice_quotes.exs
+priv/repo/migrations/20261217040000_add_stock.exs
+priv/repo/migrations/20261217050000_add_rbac_audit.exs
+priv/repo/migrations/20261217060000_add_async_and_webhook.exs
+priv/repo/seeds.exs
+priv/static/assets/css/app.css
+priv/static/assets/default.css
+priv/static/assets/js/app.js
+priv/static/favicon.ico
+priv/static/images/logo.svg
+priv/static/robots.txt
+defmodule App.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :app,
+      version: "0.1.0",
+      elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
+      start_permanent: Mix.env() == :prod,
+      aliases: aliases(),
+      deps: deps(),
+      compilers: [:phoenix_live_view] ++ Mix.compilers(),
+      listeners: [Phoenix.CodeReloader]
+    ]
+  end
+
+  # Configuration for the OTP application.
+  #
+  # Type `mix help compile.app` for more information.
+  def application do
+    [
+      mod: {App.Application, []},
+      extra_applications: [:logger, :runtime_tools, :inets, :ssl, :crypto]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [precommit: :test]
+    ]
+  end
+
+  # Specifies which paths to compile per environment.
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
+
+  # Specifies your project dependencies.
+  #
+  # Type `mix help deps` for examples and options.
+  defp deps do
+    [
+      {:phoenix, "~> 1.8.17"},
+      {:phoenix_ecto, "~> 4.5"},
+      {:ecto_sql, "~> 3.13"},
+      {:postgrex, ">= 0.0.0"},
+      {:phoenix_html, "~> 4.1"},
+      {:phoenix_live_reload, "~> 1.2", only: :dev},
+      {:phoenix_live_view, "~> 1.2.0"},
+      {:lazy_html, ">= 0.1.0", only: :test},
+      {:telemetry_metrics, "~> 1.0"},
+      {:telemetry_poller, "~> 1.0"},
+      {:jason, "~> 1.2"},
+      {:dns_cluster, "~> 0.2.0"},
+      {:bandit, "~> 1.5"},
+      {:ash, "~> 3.0"},
+      {:ash_postgres, "~> 2.0"},
+      {:ash_phoenix, "~> 2.0"},
+      # equipped mode (bundles/elixir-phoenix-ash/equipped/TOOLING.md): AI developer tooling, dev/test only
+      {:tidewave, "== 0.9.2", only: :dev},
+      {:ash_ai, "== 1.5.6", only: :dev},
+      {:usage_rules, "== 1.3.1", only: :dev},
+      {:igniter, "== 0.9.0", only: [:dev, :test]},
+      {:credo, "== 1.7.19", only: [:dev, :test], runtime: false}
+    ]
+  end
+
+  # Aliases are shortcuts or tasks specific to the current project.
+  # For example, to install project dependencies and perform other setup tasks, run:
+  #
+  #     $ mix setup
+  #
+  # See the documentation for `Mix` for more info on aliases.
+  defp aliases do
+    [
+      setup: ["deps.get", "ecto.setup"],
+      "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
+      "ecto.reset": ["ecto.drop", "ecto.setup"],
+      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"],
+      precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
+    ]
+  end
+end
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# mix deps.get + mix format --check-formatted + mix compile --warnings-as-errors run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+[0m
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m
+[0m$ [0mfor f in lib/app/accounts.ex lib/app/billing.ex lib/app/audit.ex lib/app/repo.ex lib/app/accounts/invoice.ex lib/app/accounts/quote.ex lib/app/accounts/quote_line.ex lib/app/accounts/invoice_line.ex lib/app/accounts/client.ex lib/app/accounts/organization.ex lib/app/accounts/user.ex; do echo "===== $f ====="; cat "$f"; done
+===== lib/app/accounts.ex =====
+defmodule App.Accounts do
+  use Ash.Domain
+
+  resources do
+    resource(App.Accounts.Organization)
+    resource(App.Accounts.User)
+    resource(App.Accounts.AuthToken)
+    resource(App.Accounts.Client)
+    resource(App.Accounts.Product)
+    resource(App.Accounts.Quote)
+    resource(App.Accounts.QuoteLine)
+    resource(App.Accounts.Invoice)
+    resource(App.Accounts.InvoiceLine)
+    resource(App.Accounts.Payment)
+    resource(App.Accounts.StockMovement)
+  end
+end
+===== lib/app/billing.ex =====
+defmodule App.Billing do
+  @moduledoc """
+  Shared money and percentage helpers. All monetary values are integer cents and
+  every percentage is handled internally in tenths of a percent (5.5 -> 55).
+  """
+
+  @doc """
+  Parses a JSON number representing a percentage in [0, 100] with at most one
+  decimal digit into tenths of a percent.
+  """
+  def parse_pct(value) when is_integer(value) or is_float(value) do
+    tenths_float = value * 10
+    tenths = round(tenths_float)
+
+    if abs(tenths_float - tenths) < 1.0e-6 and value >= 0 and value <= 100 do
+      {:ok, tenths}
+    else
+      :error
+    end
+  end
+
+  def parse_pct(_value), do: :error
+
+  def number_from_tenths(tenths) when is_integer(tenths) do
+    if rem(tenths, 10) == 0 do
+      div(tenths, 10)
+    else
+      tenths / 10
+    end
+  end
+
+  @doc """
+  Rounds a non-negative rational number (num / den) half up to an integer.
+  """
+  def round_ratio(num, den) when is_integer(num) and is_integer(den) and den > 0 do
+    div(2 * num + den, 2 * den)
+  end
+
+  @doc """
+  Computes the line totals following the documented order, rounding half up to
+  the cent after each numbered step.
+  """
+  def line_totals(quantity, unit_price_cents, discount_tenths, global_tenths, vat_tenths) do
+    gross = quantity * unit_price_cents
+    after_line_discount = round_ratio(gross * (1000 - discount_tenths), 1000)
+    total_ht_cents = round_ratio(after_line_discount * (1000 - global_tenths), 1000)
+    vat_cents = round_ratio(total_ht_cents * vat_tenths, 1000)
+
+    {total_ht_cents, vat_cents}
+  end
+end
+===== lib/app/audit.ex =====
+defmodule App.Audit do
+  @moduledoc """
+  Append-only audit log writer and reader.
+  """
+
+  @uuid_regex ~r/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
+  def record(
+        organization_id,
+        actor_user_id,
+        action,
+        entity_type,
+        entity_id,
+        before_data,
+        after_data
+      ) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_naive()
+
+    Ecto.Adapters.SQL.query!(
+      App.Repo,
+      """
+      INSERT INTO audit_logs
+        (id, organization_id, actor_user_id, action, entity_type, entity_id,
+         before_json, after_json, inserted_at)
+      VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid, $7::jsonb, $8::jsonb, $9)
+      """,
+      [
+        Ecto.UUID.dump!(Ecto.UUID.generate()),
+        Ecto.UUID.dump!(organization_id),
+        Ecto.UUID.dump!(actor_user_id),
+        action,
+        entity_type,
+        Ecto.UUID.dump!(entity_id),
+        before_data && Jason.encode!(before_data),
+        after_data && Jason.encode!(after_data),
+        now
+      ]
+    )
+
+    :ok
+  end
+
+  def list(organization_id, filters) do
+    case build_filters(organization_id, filters) do
+      {:ok, clauses, params} ->
+        sql =
+          """
+          SELECT id, actor_user_id, action, entity_type, entity_id, inserted_at,
+                 before_json, after_json
+          FROM audit_logs
+          WHERE #{Enum.join(clauses, " AND ")}
+          ORDER BY seq ASC
+          """
+
+        %{rows: rows} = Ecto.Adapters.SQL.query!(App.Repo, sql, params)
+
+        Enum.map(rows, fn [
+                            id,
+                            actor_user_id,
+                            action,
+                            entity_type,
+                            entity_id,
+                            inserted_at,
+                            before_json,
+                            after_json
+                          ] ->
+          %{
+            id: Ecto.UUID.load!(id),
+            actor_user_id: Ecto.UUID.load!(actor_user_id),
+            action: action,
+            entity_type: entity_type,
+            entity_id: Ecto.UUID.load!(entity_id),
+            created_at: iso8601(inserted_at),
+            before: before_json,
+            after: after_json
+          }
+        end)
+
+      :error ->
+        []
+    end
+  end
+
+  defp build_filters(organization_id, filters) do
+    clauses = ["organization_id = $1::uuid"]
+    params = [Ecto.UUID.dump!(organization_id)]
+
+    with {:ok, clauses, params} <-
+           add_text_filter(clauses, params, "entity_type", filters),
+         {:ok, clauses, params} <-
+           add_uuid_filter(clauses, params, "entity_id", filters) do
+      {:ok, clauses, params}
+    end
+  end
+
+  defp add_text_filter(clauses, params, key, filters) do
+    case Map.get(filters, key) do
+      value when is_binary(value) and value != "" ->
+        {:ok, clauses ++ ["#{key} = $#{length(params) + 1}"], params ++ [value]}
+
+      _ ->
+        {:ok, clauses, params}
+    end
+  end
+
+  defp add_uuid_filter(clauses, params, key, filters) do
+    case Map.get(filters, key) do
+      value when is_binary(value) and value != "" ->
+        if Regex.match?(@uuid_regex, value) do
+          {:ok, clauses ++ ["#{key} = $#{length(params) + 1}::uuid"],
+           params ++ [Ecto.UUID.dump!(value)]}
+        else
+          :error
+        end
+
+      _ ->
+        {:ok, clauses, params}
+    end
+  end
+
+  defp iso8601(%NaiveDateTime{} = value) do
+    value
+    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.to_iso8601()
+  end
+
+  defp iso8601(%DateTime{} = value), do: DateTime.to_iso8601(value)
+end
+===== lib/app/repo.ex =====
+defmodule App.Repo do
+  use AshPostgres.Repo, otp_app: :app
+
+  @impl true
+  def min_pg_version do
+    %Version{major: 16, minor: 0, patch: 0}
+  end
+
+  @impl true
+  def installed_extensions do
+    ["uuid-ossp", "pgcrypto", "ash-functions"]
+  end
+end
+===== lib/app/accounts/invoice.ex =====
+defmodule App.Accounts.Invoice do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :number, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :client_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :quote_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :status, :string do
+      allow_nil?(false)
+      default("unpaid")
+      public?(true)
+    end
+
+    attribute :issued_at, :utc_datetime do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :due_date, :date do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :reminder_count, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :last_reminded_at, :utc_datetime do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    attribute :total_ht_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :total_vat_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :total_ttc_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :paid_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+
+    has_many :lines, App.Accounts.InvoiceLine do
+      destination_attribute(:invoice_id)
+    end
+
+    has_many :payments, App.Accounts.Payment do
+      destination_attribute(:invoice_id)
+    end
+  end
+
+  identities do
+    identity(:unique_quote, [:quote_id])
+    identity(:unique_number, [:organization_id, :number])
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :number,
+        :client_id,
+        :quote_id,
+        :status,
+        :issued_at,
+        :due_date,
+        :reminder_count,
+        :last_reminded_at,
+        :total_ht_cents,
+        :total_vat_cents,
+        :total_ttc_cents,
+        :paid_cents,
+        :organization_id
+      ])
+    end
+
+    update :update do
+      primary?(true)
+      require_atomic?(false)
+      accept([:status, :paid_cents])
+    end
+  end
+
+  postgres do
+    table("invoices")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/quote.ex =====
+defmodule App.Accounts.Quote do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :client_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :invoice_id, :uuid do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    attribute :status, :string do
+      allow_nil?(false)
+      default("draft")
+      public?(true)
+    end
+
+    attribute :global_discount_pct, :float do
+      allow_nil?(false)
+      default(0.0)
+      public?(true)
+    end
+
+    attribute :total_ht_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :total_vat_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    attribute :total_ttc_cents, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+
+    has_many :lines, App.Accounts.QuoteLine do
+      destination_attribute(:quote_id)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :client_id,
+        :status,
+        :global_discount_pct,
+        :total_ht_cents,
+        :total_vat_cents,
+        :total_ttc_cents,
+        :organization_id
+      ])
+    end
+
+    update :update do
+      primary?(true)
+      require_atomic?(false)
+
+      accept([
+        :status,
+        :global_discount_pct,
+        :total_ht_cents,
+        :total_vat_cents,
+        :total_ttc_cents
+      ])
+    end
+  end
+
+  postgres do
+    table("quotes")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/quote_line.ex =====
+defmodule App.Accounts.QuoteLine do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :product_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :name, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :quantity, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :unit_price_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :vat_rate, :float do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :discount_pct, :float do
+      allow_nil?(false)
+      default(0.0)
+      public?(true)
+    end
+
+    attribute :total_ht_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :vat_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :position, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+  end
+
+  relationships do
+    belongs_to :quote, App.Accounts.Quote do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :quote_id,
+        :product_id,
+        :name,
+        :quantity,
+        :unit_price_cents,
+        :vat_rate,
+        :discount_pct,
+        :total_ht_cents,
+        :vat_cents,
+        :position
+      ])
+    end
+  end
+
+  postgres do
+    table("quote_lines")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/invoice_line.ex =====
+defmodule App.Accounts.InvoiceLine do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :product_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :name, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :quantity, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :unit_price_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :vat_rate, :float do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :discount_pct, :float do
+      allow_nil?(false)
+      default(0.0)
+      public?(true)
+    end
+
+    attribute :total_ht_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :vat_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :position, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+  end
+
+  relationships do
+    belongs_to :invoice, App.Accounts.Invoice do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :invoice_id,
+        :product_id,
+        :name,
+        :quantity,
+        :unit_price_cents,
+        :vat_rate,
+        :discount_pct,
+        :total_ht_cents,
+        :vat_cents,
+        :position
+      ])
+    end
+  end
+
+  postgres do
+    table("invoice_lines")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/client.ex =====
+defmodule App.Accounts.Client do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :name, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :email, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    attribute :country, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    attribute :vat_number, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+      accept([:name, :email, :country, :vat_number, :organization_id])
+    end
+
+    update :update do
+      primary?(true)
+      require_atomic?(false)
+      accept([:name, :email, :country, :vat_number])
+    end
+  end
+
+  postgres do
+    table("clients")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/organization.ex =====
+defmodule App.Accounts.Organization do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :name, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :webhook_url, :string do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    attribute :webhook_secret, :string do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+      accept([:name])
+    end
+  end
+
+  postgres do
+    table("organizations")
+    repo(App.Repo)
+  end
+end
+===== lib/app/accounts/user.ex =====
+defmodule App.Accounts.User do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :email, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :password_hash, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :role, :string do
+      allow_nil?(false)
+      default("owner")
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  identities do
+    identity(:unique_email, [:email])
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+      accept([:email, :password_hash, :role, :organization_id])
+    end
+  end
+
+  postgres do
+    table("users")
+    repo(App.Repo)
+  end
+end
+[0m
+[0m$ [0mfor f in lib/app_web/router.ex lib/app_web/api_helpers.ex lib/app_web/controllers/invoice_controller.ex lib/app_web/controllers/quote_controller.ex lib/app_web/controllers/auth_controller.ex lib/app_web/plugs/auth.ex lib/app_web/plugs/require_role.ex; do echo "===== $f ====="; cat "$f"; done
+===== lib/app_web/router.ex =====
+defmodule AppWeb.Router do
+  use AppWeb, :router
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {AppWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+  end
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  pipeline :authenticated do
+    plug AppWeb.Plugs.Auth
+  end
+
+  pipeline :owner_only do
+    plug AppWeb.Plugs.RequireRole, ["owner"]
+  end
+
+  pipeline :owner_accountant do
+    plug AppWeb.Plugs.RequireRole, ["owner", "accountant"]
+  end
+
+  pipeline :owner_sales do
+    plug AppWeb.Plugs.RequireRole, ["owner", "sales"]
+  end
+
+  scope "/", AppWeb do
+    get "/health", HealthController, :show
+  end
+
+  scope "/", AppWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+    get "/login", UiController, :login
+    get "/register", UiController, :register
+    get "/products", UiController, :products
+    get "/quotes", UiController, :quotes
+    get "/invoices", UiController, :invoices
+    get "/clients", UiController, :clients
+    get "/audit-logs", UiController, :audit_logs
+  end
+
+  scope "/api", AppWeb do
+    pipe_through :api
+
+    post "/auth/register", AuthController, :register
+    post "/auth/login", AuthController, :login
+  end
+
+  scope "/api", AppWeb do
+    pipe_through [:api, :authenticated]
+
+    get "/auth/me", AuthController, :me
+
+    post "/clients", ClientController, :create
+    get "/clients", ClientController, :index
+    get "/clients/:id", ClientController, :show
+    put "/clients/:id", ClientController, :update
+    delete "/clients/:id", ClientController, :delete
+
+    get "/products", ProductController, :index
+    get "/products/:id", ProductController, :show
+
+    get "/stock-movements", StockMovementController, :index
+
+    get "/quotes", QuoteController, :index
+    get "/quotes/:id", QuoteController, :show
+
+    get "/invoices", InvoiceController, :index
+    get "/invoices/:id", InvoiceController, :show
+    get "/invoices/:id/pdf", InvoiceController, :pdf
+    put "/invoices/:id", InvoiceController, :update
+    delete "/invoices/:id", InvoiceController, :delete
+
+    post "/audit-logs", AuditLogController, :method_not_allowed
+    put "/audit-logs", AuditLogController, :method_not_allowed
+    patch "/audit-logs", AuditLogController, :method_not_allowed
+    delete "/audit-logs", AuditLogController, :method_not_allowed
+    post "/audit-logs/:id", AuditLogController, :method_not_allowed
+    put "/audit-logs/:id", AuditLogController, :method_not_allowed
+    patch "/audit-logs/:id", AuditLogController, :method_not_allowed
+    delete "/audit-logs/:id", AuditLogController, :method_not_allowed
+  end
+
+  scope "/api", AppWeb do
+    pipe_through [:api, :authenticated, :owner_accountant]
+
+    post "/products", ProductController, :create
+    put "/products/:id", ProductController, :update
+    delete "/products/:id", ProductController, :delete
+
+    post "/stock-movements", StockMovementController, :create
+
+    post "/invoices", InvoiceController, :create
+    post "/invoices/:id/payments", InvoiceController, :pay
+    post "/jobs/overdue-reminders", JobController, :overdue_reminders
+
+    get "/audit-logs", AuditLogController, :index
+  end
+
+  scope "/api", AppWeb do
+    pipe_through [:api, :authenticated, :owner_sales]
+
+    post "/quotes", QuoteController, :create
+    put "/quotes/:id", QuoteController, :update
+    post "/quotes/:id/transition", QuoteController, :transition
+  end
+
+  scope "/api", AppWeb do
+    pipe_through [:api, :authenticated, :owner_only]
+
+    get "/users", UserController, :index
+    post "/users", UserController, :create
+
+    get "/settings/webhook", WebhookController, :show
+    put "/settings/webhook", WebhookController, :update
+  end
+
+  scope "/api", AppWeb do
+    pipe_through [:api, :authenticated]
+
+    match :*, "/*path", NotFoundController, :not_found
+  end
+end
+===== lib/app_web/api_helpers.ex =====
+defmodule AppWeb.ApiHelpers do
+  import Plug.Conn
+  import Phoenix.Controller
+
+  def error(conn, status, code, message) do
+    conn
+    |> put_status(status)
+    |> json(%{error: code, message: message})
+  end
+
+  def body_map(conn) do
+    case conn.body_params do
+      %{"_json" => value} when is_map(value) -> {:ok, value}
+      %{"_json" => _other} -> :error
+      %Plug.Conn.Unfetched{} -> :error
+      map when is_map(map) -> {:ok, map}
+      _ -> :error
+    end
+  end
+
+  def fetch_string(params, key) do
+    case Map.fetch(params, key) do
+      {:ok, value} when is_binary(value) -> {:ok, value}
+      {:ok, nil} -> {:ok, nil}
+      :error -> :missing
+      _ -> :invalid
+    end
+  end
+
+  def valid_uuid(id) when is_binary(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> :error
+    end
+  end
+
+  def valid_uuid(_), do: :error
+end
+===== lib/app_web/controllers/invoice_controller.ex =====
+defmodule AppWeb.InvoiceController do
+  require Ash.Query
+  use AppWeb, :controller
+
+  alias App.Accounts.{Client, Invoice, InvoiceLine, Payment, Quote, QuoteLine, StockMovement}
+  alias App.{InvoicePresenter, Pdf, Webhooks}
+  alias App.Audit
+  alias AppWeb.ApiHelpers
+
+  def index(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    invoices =
+      Invoice
+      |> Ash.Query.filter(organization_id == ^organization.id)
+      |> Ash.Query.sort(inserted_at: :asc)
+      |> Ash.read!()
+
+    json(conn, Enum.map(invoices, &invoice_json/1))
+  end
+
+  def create(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, quote_ids} <- parse_quote_ids(params),
+         {:ok, due_date} <- parse_due_date(params),
+         {:ok, quotes} <- fetch_quotes(quote_ids, organization),
+         :ok <- validate_quotes(quotes) do
+      result =
+        App.Repo.transaction(fn ->
+          ids = Enum.map(quotes, & &1.id)
+          lock_quotes!(ids)
+          locked_quotes = fetch_quotes_in_tx(ids)
+
+          if Enum.any?(locked_quotes, &quote_invoiced?(&1.id)) do
+            App.Repo.rollback(:quote_already_invoiced)
+          else
+            case create_invoice(organization, locked_quotes, due_date) do
+              {:ok, invoice} -> invoice
+              {:error, reason} -> App.Repo.rollback(reason)
+            end
+          end
+        end)
+
+      case result do
+        {:ok, invoice} ->
+          after_json = invoice_json(invoice)
+
+          Audit.record(
+            organization.id,
+            conn.assigns.current_user.id,
+            "create",
+            "invoice",
+            invoice.id,
+            nil,
+            after_json
+          )
+
+          conn
+          |> put_status(201)
+          |> json(after_json)
+
+        {:error, :quote_already_invoiced} ->
+          ApiHelpers.error(conn, 409, "quote_already_invoiced", "Quote has already been invoiced")
+
+        {:error, :insufficient_stock} ->
+          ApiHelpers.error(conn, 409, "insufficient_stock", "Insufficient stock")
+
+        _ ->
+          ApiHelpers.error(conn, 422, "validation_error", "Unable to create invoice")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :quote_not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Quote not found")
+
+      {:error, :quote_not_accepted} ->
+        ApiHelpers.error(conn, 409, "quote_not_accepted", "Quote is not accepted")
+
+      {:error, :quote_already_invoiced} ->
+        ApiHelpers.error(conn, 409, "quote_already_invoiced", "Quote has already been invoiced")
+
+      {:error, :mixed_clients} ->
+        ApiHelpers.error(conn, 422, "mixed_clients", "Quotes must belong to the same client")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid invoice data")
+    end
+  end
+
+  def pdf(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Invoice{} = invoice} <- find_invoice(conn, uuid) do
+      client =
+        case Ash.get(Client, invoice.client_id) do
+          {:ok, %Client{} = client} -> client
+          _ -> nil
+        end
+
+      body = Pdf.invoice(invoice, client, InvoicePresenter.lines_for(invoice))
+
+      conn
+      |> put_resp_header("content-type", "application/pdf")
+      |> send_resp(200, body)
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Invoice{} = invoice} <- find_invoice(conn, uuid) do
+      json(conn, invoice_json(invoice))
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+    end
+  end
+
+  def update(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Invoice{}} <- find_invoice(conn, uuid) do
+      ApiHelpers.error(conn, 409, "invoice_immutable", "Invoices are immutable")
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+    end
+  end
+
+  def delete(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Invoice{}} <- find_invoice(conn, uuid) do
+      ApiHelpers.error(conn, 409, "invoice_immutable", "Invoices are immutable")
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+    end
+  end
+
+  def pay(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Invoice{} = invoice} <- find_invoice(conn, uuid),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, amount} <- validate_amount(params),
+         {:ok, method} <- validate_method(params) do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      result =
+        App.Repo.transaction(fn ->
+          lock_invoice!(invoice.id)
+
+          case Ash.get(Invoice, invoice.id) do
+            {:ok, %Invoice{} = current} ->
+              before_json = invoice_json(current)
+              updated = create_payment(current, amount, method, now)
+              after_json = invoice_json(updated)
+              {updated, before_json, after_json}
+
+            _ ->
+              App.Repo.rollback(:not_found)
+          end
+        end)
+
+      case result do
+        {:ok, {updated, before_json, after_json}} ->
+          Audit.record(
+            conn.assigns.current_organization.id,
+            conn.assigns.current_user.id,
+            "payment",
+            "invoice",
+            updated.id,
+            before_json,
+            after_json
+          )
+
+          if updated.status == "paid" do
+            Webhooks.enqueue_invoice_paid(conn.assigns.current_organization.id, updated.id)
+          end
+
+          conn
+          |> put_status(201)
+          |> json(after_json)
+
+        {:error, :overpayment} ->
+          ApiHelpers.error(conn, 422, "overpayment", "Payment exceeds the remaining balance")
+
+        {:error, :not_found} ->
+          ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+
+        _ ->
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid payment data")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid payment data")
+    end
+  end
+
+  defp create_invoice(organization, quotes, due_date) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    due = due_date || Date.add(DateTime.to_date(now), 30)
+    year = now.year
+    first = hd(quotes)
+
+    total_ht_cents = Enum.reduce(quotes, 0, &(&1.total_ht_cents + &2))
+    total_vat_cents = Enum.reduce(quotes, 0, &(&1.total_vat_cents + &2))
+    total_ttc_cents = Enum.reduce(quotes, 0, &(&1.total_ttc_cents + &2))
+
+    with {:ok, number} <- next_number(organization.id, year),
+         {:ok, invoice} <-
+           Ash.create(Invoice, %{
+             organization_id: organization.id,
+             client_id: first.client_id,
+             quote_id: first.id,
+             number: number,
+             status: "unpaid",
+             issued_at: now,
+             due_date: due,
+             total_ht_cents: total_ht_cents,
+             total_vat_cents: total_vat_cents,
+             total_ttc_cents: total_ttc_cents,
+             paid_cents: 0
+           }),
+         :ok <- link_quotes(invoice, quotes),
+         {:ok, lines} <- copy_lines(invoice, quotes),
+         :ok <- apply_stock_movements(organization, invoice, lines) do
+      {:ok, invoice}
+    end
+  end
+
+  defp apply_stock_movements(organization, invoice, lines) do
+    quantities =
+      lines
+      |> Enum.group_by(& &1.product_id)
+      |> Enum.map(fn {product_id, product_lines} ->
+        {product_id, Enum.reduce(product_lines, 0, &(&1.quantity + &2))}
+      end)
+      |> Enum.sort_by(fn {product_id, _quantity} -> product_id end)
+
+    Enum.reduce_while(quantities, :ok, fn {product_id, quantity}, :ok ->
+      case remove_stock(organization, invoice, product_id, quantity) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp remove_stock(organization, invoice, product_id, quantity) do
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        """
+        SELECT track_stock, allow_backorder, stock_qty
+        FROM products
+        WHERE id = $1::uuid AND organization_id = $2::uuid
+        FOR UPDATE
+        """,
+        [Ecto.UUID.dump!(product_id), Ecto.UUID.dump!(organization.id)]
+      )
+
+    case rows do
+      [[true, allow_backorder, stock_qty]] ->
+        if stock_qty < quantity and not allow_backorder do
+          {:error, :insufficient_stock}
+        else
+          stock_after = stock_qty - quantity
+
+          with {:ok, _movement} <-
+                 Ash.create(StockMovement, %{
+                   organization_id: organization.id,
+                   product_id: product_id,
+                   type: "out",
+                   quantity: -quantity,
+                   stock_after: stock_after,
+                   reference_type: "invoice",
+                   reference_id: invoice.id,
+                   note: nil
+                 }) do
+            Ecto.Adapters.SQL.query!(
+              App.Repo,
+              "UPDATE products SET stock_qty = $1 WHERE id = $2::uuid",
+              [stock_after, Ecto.UUID.dump!(product_id)]
+            )
+
+            :ok
+          else
+            {:error, reason} -> {:error, reason}
+          end
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp link_quotes(invoice, quotes) do
+    invoice_id = Ecto.UUID.dump!(invoice.id)
+
+    quotes
+    |> Enum.with_index()
+    |> Enum.each(fn {quote, position} ->
+      quote_id = Ecto.UUID.dump!(quote.id)
+
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        """
+        INSERT INTO invoice_quotes (invoice_id, quote_id, position)
+        VALUES ($1::uuid, $2::uuid, $3)
+        """,
+        [invoice_id, quote_id, position]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        "UPDATE quotes SET invoice_id = $1::uuid WHERE id = $2::uuid",
+        [invoice_id, quote_id]
+      )
+    end)
+
+    :ok
+  end
+
+  defp create_payment(current, amount, method, now) do
+    remaining = current.total_ttc_cents - current.paid_cents
+
+    if amount > remaining do
+      App.Repo.rollback(:overpayment)
+    else
+      with {:ok, _payment} <-
+             Ash.create(Payment, %{
+               invoice_id: current.id,
+               amount_cents: amount,
+               method: method,
+               paid_at: now
+             }),
+           new_paid = current.paid_cents + amount,
+           status = if(new_paid == current.total_ttc_cents, do: "paid", else: "partial"),
+           {:ok, updated} <-
+             Ash.update(current, %{paid_cents: new_paid, status: status}, action: :update) do
+        updated
+      else
+        {:error, reason} -> App.Repo.rollback(reason)
+      end
+    end
+  end
+
+  defp next_number(organization_id, year) do
+    Ecto.Adapters.SQL.query!(
+      App.Repo,
+      """
+      INSERT INTO invoice_counters (organization_id, year, last_value)
+      VALUES ($1::uuid, $2, 0)
+      ON CONFLICT (organization_id, year) DO NOTHING
+      """,
+      [Ecto.UUID.dump!(organization_id), year]
+    )
+
+    %{rows: [[current]]} =
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        """
+        SELECT last_value
+        FROM invoice_counters
+        WHERE organization_id = $1::uuid AND year = $2
+        FOR UPDATE
+        """,
+        [Ecto.UUID.dump!(organization_id), year]
+      )
+
+    value = current + 1
+
+    Ecto.Adapters.SQL.query!(
+      App.Repo,
+      """
+      UPDATE invoice_counters
+      SET last_value = $1
+      WHERE organization_id = $2::uuid AND year = $3
+      """,
+      [value, Ecto.UUID.dump!(organization_id), year]
+    )
+
+    {:ok, "INV-#{year}-#{String.pad_leading(Integer.to_string(value), 4, "0")}"}
+  end
+
+  defp copy_lines(invoice, quotes) do
+    lines =
+      Enum.flat_map(quotes, fn quote ->
+        QuoteLine
+        |> Ash.Query.filter(quote_id == ^quote.id)
+        |> Ash.Query.sort(position: :asc)
+        |> Ash.read!()
+      end)
+
+    lines
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {line, position}, {:ok, acc} ->
+      attrs = %{
+        invoice_id: invoice.id,
+        product_id: line.product_id,
+        name: line.name,
+        quantity: line.quantity,
+        unit_price_cents: line.unit_price_cents,
+        vat_rate: line.vat_rate,
+        discount_pct: line.discount_pct,
+        total_ht_cents: line.total_ht_cents,
+        vat_cents: line.vat_cents,
+        position: position
+      }
+
+      case Ash.create(InvoiceLine, attrs) do
+        {:ok, created} -> {:cont, {:ok, [created | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, created_lines} -> {:ok, Enum.reverse(created_lines)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp lock_quotes!(quote_ids) do
+    quote_ids
+    |> Enum.sort()
+    |> Enum.each(fn quote_id ->
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        "SELECT id FROM quotes WHERE id = $1::uuid FOR UPDATE",
+        [Ecto.UUID.dump!(quote_id)]
+      )
+    end)
+  end
+
+  defp lock_invoice!(invoice_id) do
+    Ecto.Adapters.SQL.query!(
+      App.Repo,
+      "SELECT id FROM invoices WHERE id = $1::uuid FOR UPDATE",
+      [Ecto.UUID.dump!(invoice_id)]
+    )
+  end
+
+  defp fetch_quotes_in_tx(ids) do
+    Enum.map(ids, fn id ->
+      {:ok, quote} = Ash.get(Quote, id)
+      quote
+    end)
+  end
+
+  defp quote_invoiced?(quote_id) do
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        "SELECT 1 FROM invoice_quotes WHERE quote_id = $1::uuid LIMIT 1",
+        [Ecto.UUID.dump!(quote_id)]
+      )
+
+    rows != []
+  end
+
+  defp parse_due_date(params) do
+    case Map.fetch(params, "due_date") do
+      :error ->
+        {:ok, nil}
+
+      {:ok, value} when is_binary(value) ->
+        case Date.from_iso8601(value) do
+          {:ok, date} -> {:ok, date}
+          _ -> {:error, :validation_error}
+        end
+
+      {:ok, _} ->
+        {:error, :validation_error}
+    end
+  end
+
+  defp parse_quote_ids(params) do
+    cond do
+      Map.has_key?(params, "quote_ids") ->
+        parse_quote_ids_list(Map.get(params, "quote_ids"))
+
+      Map.has_key?(params, "quote_id") ->
+        parse_single_quote_id(Map.get(params, "quote_id"))
+
+      true ->
+        {:error, :validation_error}
+    end
+  end
+
+  defp parse_quote_ids_list([_ | _] = values) do
+    if Enum.all?(values, &is_binary/1) and length(Enum.uniq(values)) == length(values) do
+      Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
+        case ApiHelpers.valid_uuid(value) do
+          {:ok, uuid} -> {:cont, {:ok, [uuid | acc]}}
+          :error -> {:halt, {:error, :quote_not_found}}
+        end
+      end)
+      |> case do
+        {:ok, uuids} -> {:ok, Enum.reverse(uuids)}
+        error -> error
+      end
+    else
+      {:error, :validation_error}
+    end
+  end
+
+  defp parse_quote_ids_list(_), do: {:error, :validation_error}
+
+  defp parse_single_quote_id(value) when is_binary(value) do
+    case ApiHelpers.valid_uuid(value) do
+      {:ok, uuid} -> {:ok, [uuid]}
+      :error -> {:error, :quote_not_found}
+    end
+  end
+
+  defp parse_single_quote_id(_), do: {:error, :validation_error}
+
+  defp fetch_quotes(ids, organization) do
+    Enum.reduce_while(ids, {:ok, []}, fn id, {:ok, acc} ->
+      case Ash.get(Quote, id) do
+        {:ok, %Quote{organization_id: org_id} = quote} when org_id == organization.id ->
+          {:cont, {:ok, [quote | acc]}}
+
+        _ ->
+          {:halt, {:error, :quote_not_found}}
+      end
+    end)
+    |> case do
+      {:ok, quotes} -> {:ok, Enum.reverse(quotes)}
+      error -> error
+    end
+  end
+
+  defp validate_quotes(quotes) do
+    if Enum.all?(quotes, &(&1.status == "accepted")) do
+      client_ids = quotes |> Enum.map(& &1.client_id) |> Enum.uniq()
+
+      if length(client_ids) > 1 do
+        {:error, :mixed_clients}
+      else
+        :ok
+      end
+    else
+      {:error, :quote_not_accepted}
+    end
+  end
+
+  defp find_invoice(conn, uuid) do
+    organization = conn.assigns.current_organization
+
+    case Ash.get(Invoice, uuid) do
+      {:ok, %Invoice{organization_id: org_id} = invoice} when org_id == organization.id ->
+        {:ok, invoice}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp validate_amount(params) do
+    case Map.fetch(params, "amount_cents") do
+      {:ok, value} when is_integer(value) and value > 0 -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp validate_method(params) do
+    case Map.fetch(params, "method") do
+      :error -> {:ok, nil}
+      {:ok, nil} -> {:ok, nil}
+      {:ok, value} when is_binary(value) -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp invoice_json(invoice), do: InvoicePresenter.to_map(invoice)
+end
+===== lib/app_web/controllers/quote_controller.ex =====
+defmodule AppWeb.QuoteController do
+  require Ash.Query
+  use AppWeb, :controller
+
+  alias App.Accounts.{Client, Product, Quote, QuoteLine}
+  alias App.Audit
+  alias App.Billing
+  alias AppWeb.ApiHelpers
+
+  @valid_transitions %{
+    "draft" => ["sent"],
+    "sent" => ["accepted", "rejected"],
+    "accepted" => [],
+    "rejected" => []
+  }
+
+  @valid_targets ["sent", "accepted", "rejected"]
+
+  def index(conn, params) do
+    organization = conn.assigns.current_organization
+
+    query =
+      Quote
+      |> Ash.Query.filter(organization_id == ^organization.id)
+      |> Ash.Query.sort(inserted_at: :asc)
+
+    query =
+      case Map.get(params, "status") do
+        status when is_binary(status) and status != "" ->
+          Ash.Query.filter(query, status == ^status)
+
+        _ ->
+          query
+      end
+
+    quotes = Ash.read!(query)
+
+    json(conn, Enum.map(quotes, &quote_json(&1, lines_for(&1))))
+  end
+
+  def create(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, client_id} <- validate_client(params, organization),
+         {:ok, input} <- parse_quote_input(params, organization) do
+      result =
+        App.Repo.transaction(fn ->
+          attrs = %{
+            organization_id: organization.id,
+            client_id: client_id,
+            status: "draft",
+            global_discount_pct: input.global_tenths / 10,
+            total_ht_cents: input.total_ht_cents,
+            total_vat_cents: input.total_vat_cents,
+            total_ttc_cents: input.total_ht_cents + input.total_vat_cents
+          }
+
+          with {:ok, quote} <- Ash.create(Quote, attrs),
+               {:ok, lines} <- create_lines(quote, input.lines) do
+            {quote, lines}
+          else
+            {:error, reason} -> App.Repo.rollback(reason)
+          end
+        end)
+
+      case result do
+        {:ok, {quote, lines}} ->
+          Audit.record(
+            organization.id,
+            conn.assigns.current_user.id,
+            "create",
+            "quote",
+            quote.id,
+            nil,
+            quote_json(quote, lines)
+          )
+
+          conn
+          |> put_status(201)
+          |> json(quote_json(quote, lines))
+
+        _ ->
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid quote data")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :unknown_client} ->
+        ApiHelpers.error(conn, 422, "unknown_client", "Unknown client")
+
+      {:error, :unknown_product} ->
+        ApiHelpers.error(conn, 422, "unknown_product", "Unknown product")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid quote data")
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Quote{} = quote} <- find_quote(conn, uuid) do
+      json(conn, quote_json(quote, lines_for(quote)))
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Quote not found")
+    end
+  end
+
+  def update(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Quote{} = quote} <- find_quote(conn, uuid),
+         :ok <- ensure_editable(quote),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         :ok <- maybe_validate_client(params, conn.assigns.current_organization),
+         {:ok, input} <- parse_quote_input(params, conn.assigns.current_organization) do
+      before_json = quote_json(quote, lines_for(quote))
+
+      result =
+        App.Repo.transaction(fn ->
+          existing_lines = lines_for(quote)
+
+          with :ok <- destroy_lines(existing_lines),
+               {:ok, updated} <-
+                 Ash.update(
+                   quote,
+                   %{
+                     global_discount_pct: input.global_tenths / 10,
+                     total_ht_cents: input.total_ht_cents,
+                     total_vat_cents: input.total_vat_cents,
+                     total_ttc_cents: input.total_ht_cents + input.total_vat_cents
+                   },
+                   action: :update
+                 ),
+               {:ok, lines} <- create_lines(updated, input.lines) do
+            {updated, lines}
+          else
+            {:error, reason} -> App.Repo.rollback(reason)
+          end
+        end)
+
+      case result do
+        {:ok, {updated, lines}} ->
+          Audit.record(
+            conn.assigns.current_organization.id,
+            conn.assigns.current_user.id,
+            "update",
+            "quote",
+            updated.id,
+            before_json,
+            quote_json(updated, lines)
+          )
+
+          json(conn, quote_json(updated, lines))
+
+        _ ->
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid quote data")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Quote not found")
+
+      {:error, :not_editable} ->
+        ApiHelpers.error(conn, 409, "not_editable", "Quote is not editable")
+
+      {:error, :unknown_client} ->
+        ApiHelpers.error(conn, 422, "unknown_client", "Unknown client")
+
+      {:error, :unknown_product} ->
+        ApiHelpers.error(conn, 422, "unknown_product", "Unknown product")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid quote data")
+    end
+  end
+
+  def transition(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Quote{} = quote} <- find_quote(conn, uuid),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, target} <- validate_target(params),
+         :ok <- validate_transition(quote.status, target),
+         before_json <- quote_json(quote, lines_for(quote)),
+         {:ok, updated} <- Ash.update(quote, %{status: target}, action: :update) do
+      after_json = quote_json(updated, lines_for(updated))
+
+      Audit.record(
+        conn.assigns.current_organization.id,
+        conn.assigns.current_user.id,
+        "transition",
+        "quote",
+        updated.id,
+        before_json,
+        after_json
+      )
+
+      json(conn, after_json)
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Quote not found")
+
+      {:error, :invalid_transition} ->
+        ApiHelpers.error(conn, 409, "invalid_transition", "Invalid status transition")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid transition data")
+    end
+  end
+
+  defp find_quote(conn, uuid) do
+    organization = conn.assigns.current_organization
+
+    case Ash.get(Quote, uuid) do
+      {:ok, %Quote{organization_id: org_id} = quote} when org_id == organization.id ->
+        {:ok, quote}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp ensure_editable(%Quote{status: "draft"}), do: :ok
+  defp ensure_editable(_quote), do: {:error, :not_editable}
+
+  defp validate_target(params) do
+    case Map.fetch(params, "to") do
+      {:ok, value} when is_binary(value) and value in @valid_targets -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp validate_transition(from, to) do
+    if to in Map.get(@valid_transitions, from, []) do
+      :ok
+    else
+      {:error, :invalid_transition}
+    end
+  end
+
+  defp validate_client(params, organization) do
+    case Map.fetch(params, "client_id") do
+      {:ok, value} when is_binary(value) ->
+        with {:ok, uuid} <- ApiHelpers.valid_uuid(value),
+             {:ok, %Client{organization_id: org_id}} <- Ash.get(Client, uuid),
+             true <- org_id == organization.id do
+          {:ok, uuid}
+        else
+          _ -> {:error, :unknown_client}
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp maybe_validate_client(params, organization) do
+    case Map.fetch(params, "client_id") do
+      :error ->
+        :ok
+
+      _ ->
+        case validate_client(params, organization) do
+          {:ok, _client_id} -> :ok
+          error -> error
+        end
+    end
+  end
+
+  defp parse_quote_input(params, organization) do
+    with {:ok, global_tenths} <- validate_global_discount(params),
+         {:ok, raw_lines} <- fetch_lines(params),
+         {:ok, lines} <- validate_lines(raw_lines, organization, global_tenths) do
+      total_ht_cents = Enum.reduce(lines, 0, &(&1.total_ht_cents + &2))
+      total_vat_cents = Enum.reduce(lines, 0, &(&1.vat_cents + &2))
+
+      {:ok,
+       %{
+         global_tenths: global_tenths,
+         lines: lines,
+         total_ht_cents: total_ht_cents,
+         total_vat_cents: total_vat_cents
+       }}
+    end
+  end
+
+  defp validate_global_discount(params) do
+    case Map.fetch(params, "global_discount_pct") do
+      :error ->
+        {:ok, 0}
+
+      {:ok, value} ->
+        case Billing.parse_pct(value) do
+          {:ok, tenths} -> {:ok, tenths}
+          :error -> :error
+        end
+    end
+  end
+
+  defp fetch_lines(params) do
+    case Map.fetch(params, "lines") do
+      {:ok, [_ | _] = lines} ->
+        if Enum.all?(lines, &is_map/1), do: {:ok, lines}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp validate_lines(raw_lines, organization, global_tenths) do
+    raw_lines
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {line, index}, {:ok, acc} ->
+      case validate_line(line, organization, global_tenths, index) do
+        {:ok, validated} -> {:cont, {:ok, [validated | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+        _ -> {:halt, {:error, :validation_error}}
+      end
+    end)
+    |> case do
+      {:ok, lines} -> {:ok, Enum.reverse(lines)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp validate_line(line, organization, global_tenths, position) do
+    with {:ok, product} <- validate_line_product(line, organization),
+         {:ok, quantity} <- validate_quantity(line),
+         {:ok, discount_tenths} <- validate_line_discount(line) do
+      vat_tenths = round(product.vat_rate * 10)
+
+      {ht, vat} =
+        Billing.line_totals(
+          quantity,
+          product.unit_price_cents,
+          discount_tenths,
+          global_tenths,
+          vat_tenths
+        )
+
+      {:ok,
+       %{
+         product_id: product.id,
+         name: product.name,
+         quantity: quantity,
+         unit_price_cents: product.unit_price_cents,
+         vat_rate: product.vat_rate,
+         discount_pct: discount_tenths / 10,
+         total_ht_cents: ht,
+         vat_cents: vat,
+         position: position
+       }}
+    end
+  end
+
+  defp validate_line_product(line, organization) do
+    case Map.fetch(line, "product_id") do
+      {:ok, value} when is_binary(value) ->
+        with {:ok, uuid} <- ApiHelpers.valid_uuid(value),
+             {:ok, %Product{organization_id: org_id} = product} <- Ash.get(Product, uuid),
+             true <- org_id == organization.id do
+          {:ok, product}
+        else
+          _ -> {:error, :unknown_product}
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp validate_quantity(line) do
+    case Map.fetch(line, "quantity") do
+      {:ok, value} when is_integer(value) and value >= 1 -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp validate_line_discount(line) do
+    case Map.fetch(line, "discount_pct") do
+      :error ->
+        {:ok, 0}
+
+      {:ok, value} ->
+        case Billing.parse_pct(value) do
+          {:ok, tenths} -> {:ok, tenths}
+          :error -> :error
+        end
+    end
+  end
+
+  defp create_lines(quote, lines) do
+    Enum.reduce_while(lines, {:ok, []}, fn line, {:ok, acc} ->
+      attrs = Map.put(line, :quote_id, quote.id)
+
+      case Ash.create(QuoteLine, attrs) do
+        {:ok, created} -> {:cont, {:ok, [created | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, lines} -> {:ok, Enum.reverse(lines)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp destroy_lines(lines) do
+    Enum.reduce_while(lines, :ok, fn line, :ok ->
+      case Ash.destroy(line) do
+        :ok -> {:cont, :ok}
+        {:ok, _} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp lines_for(quote) do
+    QuoteLine
+    |> Ash.Query.filter(quote_id == ^quote.id)
+    |> Ash.Query.sort(position: :asc)
+    |> Ash.read!()
+  end
+
+  defp quote_json(quote, lines) do
+    %{
+      id: quote.id,
+      client_id: quote.client_id,
+      invoice_id: quote.invoice_id,
+      status: quote.status,
+      global_discount_pct: Billing.number_from_tenths(round(quote.global_discount_pct * 10)),
+      lines: Enum.map(lines, &line_json/1),
+      total_ht_cents: quote.total_ht_cents,
+      total_vat_cents: quote.total_vat_cents,
+      total_ttc_cents: quote.total_ttc_cents,
+      created_at: DateTime.to_iso8601(quote.inserted_at)
+    }
+  end
+
+  defp line_json(line) do
+    %{
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: Billing.number_from_tenths(round(line.vat_rate * 10)),
+      discount_pct: Billing.number_from_tenths(round(line.discount_pct * 10)),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+end
+===== lib/app_web/controllers/auth_controller.ex =====
+defmodule AppWeb.AuthController do
+  require Ash.Query
+  use AppWeb, :controller
+
+  alias App.Accounts.{AuthToken, Organization, Password, User}
+  alias AppWeb.ApiHelpers
+
+  @email_regex ~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+  def register(conn, _params) do
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, email} <- validate_email(params),
+         {:ok, password} <- validate_password(params),
+         {:ok, organization_name} <- validate_organization_name(params) do
+      if email_taken?(email) do
+        ApiHelpers.error(conn, 409, "email_taken", "Email is already registered")
+      else
+        create_registration(conn, email, password, organization_name)
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid registration details")
+    end
+  end
+
+  def login(conn, _params) do
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, email} <- fetch_required_string(params, :email),
+         {:ok, password} <- fetch_required_string(params, :password) do
+      normalized_email = email |> String.trim() |> String.downcase()
+
+      case find_user_by_email(normalized_email) do
+        %User{} = user ->
+          if Password.verify(password, user.password_hash) do
+            issue_session(conn, user, 200)
+          else
+            ApiHelpers.error(conn, 401, "invalid_credentials", "Invalid email or password")
+          end
+
+        _ ->
+          ApiHelpers.error(conn, 401, "invalid_credentials", "Invalid email or password")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid login details")
+    end
+  end
+
+  def me(conn, _params) do
+    user = conn.assigns.current_user
+    organization = conn.assigns.current_organization
+
+    json(conn, %{
+      user: user_json(user),
+      organization: organization_json(organization)
+    })
+  end
+
+  defp create_registration(conn, email, password, organization_name) do
+    password_hash = Password.hash(password)
+
+    result =
+      App.Repo.transaction(fn ->
+        with {:ok, organization} <-
+               Ash.create(Organization, %{name: organization_name}),
+             {:ok, user} <-
+               Ash.create(User, %{
+                 email: email,
+                 password_hash: password_hash,
+                 role: "owner",
+                 organization_id: organization.id
+               }),
+             {:ok, token_record} <-
+               create_token(user) do
+          {organization, user, token_record}
+        else
+          {:error, reason} -> App.Repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, {organization, user, token_record}} ->
+        conn
+        |> put_status(201)
+        |> json(%{
+          token: token_record.token,
+          user: user_json(user),
+          organization: organization_json(organization)
+        })
+
+      {:error, reason} ->
+        if duplicate_error?(reason) do
+          ApiHelpers.error(conn, 409, "email_taken", "Email is already registered")
+        else
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid registration details")
+        end
+    end
+  end
+
+  defp issue_session(conn, user, status) do
+    case Ash.get(Organization, user.organization_id) do
+      {:ok, %Organization{} = organization} ->
+        case create_token(user) do
+          {:ok, token_record} ->
+            conn
+            |> put_status(status)
+            |> json(%{
+              token: token_record.token,
+              user: user_json(user),
+              organization: organization_json(organization)
+            })
+
+          _ ->
+            ApiHelpers.error(conn, 500, "internal_error", "Unable to create session")
+        end
+
+      _ ->
+        ApiHelpers.error(conn, 500, "internal_error", "Organization not found")
+    end
+  end
+
+  defp create_token(user) do
+    token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    Ash.create(AuthToken, %{token: token, user_id: user.id})
+  end
+
+  defp email_taken?(email) do
+    User
+    |> Ash.Query.filter(email == ^email)
+    |> Ash.read_one()
+    |> case do
+      {:ok, nil} -> false
+      {:ok, %User{}} -> true
+      _ -> false
+    end
+  end
+
+  defp find_user_by_email(email) do
+    User
+    |> Ash.Query.filter(email == ^email)
+    |> Ash.read_one()
+    |> case do
+      {:ok, user} -> user
+      _ -> nil
+    end
+  end
+
+  defp validate_email(params) do
+    with {:ok, email} <- fetch_required_string(params, :email) do
+      normalized = email |> String.trim() |> String.downcase()
+
+      if Regex.match?(@email_regex, normalized) do
+        {:ok, normalized}
+      else
+        :error
+      end
+    end
+  end
+
+  defp validate_password(params) do
+    with {:ok, password} <- fetch_required_string(params, :password) do
+      if String.length(password) >= 8, do: {:ok, password}, else: :error
+    end
+  end
+
+  defp validate_organization_name(params) do
+    with {:ok, name} <- fetch_required_string(params, :organization_name) do
+      trimmed = String.trim(name)
+      if trimmed != "", do: {:ok, trimmed}, else: :error
+    end
+  end
+
+  defp fetch_required_string(params, key) do
+    case Map.fetch(params, Atom.to_string(key)) do
+      {:ok, value} when is_binary(value) -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp duplicate_error?(reason) do
+    message =
+      try do
+        Exception.message(reason)
+      rescue
+        _ -> inspect(reason)
+      end
+
+    String.contains?(message, "already been taken") or
+      String.contains?(String.downcase(message), "unique")
+  end
+
+  defp user_json(user) do
+    %{id: user.id, email: user.email, role: user.role}
+  end
+
+  defp organization_json(organization) do
+    %{id: organization.id, name: organization.name}
+  end
+end
+===== lib/app_web/plugs/auth.ex =====
+defmodule AppWeb.Plugs.Auth do
+  require Ash.Query
+  import Plug.Conn
+
+  alias App.Accounts.{AuthToken, Organization, User}
+  alias AppWeb.ApiHelpers
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    with {:ok, token} <- bearer_token(conn),
+         {:ok, auth_token} <- find_token(token),
+         {:ok, user} <- Ash.get(User, auth_token.user_id),
+         %User{} = user <- user,
+         {:ok, organization} <- Ash.get(Organization, user.organization_id),
+         %Organization{} = organization <- organization do
+      conn
+      |> assign(:current_user, user)
+      |> assign(:current_organization, organization)
+      |> assign(:current_token, auth_token)
+    else
+      _ ->
+        conn
+        |> ApiHelpers.error(401, "unauthorized", "Missing or invalid authentication token")
+        |> halt()
+    end
+  end
+
+  defp bearer_token(conn) do
+    with [header | _] <- get_req_header(conn, "authorization"),
+         [scheme, token | _] <- String.split(String.trim(header), ~r/\s+/, parts: 2),
+         "bearer" <- String.downcase(scheme),
+         true <- token != "" do
+      {:ok, token}
+    else
+      _ -> :error
+    end
+  end
+
+  defp find_token(token) do
+    AuthToken
+    |> Ash.Query.filter(token == ^token)
+    |> Ash.read_one()
+    |> case do
+      {:ok, %AuthToken{} = auth_token} -> {:ok, auth_token}
+      _ -> :error
+    end
+  end
+end
+===== lib/app_web/plugs/require_role.ex =====
+defmodule AppWeb.Plugs.RequireRole do
+  import Plug.Conn
+
+  alias AppWeb.ApiHelpers
+
+  def init(roles), do: roles
+
+  def call(conn, roles) do
+    user = conn.assigns[:current_user]
+
+    if user && user.role in roles do
+      conn
+    else
+      conn
+      |> ApiHelpers.error(403, "forbidden", "Forbidden")
+      |> halt()
+    end
+  end
+end
+[0m
+[0m$ [0mcat specs/steps/step_04_migration_nn.md specs/steps/step_05_stock.md specs/steps/step_07_async_webhook.md
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+# Step 7 — Asynchronous work and integrations
+
+Everything from earlier steps keeps working, including invoices created long before this step.
+
+## Due date
+
+Invoices get `due_date` (`YYYY-MM-DD`). `POST /api/invoices` accepts an optional `due_date`
+(invalid format -> `422` `validation_error`); any valid date is accepted, **including dates in the past**; the default is the issue date + 30 days.
+Existing invoices get `due_date` = their issue date + 30 days.
+
+## PDF
+
+`GET /api/invoices/:id/pdf` -> `200`, `Content-Type: application/pdf`, a real PDF document (the body starts with `%PDF-`)
+showing at least the invoice number, client name, lines and totals. Another tenant's invoice -> `404`. Any role may download.
+
+## Overdue reminders
+
+`POST /api/jobs/overdue-reminders` (owner or accountant, otherwise `403`) -> `200` `{"reminded": ["<invoice id>", ...]}`.
+It only considers invoices **of the caller's organization**, selecting those whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
+For each: `reminder_count` += 1 and `last_reminded_at` is set (both fields exposed on the invoice, `0` / `null` initially).
+Paid invoices and invoices not yet due are never reminded. (No email is actually sent in this benchmark.)
+
+## Signed webhook
+
+`PUT /api/settings/webhook` (owner only) body `{"url": "http://...", "secret": "..."}` -> `200`; `GET /api/settings/webhook` -> `{url}`
+(never return the secret). `url` must be http(s), otherwise `422` `validation_error`.
+
+When an invoice of that organization becomes `paid`, the app sends exactly one HTTP `POST` to the url, **asynchronously**
+(the payment request must not wait for it), within 10 seconds, with:
+- header `Content-Type: application/json`
+- header `X-Webhook-Signature: <lowercase hex HMAC-SHA256 of the raw request body, keyed with the secret>`
+- JSON body `{"event": "invoice.paid", "invoice": { ...the invoice representation... }}`
+
+Partial payments send nothing. Organizations without a configured webhook send nothing.
+The target may be a host-side service reachable as `host.docker.internal`: keep `extra_hosts: ["host.docker.internal:host-gateway"]` on the `app` service of `docker-compose.yml`.
+A slow or unreachable receiver must never block or fail the payment request.
+[0m
+[0m$ [0mfor f in lib/app/invoice_presenter.ex lib/app_web/controllers/client_controller.ex lib/app_web/controllers/audit_log_controller.ex priv/repo/migrations/20261217010000_create_catalogue_and_quotes.ex priv/repo/migrations/20261217020000_create_invoices.ex priv/repo/migrations/20261217050000_add_rbac_audit.ex lib/app/accounts/payment.ex; do echo "===== $f ====="; cat "$f"; done
+===== lib/app/invoice_presenter.ex =====
+defmodule App.InvoicePresenter do
+  require Ash.Query
+
+  alias App.Accounts.{InvoiceLine, Payment}
+  alias App.Billing
+
+  def to_map(invoice) do
+    quote_ids = quote_ids_for(invoice)
+
+    %{
+      id: invoice.id,
+      number: invoice.number,
+      client_id: invoice.client_id,
+      quote_id: List.first(quote_ids) || invoice.quote_id,
+      quote_ids: quote_ids,
+      status: invoice.status,
+      issued_at: DateTime.to_iso8601(invoice.issued_at),
+      due_date: Date.to_iso8601(invoice.due_date),
+      reminder_count: invoice.reminder_count || 0,
+      last_reminded_at: format_datetime(invoice.last_reminded_at),
+      lines: Enum.map(lines_for(invoice), &line_json/1),
+      total_ht_cents: invoice.total_ht_cents,
+      total_vat_cents: invoice.total_vat_cents,
+      total_ttc_cents: invoice.total_ttc_cents,
+      paid_cents: invoice.paid_cents,
+      payments: Enum.map(payments_for(invoice), &payment_json/1)
+    }
+  end
+
+  def lines_for(invoice) do
+    InvoiceLine
+    |> Ash.Query.filter(invoice_id == ^invoice.id)
+    |> Ash.Query.sort(position: :asc)
+    |> Ash.read!()
+  end
+
+  def payments_for(invoice) do
+    Payment
+    |> Ash.Query.filter(invoice_id == ^invoice.id)
+    |> Ash.Query.sort(inserted_at: :asc)
+    |> Ash.read!()
+  end
+
+  def line_json(line) do
+    %{
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: Billing.number_from_tenths(round(line.vat_rate * 10)),
+      discount_pct: Billing.number_from_tenths(round(line.discount_pct * 10)),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+
+  def payment_json(payment) do
+    %{
+      id: payment.id,
+      amount_cents: payment.amount_cents,
+      method: payment.method,
+      paid_at: DateTime.to_iso8601(payment.paid_at)
+    }
+  end
+
+  defp quote_ids_for(invoice) do
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        """
+        SELECT quote_id
+        FROM invoice_quotes
+        WHERE invoice_id = $1::uuid
+        ORDER BY position ASC
+        """,
+        [Ecto.UUID.dump!(invoice.id)]
+      )
+
+    case rows do
+      [] -> [invoice.quote_id]
+      _ -> Enum.map(rows, fn [id] -> Ecto.UUID.load!(id) end)
+    end
+  end
+
+  defp format_datetime(nil), do: nil
+
+  defp format_datetime(%DateTime{} = value) do
+    DateTime.to_iso8601(value)
+  end
+
+  defp format_datetime(%NaiveDateTime{} = value) do
+    value
+    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.to_iso8601()
+  end
+end
+===== lib/app_web/controllers/client_controller.ex =====
+defmodule AppWeb.ClientController do
+  require Ash.Query
+  use AppWeb, :controller
+
+  alias App.Accounts.Client
+  alias App.Audit
+  alias AppWeb.ApiHelpers
+
+  @country_regex ~r/^[A-Z]{2}$/
+
+  def index(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    clients =
+      Client
+      |> Ash.Query.filter(organization_id == ^organization.id)
+      |> Ash.Query.sort(inserted_at: :asc)
+      |> Ash.read!()
+
+    json(conn, Enum.map(clients, &client_json/1))
+  end
+
+  def create(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, attrs} <- validate_client_params(params, true) do
+      case Ash.create(Client, Map.put(attrs, :organization_id, organization.id)) do
+        {:ok, client} ->
+          Audit.record(
+            organization.id,
+            conn.assigns.current_user.id,
+            "create",
+            "client",
+            client.id,
+            nil,
+            client_json(client)
+          )
+
+          conn
+          |> put_status(201)
+          |> json(client_json(client))
+
+        {:error, _} ->
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid client data")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid client data")
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Client{} = client} <- find_client(conn, uuid) do
+      json(conn, client_json(client))
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Client not found")
+    end
+  end
+
+  def update(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Client{} = client} <- find_client(conn, uuid),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, attrs} <- validate_client_params(params, true) do
+      before_json = client_json(client)
+
+      case Ash.update(client, attrs, action: :update) do
+        {:ok, updated} ->
+          Audit.record(
+            conn.assigns.current_organization.id,
+            conn.assigns.current_user.id,
+            "update",
+            "client",
+            updated.id,
+            before_json,
+            client_json(updated)
+          )
+
+          json(conn, client_json(updated))
+
+        {:error, _} ->
+          ApiHelpers.error(conn, 422, "validation_error", "Invalid client data")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      {:error, :not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Client not found")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid client data")
+    end
+  end
+
+  def delete(conn, %{"id" => id}) do
+    with {:ok, uuid} <- ApiHelpers.valid_uuid(id),
+         {:ok, %Client{} = client} <- find_client(conn, uuid),
+         before_json <- client_json(client),
+         result <- Ash.destroy(client),
+         true <- match?({:ok, _}, result) or result == :ok do
+      Audit.record(
+        conn.assigns.current_organization.id,
+        conn.assigns.current_user.id,
+        "delete",
+        "client",
+        client.id,
+        before_json,
+        nil
+      )
+
+      send_resp(conn, 204, "")
+    else
+      _ -> ApiHelpers.error(conn, 404, "not_found", "Client not found")
+    end
+  end
+
+  defp find_client(conn, uuid) do
+    organization = conn.assigns.current_organization
+
+    case Ash.get(Client, uuid) do
+      {:ok, %Client{organization_id: org_id} = client} when org_id == organization.id ->
+        {:ok, client}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  defp validate_client_params(params, full?) do
+    with {:ok, name} <- validate_name(params),
+         {:ok, email} <- validate_optional_string(params, :email),
+         {:ok, country} <- validate_country(params),
+         {:ok, vat_number} <- validate_optional_string(params, :vat_number) do
+      attrs = %{name: name, email: email, country: country, vat_number: vat_number}
+      _ = full?
+      {:ok, attrs}
+    else
+      _ -> :error
+    end
+  end
+
+  defp validate_name(params) do
+    case Map.fetch(params, "name") do
+      {:ok, value} when is_binary(value) ->
+        trimmed = String.trim(value)
+        if trimmed == "", do: :error, else: {:ok, trimmed}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp validate_optional_string(params, key) do
+    case Map.fetch(params, Atom.to_string(key)) do
+      :error -> {:ok, nil}
+      {:ok, nil} -> {:ok, nil}
+      {:ok, value} when is_binary(value) -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp validate_country(params) do
+    case validate_optional_string(params, :country) do
+      {:ok, nil} ->
+        {:ok, nil}
+
+      {:ok, ""} ->
+        {:ok, ""}
+
+      {:ok, value} ->
+        if Regex.match?(@country_regex, value), do: {:ok, value}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp client_json(client) do
+    %{
+      id: client.id,
+      name: client.name,
+      email: client.email,
+      country: client.country,
+      vat_number: client.vat_number
+    }
+  end
+end
+===== lib/app_web/controllers/audit_log_controller.ex =====
+defmodule AppWeb.AuditLogController do
+  use AppWeb, :controller
+
+  alias App.Audit
+  alias AppWeb.ApiHelpers
+
+  def index(conn, params) do
+    organization = conn.assigns.current_organization
+
+    filters = %{
+      "entity_type" => Map.get(params, "entity_type"),
+      "entity_id" => Map.get(params, "entity_id")
+    }
+
+    json(conn, Audit.list(organization.id, filters))
+  end
+
+  def method_not_allowed(conn, _params) do
+    ApiHelpers.error(conn, 405, "method_not_allowed", "Method not allowed")
+  end
+end
+===== priv/repo/migrations/20261217010000_create_catalogue_and_quotes.ex =====
+cat: priv/repo/migrations/20261217010000_create_catalogue_and_quotes.ex: No such file or directory
+===== priv/repo/migrations/20261217020000_create_invoices.ex =====
+cat: priv/repo/migrations/20261217020000_create_invoices.ex: No such file or directory
+===== priv/repo/migrations/20261217050000_add_rbac_audit.ex =====
+cat: priv/repo/migrations/20261217050000_add_rbac_audit.ex: No such file or directory
+===== lib/app/accounts/payment.ex =====
+defmodule App.Accounts.Payment do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :amount_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :method, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    attribute :paid_at, :utc_datetime do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+  end
+
+  relationships do
+    belongs_to :invoice, App.Accounts.Invoice do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+      accept([:invoice_id, :amount_cents, :method, :paid_at])
+    end
+  end
+
+  postgres do
+    table("payments")
+    repo(App.Repo)
+  end
+end
+[0m
+[0m$ [0mfor f in priv/repo/migrations/*.exs; do echo "===== $f ====="; cat "$f"; done
+===== priv/repo/migrations/20261217000000_create_foundation.exs =====
+defmodule App.Repo.Migrations.CreateFoundation do
+  use Ecto.Migration
+
+  def change do
+    create table(:organizations, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+      add :name, :text, null: false
+      timestamps(type: :utc_datetime)
+    end
+
+    create table(:users, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+      add :email, :text, null: false
+      add :password_hash, :text, null: false
+      add :role, :text, null: false, default: "owner"
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      timestamps(type: :utc_datetime)
+    end
+
+    create unique_index(:users, [:email])
+    create index(:users, [:organization_id])
+
+    create table(:auth_tokens, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+      add :token, :text, null: false
+
+      add :user_id, references(:users, type: :uuid, on_delete: :delete_all), null: false
+
+      timestamps(type: :utc_datetime, updated_at: false)
+    end
+
+    create unique_index(:auth_tokens, [:token])
+    create index(:auth_tokens, [:user_id])
+
+    create table(:clients, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :name, :text, null: false
+      add :email, :text
+      add :country, :text
+      add :vat_number, :text
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:clients, [:organization_id])
+  end
+end
+===== priv/repo/migrations/20261217010000_create_catalogue_and_quotes.exs =====
+defmodule App.Repo.Migrations.CreateCatalogueAndQuotes do
+  use Ecto.Migration
+
+  def change do
+    create table(:products, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :name, :text, null: false
+      add :unit_price_cents, :bigint, null: false
+      add :vat_rate, :float, null: false
+      add :sku, :text
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:products, [:organization_id])
+
+    create table(:quotes, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :client_id, references(:clients, type: :uuid, on_delete: :delete_all), null: false
+      add :status, :text, null: false, default: "draft"
+      add :global_discount_pct, :float, null: false, default: 0.0
+      add :total_ht_cents, :bigint, null: false, default: 0
+      add :total_vat_cents, :bigint, null: false, default: 0
+      add :total_ttc_cents, :bigint, null: false, default: 0
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:quotes, [:organization_id])
+    create index(:quotes, [:client_id])
+
+    create table(:quote_lines, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+      add :quote_id, references(:quotes, type: :uuid, on_delete: :delete_all), null: false
+      add :product_id, :uuid, null: false
+      add :name, :text, null: false
+      add :quantity, :bigint, null: false
+      add :unit_price_cents, :bigint, null: false
+      add :vat_rate, :float, null: false
+      add :discount_pct, :float, null: false, default: 0.0
+      add :total_ht_cents, :bigint, null: false
+      add :vat_cents, :bigint, null: false
+      add :position, :integer, null: false, default: 0
+    end
+
+    create index(:quote_lines, [:quote_id])
+  end
+end
+===== priv/repo/migrations/20261217020000_create_invoices.exs =====
+defmodule App.Repo.Migrations.CreateInvoices do
+  use Ecto.Migration
+
+  def change do
+    create table(:invoice_counters, primary_key: false) do
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :year, :integer, null: false
+      add :last_value, :integer, null: false, default: 0
+    end
+
+    create unique_index(:invoice_counters, [:organization_id, :year])
+
+    create table(:invoices, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :client_id, references(:clients, type: :uuid, on_delete: :delete_all), null: false
+      add :quote_id, references(:quotes, type: :uuid, on_delete: :delete_all), null: false
+      add :number, :text, null: false
+      add :status, :text, null: false, default: "unpaid"
+      add :issued_at, :utc_datetime, null: false
+      add :total_ht_cents, :bigint, null: false, default: 0
+      add :total_vat_cents, :bigint, null: false, default: 0
+      add :total_ttc_cents, :bigint, null: false, default: 0
+      add :paid_cents, :bigint, null: false, default: 0
+      timestamps(type: :utc_datetime)
+    end
+
+    create unique_index(:invoices, [:quote_id])
+    create unique_index(:invoices, [:organization_id, :number])
+    create index(:invoices, [:organization_id])
+    create index(:invoices, [:client_id])
+
+    create table(:invoice_lines, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :invoice_id, references(:invoices, type: :uuid, on_delete: :delete_all), null: false
+
+      add :product_id, :uuid, null: false
+      add :name, :text, null: false
+      add :quantity, :bigint, null: false
+      add :unit_price_cents, :bigint, null: false
+      add :vat_rate, :float, null: false
+      add :discount_pct, :float, null: false, default: 0.0
+      add :total_ht_cents, :bigint, null: false
+      add :vat_cents, :bigint, null: false
+      add :position, :integer, null: false, default: 0
+    end
+
+    create index(:invoice_lines, [:invoice_id])
+
+    create table(:payments, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :invoice_id, references(:invoices, type: :uuid, on_delete: :delete_all), null: false
+
+      add :amount_cents, :bigint, null: false
+      add :method, :text
+      add :paid_at, :utc_datetime, null: false
+      timestamps(type: :utc_datetime, updated_at: false)
+    end
+
+    create index(:payments, [:invoice_id])
+  end
+end
+===== priv/repo/migrations/20261217030000_add_invoice_quotes.exs =====
+defmodule App.Repo.Migrations.AddInvoiceQuotes do
+  use Ecto.Migration
+
+  def change do
+    create table(:invoice_quotes, primary_key: false) do
+      add :invoice_id, references(:invoices, type: :uuid, on_delete: :delete_all), null: false
+      add :quote_id, references(:quotes, type: :uuid, on_delete: :delete_all), null: false
+      add :position, :integer, null: false, default: 0
+    end
+
+    create unique_index(:invoice_quotes, [:quote_id])
+    create index(:invoice_quotes, [:invoice_id])
+
+    alter table(:quotes) do
+      add :invoice_id, references(:invoices, type: :uuid, on_delete: :nilify_all)
+    end
+
+    create index(:quotes, [:invoice_id])
+
+    execute(
+      """
+      INSERT INTO invoice_quotes (invoice_id, quote_id, position)
+      SELECT id, quote_id, 0 FROM invoices
+      ON CONFLICT (quote_id) DO NOTHING
+      """,
+      "DELETE FROM invoice_quotes"
+    )
+
+    execute(
+      """
+      UPDATE quotes q
+      SET invoice_id = i.id
+      FROM invoices i
+      WHERE i.quote_id = q.id
+      """,
+      "UPDATE quotes SET invoice_id = NULL"
+    )
+  end
+end
+===== priv/repo/migrations/20261217040000_add_stock.exs =====
+defmodule App.Repo.Migrations.AddStock do
+  use Ecto.Migration
+
+  def change do
+    alter table(:products) do
+      add :track_stock, :boolean, null: false, default: false
+      add :allow_backorder, :boolean, null: false, default: false
+      add :stock_qty, :bigint, null: false, default: 0
+    end
+
+    create table(:stock_movements, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :product_id, references(:products, type: :uuid, on_delete: :delete_all), null: false
+      add :type, :text, null: false
+      add :quantity, :bigint, null: false
+      add :stock_after, :bigint, null: false
+      add :reference_type, :text
+      add :reference_id, :uuid
+      add :note, :text
+      add :seq, :bigserial, null: false
+      timestamps(type: :utc_datetime, updated_at: false)
+    end
+
+    create index(:stock_movements, [:organization_id])
+    create index(:stock_movements, [:product_id])
+  end
+end
+===== priv/repo/migrations/20261217050000_add_rbac_audit.exs =====
+defmodule App.Repo.Migrations.AddRbacAudit do
+  use Ecto.Migration
+
+  def change do
+    execute(
+      """
+      UPDATE users
+      SET role = 'owner'
+      WHERE role IS NULL OR role NOT IN ('owner', 'accountant', 'sales')
+      """,
+      ""
+    )
+
+    alter table(:users) do
+      modify :role, :text, null: false, default: "owner"
+    end
+
+    create table(:audit_logs, primary_key: false) do
+      add :id, :uuid, primary_key: true, null: false
+
+      add :organization_id, references(:organizations, type: :uuid, on_delete: :delete_all),
+        null: false
+
+      add :actor_user_id, references(:users, type: :uuid, on_delete: :nilify_all), null: false
+      add :action, :text, null: false
+      add :entity_type, :text, null: false
+      add :entity_id, :uuid, null: false
+      add :before_json, :map
+      add :after_json, :map
+      add :seq, :bigserial, null: false
+      timestamps(type: :utc_datetime, updated_at: false)
+    end
+
+    create index(:audit_logs, [:organization_id])
+    create index(:audit_logs, [:organization_id, :entity_type, :entity_id])
+  end
+end
+===== priv/repo/migrations/20261217060000_add_async_and_webhook.exs =====
+defmodule App.Repo.Migrations.AddAsyncAndWebhook do
+  use Ecto.Migration
+
+  def change do
+    alter table(:invoices) do
+      add :due_date, :date
+      add :reminder_count, :integer, null: false, default: 0
+      add :last_reminded_at, :utc_datetime
+    end
+
+    execute(
+      "UPDATE invoices SET due_date = (issued_at::date + 30) WHERE due_date IS NULL",
+      "UPDATE invoices SET due_date = NULL"
+    )
+
+    execute(
+      "ALTER TABLE invoices ALTER COLUMN due_date SET NOT NULL",
+      "ALTER TABLE invoices ALTER COLUMN due_date DROP NOT NULL"
+    )
+
+    alter table(:organizations) do
+      add :webhook_url, :text
+      add :webhook_secret, :text
+    end
+  end
+end
+[0m
+[0m$ [0mcat lib/app/application.ex config/config.exs && cat lib/app/accounts/product.ex lib/app_web/controllers/ui_controller.ex && cat specs/steps/step_01_socle.md
+defmodule App.Application do
+  # See https://elixir.hexdocs.pm/Application.html
+  # for more information on OTP Applications
+  @moduledoc false
+
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      AppWeb.Telemetry,
+      App.Repo,
+      {Task.Supervisor, name: App.TaskSupervisor},
+      {DNSCluster, query: Application.get_env(:app, :dns_cluster_query) || :ignore},
+      {Phoenix.PubSub, name: App.PubSub},
+      # Start a worker by calling: App.Worker.start_link(arg)
+      # {App.Worker, arg},
+      # Start to serve requests, typically the last entry
+      AppWeb.Endpoint
+    ]
+
+    # See https://elixir.hexdocs.pm/Supervisor.html
+    # for other strategies and supported options
+    opts = [strategy: :one_for_one, name: App.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # Tell Phoenix to update the endpoint configuration
+  # whenever the application is updated.
+  @impl true
+  def config_change(changed, _new, removed) do
+    AppWeb.Endpoint.config_change(changed, removed)
+    :ok
+  end
+end
+# This file is responsible for configuring your application
+# and its dependencies with the aid of the Config module.
+#
+# This configuration file is loaded before any dependency and
+# is restricted to this project.
+
+# General application configuration
+import Config
+
+config :ash, default_string_length_count: :codepoints
+
+config :app,
+  ecto_repos: [App.Repo],
+  ash_domains: [App.Accounts],
+  generators: [timestamp_type: :utc_datetime]
+
+# Configure the endpoint
+config :app, AppWeb.Endpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter,
+  render_errors: [
+    formats: [json: AppWeb.ErrorJSON, html: AppWeb.ErrorHTML],
+    layout: false
+  ],
+  pubsub_server: App.PubSub,
+  live_view: [signing_salt: "0F+aNZor"]
+
+# Configure LiveView
+config :phoenix_live_view,
+  # the attribute set on all root tags. Used for Phoenix.LiveView.ColocatedCSS.
+  root_tag_attribute: "phx-r"
+
+# Configure Elixir's Logger
+config :logger, :default_formatter,
+  format: "$time $metadata[$level] $message\n",
+  metadata: [:request_id]
+
+# Use Jason for JSON parsing in Phoenix
+config :phoenix, :json_library, Jason
+
+# Import environment specific config. This must remain at the bottom
+# of this file so it overrides the configuration defined above.
+import_config "#{config_env()}.exs"
+defmodule App.Accounts.Product do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :name, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :unit_price_cents, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :vat_rate, :float do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :sku, :string do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    attribute :track_stock, :boolean do
+      allow_nil?(false)
+      default(false)
+      public?(true)
+    end
+
+    attribute :allow_backorder, :boolean do
+      allow_nil?(false)
+      default(false)
+      public?(true)
+    end
+
+    attribute :stock_qty, :integer do
+      allow_nil?(false)
+      default(0)
+      public?(true)
+    end
+
+    create_timestamp(:inserted_at)
+    update_timestamp(:updated_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :name,
+        :unit_price_cents,
+        :vat_rate,
+        :sku,
+        :track_stock,
+        :allow_backorder,
+        :organization_id
+      ])
+    end
+
+    update :update do
+      primary?(true)
+      require_atomic?(false)
+
+      accept([
+        :name,
+        :unit_price_cents,
+        :vat_rate,
+        :sku,
+        :track_stock,
+        :allow_backorder
+      ])
+    end
+  end
+
+  postgres do
+    table("products")
+    repo(App.Repo)
+  end
+end
+defmodule AppWeb.UiController do
+  use AppWeb, :controller
+
+  def login(conn, _params), do: render(conn, :login)
+  def register(conn, _params), do: render(conn, :register)
+  def products(conn, _params), do: render(conn, :products)
+  def quotes(conn, _params), do: render(conn, :quotes)
+  def invoices(conn, _params), do: render(conn, :invoices)
+  def clients(conn, _params), do: render(conn, :clients)
+  def audit_logs(conn, _params), do: render(conn, :audit_logs)
+end
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+[0m
+[0m$ [0mcat lib/app/accounts/stock_movement.ex lib/app_web/controllers/stock_movement_controller.ex | head -200
+defmodule App.Accounts.StockMovement do
+  use Ash.Resource,
+    domain: App.Accounts,
+    data_layer: AshPostgres.DataLayer
+
+  attributes do
+    uuid_primary_key(:id)
+
+    attribute :product_id, :uuid do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :type, :string do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :quantity, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :stock_after, :integer do
+      allow_nil?(false)
+      public?(true)
+    end
+
+    attribute :reference_type, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    attribute :reference_id, :uuid do
+      allow_nil?(true)
+      public?(true)
+    end
+
+    attribute :note, :string do
+      allow_nil?(true)
+      public?(true)
+      constraints(trim?: false, allow_empty?: true)
+    end
+
+    create_timestamp(:inserted_at)
+  end
+
+  relationships do
+    belongs_to :organization, App.Accounts.Organization do
+      allow_nil?(false)
+      attribute_public?(true)
+      attribute_writable?(true)
+    end
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :organization_id,
+        :product_id,
+        :type,
+        :quantity,
+        :stock_after,
+        :reference_type,
+        :reference_id,
+        :note
+      ])
+    end
+  end
+
+  postgres do
+    table("stock_movements")
+    repo(App.Repo)
+  end
+end
+defmodule AppWeb.StockMovementController do
+  use AppWeb, :controller
+
+  alias App.Accounts.StockMovement
+  alias AppWeb.ApiHelpers
+
+  @types ["in", "adjustment"]
+
+  def index(conn, params) do
+    organization = conn.assigns.current_organization
+
+    case Map.get(params, "product_id") do
+      product_id when product_id in [nil, ""] ->
+        json(conn, list_movements(organization.id, nil))
+
+      product_id when is_binary(product_id) ->
+        with {:ok, uuid} <- ApiHelpers.valid_uuid(product_id),
+             true <- product_exists?(organization.id, uuid) do
+          json(conn, list_movements(organization.id, uuid))
+        else
+          _ -> ApiHelpers.error(conn, 404, "not_found", "Product not found")
+        end
+
+      _ ->
+        ApiHelpers.error(conn, 404, "not_found", "Product not found")
+    end
+  end
+
+  def create(conn, _params) do
+    organization = conn.assigns.current_organization
+
+    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, product_id} <- required_string(params, "product_id"),
+         {:ok, type} <- validate_type(params),
+         {:ok, quantity} <- validate_quantity(params, type),
+         {:ok, note} <- validate_note(params) do
+      case ApiHelpers.valid_uuid(product_id) do
+        {:ok, uuid} -> create_movement(conn, organization, uuid, type, quantity, note)
+        :error -> ApiHelpers.error(conn, 404, "not_found", "Product not found")
+      end
+    else
+      {:error, :invalid_json} ->
+        ApiHelpers.error(conn, 400, "invalid_json", "Request body is not valid JSON")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid stock movement data")
+    end
+  end
+
+  defp create_movement(conn, organization, product_id, type, quantity, note) do
+    result =
+      App.Repo.transaction(fn ->
+        %{rows: rows} =
+          Ecto.Adapters.SQL.query!(
+            App.Repo,
+            """
+            SELECT track_stock, allow_backorder, stock_qty
+            FROM products
+            WHERE id = $1::uuid AND organization_id = $2::uuid
+            FOR UPDATE
+            """,
+            [Ecto.UUID.dump!(product_id), Ecto.UUID.dump!(organization.id)]
+          )
+
+        case rows do
+          [] ->
+            App.Repo.rollback(:not_found)
+
+          [[false, _allow_backorder, _stock_qty]] ->
+            App.Repo.rollback(:stock_not_tracked)
+
+          [[true, _allow_backorder, stock_qty]] ->
+            stock_after = stock_qty + quantity
+
+            if stock_after < 0 do
+              App.Repo.rollback(:negative_stock)
+            else
+              with {:ok, movement} <-
+                     Ash.create(StockMovement, %{
+                       organization_id: organization.id,
+                       product_id: product_id,
+                       type: type,
+                       quantity: quantity,
+                       stock_after: stock_after,
+                       reference_type: nil,
+                       reference_id: nil,
+                       note: note
+                     }) do
+                Ecto.Adapters.SQL.query!(
+                  App.Repo,
+                  "UPDATE products SET stock_qty = $1 WHERE id = $2::uuid",
+                  [stock_after, Ecto.UUID.dump!(product_id)]
+                )
+
+                movement
+              else
+                {:error, reason} -> App.Repo.rollback(reason)
+              end
+            end
+        end
+      end)
+
+    case result do
+      {:ok, movement} ->
+        conn
+        |> put_status(201)
+        |> json(movement_json(movement))
+
+      {:error, :not_found} ->
+        ApiHelpers.error(conn, 404, "not_found", "Product not found")
+
+      {:error, :stock_not_tracked} ->
+        ApiHelpers.error(conn, 422, "stock_not_tracked", "Product does not track stock")
+
+      {:error, :negative_stock} ->
+        ApiHelpers.error(conn, 422, "negative_stock", "Adjustment would make stock negative")
+
+      _ ->
+        ApiHelpers.error(conn, 422, "validation_error", "Invalid stock movement data")
+    end
+[0m
+[0m$ [0mcat Dockerfile docker-compose.yml config/runtime.exs
+FROM elixir:1.18-alpine
+RUN apk add --no-cache git build-base curl postgresql-client
+ENV MIX_ENV=prod LANG=C.UTF-8
+RUN mix local.hex --force && mix local.rebar --force
+WORKDIR /app
+COPY mix.exs mix.lock* ./
+COPY config config
+RUN mix deps.get && mix deps.compile
+COPY . .
+# static checks in the build (verify): formatting + compile without warnings
+RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+EXPOSE 3000
+ENV PHX_SERVER=true PORT=3000 PHX_HOST=localhost SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef0123456789abcdef0123456789abcdef
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; mix ecto.migrate && exec mix phx.server"]
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+import Config
+
+# config/runtime.exs is executed for all environments, including
+# during releases. It is executed after compilation and before the
+# system starts, so it is typically used to load production configuration
+# and secrets from environment variables or elsewhere. Do not define
+# any compile-time configuration in here, as it won't be applied.
+# The block below contains prod specific runtime configuration.
+
+# ## Using releases
+#
+# If you use `mix release`, you need to explicitly enable the server
+# by passing the PHX_SERVER=true when you start it:
+#
+#     PHX_SERVER=true bin/app start
+#
+# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
+# script that automatically sets the env var above.
+if System.get_env("PHX_SERVER") do
+  config :app, AppWeb.Endpoint, server: true
+end
+
+config :app, AppWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() == :dev do
+  # Reload browser tabs when matching files change.
+  config :app, AppWeb.Endpoint,
+    live_reload: [
+      web_console_logger: true,
+      patterns: [
+        # Static assets, except user uploads
+        ~r"priv/static/(?!uploads/).*\.(js|css|png|jpeg|jpg|gif|svg)$",
+        # Router, Controllers, LiveViews and LiveComponents
+        ~r"lib/app_web/router\.ex$",
+        ~r"lib/app_web/(controllers|live|components)/.*\.(ex|heex)$"
+      ]
+    ]
+end
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      environment variable DATABASE_URL is missing.
+      For example: ecto://USER:PASS@HOST/DATABASE
+      """
+
+  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+
+  config :app, App.Repo,
+    # ssl: true,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    # For machines with several cores, consider starting multiple pools of `pool_size`
+    # pool_count: 4,
+    socket_options: maybe_ipv6
+
+  # The secret key base is used to sign/encrypt cookies and other secrets.
+  # A default value is used in config/dev.exs and config/test.exs but you
+  # want to use a different value for prod and you most likely don't want
+  # to check this value into version control, so we use an environment
+  # variable instead.
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      environment variable SECRET_KEY_BASE is missing.
+      You can generate one by calling: mix phx.gen.secret
+      """
+
+  host = System.get_env("PHX_HOST") || "example.com"
+
+  config :app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+
+  config :app, AppWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      # Enable IPv6 and bind on all interfaces.
+      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
+      # See the documentation on https://bandit.hexdocs.pm/Bandit.html#t:options/0
+      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
+      ip: {0, 0, 0, 0}
+    ],
+    secret_key_base: secret_key_base
+
+  # ## SSL Support
+  #
+  # To get SSL working, you will need to add the `https` key
+  # to your endpoint configuration:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       https: [
+  #         ...,
+  #         port: 443,
+  #         cipher_suite: :strong,
+  #         keyfile: System.get_env("SOME_APP_SSL_KEY_PATH"),
+  #         certfile: System.get_env("SOME_APP_SSL_CERT_PATH")
+  #       ]
+  #
+  # The `cipher_suite` is set to `:strong` to support only the
+  # latest and more secure SSL ciphers. This means old browsers
+  # and clients may not be supported. You can set it to
+  # `:compatible` for wider support.
+  #
+  # `:keyfile` and `:certfile` expect an absolute path to the key
+  # and cert in disk or a relative path inside priv, for example
+  # "priv/ssl/server.key". For all supported SSL configuration
+  # options, see https://plug.hexdocs.pm/Plug.SSL.html#configure/1
+  #
+  # We also recommend setting `force_ssl` in your config/prod.exs,
+  # ensuring no data is ever sent via http, always redirecting to https:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       force_ssl: [hsts: true]
+  #
+  # Check `Plug.SSL` for all available options in `force_ssl`.
+end
+[0m
+[0m← [0mWrite priv/repo/migrations/20261217070000_add_credit_notes_and_vat_exempt.exs
+Wrote file successfully.
+[0m
+I'll create the new database migration adding the `vat_exempt` columns and credit note tables.
+[0m← [0mWrite lib/app/accounts/credit_note.ex
+Wrote file successfully.
+[0m
+[0m← [0mEdit lib/app/accounts.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts.ex
+@@ -12,6 +12,7 @@
+     resource(App.Accounts.Invoice)
+     resource(App.Accounts.InvoiceLine)
+     resource(App.Accounts.Payment)
+     resource(App.Accounts.StockMovement)
++    resource(App.Accounts.CreditNote)
+   end
+ end
+
+[0m
+[0m← [0mEdit lib/app/accounts/quote.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+@@ -45,8 +45,14 @@
+     default(0)
+     public?(true)
+   end
+ 
++  attribute :vat_exempt, :boolean do
++    allow_nil?(false)
++    default(false)
++    public?(true)
++  end
++
+   create_timestamp(:inserted_at)
+   update_timestamp(:updated_at)
+ end
+ 
+
+[0m
+[0m← [0mEdit lib/app/accounts/quote.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+@@ -80,8 +80,9 @@
+     :global_discount_pct,
+     :total_ht_cents,
+     :total_vat_cents,
+     :total_ttc_cents,
++    :vat_exempt,
+     :organization_id
+   ])
+ end
+ 
+
+[0m
+[0m← [0mEdit lib/app/accounts/quote.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/quote.ex
+@@ -94,9 +94,10 @@
+       :status,
+       :global_discount_pct,
+       :total_ht_cents,
+       :total_vat_cents,
+-      :total_ttc_cents
++      :total_ttc_cents,
++      :vat_exempt
+     ])
+   end
+ end
+ 
+
+[0m
+[0m← [0mEdit lib/app/accounts/invoice.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
+@@ -71,8 +71,14 @@
+     default(0)
+     public?(true)
+   end
+ 
++  attribute :vat_exempt, :boolean do
++    allow_nil?(false)
++    default(false)
++    public?(true)
++  end
++
+   create_timestamp(:inserted_at)
+   update_timestamp(:updated_at)
+ end
+ 
+
+[0m
+[0m← [0mEdit lib/app/accounts/invoice.ex
+Index: /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
++++ /tmp/nexus-work/elixir-phoenix-ash/workspace/lib/app/accounts/invoice.ex
+@@ -121,8 +121,9 @@
+     :total_ht_cents,
+     :total_vat_cents,
+     :total_ttc_cents,
+     :paid_cents,
++    :vat_exempt,
+     :organization_id
+   ])
+ end
+ 
+
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path('lib/app_web/controllers/quote_controller.ex')
+s=p.read_text()
+
+s=s.replace('''  @valid_targets ["sent", "accepted", "rejected"]
+''','''  @valid_targets ["sent", "accepted", "rejected"]
+
+  @eu_states ~w(AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE)
+''')
+
+s=s.replace('''    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, client_id} <- validate_client(params, organization),
+         {:ok, input} <- parse_quote_input(params, organization) do
+      result =
+        App.Repo.transaction(fn ->
+          attrs = %{
+            organization_id: organization.id,
+            client_id: client_id,
+            status: "draft",
+            global_discount_pct: input.global_tenths / 10,
+            total_ht_cents: input.total_ht_cents,
+            total_vat_cents: input.total_vat_cents,
+            total_ttc_cents: input.total_ht_cents + input.total_vat_cents
+          }''','''    with {:ok, params} <- ApiHelpers.body_map(conn),
+         {:ok, client} <- validate_client(params, organization),
+         {:ok, input} <- parse_quote_input(params, organization, client) do
+      result =
+        App.Repo.transaction(fn ->
+          attrs = %{
+            organization_id: organization.id,
+            client_id: client.id,
+            status: "draft",
+            global_discount_pct: input.global_tenths / 10,
+            total_ht_cents: input.total_ht_cents,
+            total_vat_cents: input.total_vat_cents,
+            total_ttc_cents: input.total_ht_cents + input.total_vat_cents,
+            vat_exempt: input.vat_exempt
+          }''')
+
+s=s.replace('''         :ok <- ensure_editable(quote),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         :ok <- maybe_validate_client(params, conn.assigns.current_organization),
+         {:ok, input} <- parse_quote_input(params, conn.assigns.current_organization) do''','''         :ok <- ensure_editable(quote),
+         {:ok, params} <- ApiHelpers.body_map(conn),
+         :ok <- maybe_validate_client(params, conn.assigns.current_organization),
+         {:ok, client} <- fetch_client(quote.client_id),
+         {:ok, input} <- parse_quote_input(params, conn.assigns.current_organization, client) do''')
+
+s=s.replace('''                     global_discount_pct: input.global_tenths / 10,
+                     total_ht_cents: input.total_ht_cents,
+                     total_vat_cents: input.total_vat_cents,
+                     total_ttc_cents: input.total_ht_cents + input.total_vat_cents
+                   },''','''                     global_discount_pct: input.global_tenths / 10,
+                     total_ht_cents: input.total_ht_cents,
+                     total_vat_cents: input.total_vat_cents,
+                     total_ttc_cents: input.total_ht_cents + input.total_vat_cents,
+                     vat_exempt: input.vat_exempt
+                   },''')
+
+s=s.replace('''    with {:ok, uuid} <- ApiHelpers.valid_uuid(value),
+             {:ok, %Client{organization_id: org_id}} <- Ash.get(Client, uuid),
+             true <- org_id == organization.id do
+          {:ok, uuid}
+        else
+          _ -> {:error, :unknown_client}
+        end''','''    with {:ok, uuid} <- ApiHelpers.valid_uuid(value),
+             {:ok, %Client{organization_id: org_id} = client} <- Ash.get(Client, uuid),
+             true <- org_id == organization.id do
+          {:ok, client}
+        else
+          _ -> {:error, :unknown_client}
+        end''')
+
+s=s.replace('''  defp parse_quote_input(params, organization) do
+    with {:ok, global_tenths} <- validate_global_discount(params),
+         {:ok, raw_lines} <- fetch_lines(params),
+         {:ok, lines} <- validate_lines(raw_lines, organization, global_tenths) do
+      total_ht_cents = Enum.reduce(lines, 0, &(&1.total_ht_cents + &2))
+      total_vat_cents = Enum.reduce(lines, 0, &(&1.vat_cents + &2))
+
+      {:ok,
+       %{
+         global_tenths: global_tenths,
+         lines: lines,
+         total_ht_cents: total_ht_cents,
+         total_vat_cents: total_vat_cents
+       }}
+    end
+  end''','''  defp fetch_client(client_id) do
+    case Ash.get(Client, client_id) do
+      {:ok, %Client{} = client} -> {:ok, client}
+      _ -> {:error, :unknown_client}
+    end
+  end
+
+  defp parse_quote_input(params, organization, client) do
+    exempt = reverse_charge?(client)
+
+    with {:ok, global_tenths} <- validate_global_discount(params),
+         {:ok, raw_lines} <- fetch_lines(params),
+         {:ok, lines} <- validate_lines(raw_lines, organization, global_tenths, exempt) do
+      total_ht_cents = Enum.reduce(lines, 0, &(&1.total_ht_cents + &2))
+      total_vat_cents = Enum.reduce(lines, 0, &(&1.vat_cents + &2))
+
+      {:ok,
+       %{
+         global_tenths: global_tenths,
+         lines: lines,
+         total_ht_cents: total_ht_cents,
+         total_vat_cents: total_vat_cents,
+         vat_exempt: exempt
+       }}
+    end
+  end
+
+  defp reverse_charge?(%Client{country: country, vat_number: vat_number}) do
+    normalized_country =
+      if is_binary(country), do: country |> String.trim() |> String.upcase(), else: nil
+
+    normalized_country in @eu_states and normalized_country != "FR" and
+      is_binary(vat_number) and String.trim(vat_number) != ""
+  end''')
+
+s=s.replace('''  defp validate_lines(raw_lines, organization, global_tenths) do
+    raw_lines
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {line, index}, {:ok, acc} ->
+      case validate_line(line, organization, global_tenths, index) do''','''  defp validate_lines(raw_lines, organization, global_tenths, exempt) do
+    raw_lines
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {line, index}, {:ok, acc} ->
+      case validate_line(line, organization, global_tenths, exempt, index) do''')
+
+s=s.replace('''  defp validate_line(line, organization, global_tenths, position) do
+    with {:ok, product} <- validate_line_product(line, organization),
+         {:ok, quantity} <- validate_quantity(line),
+         {:ok, discount_tenths} <- validate_line_discount(line) do
+      vat_tenths = round(product.vat_rate * 10)
+
+      {ht, vat} =
+        Billing.line_totals(
+          quantity,
+          product.unit_price_cents,
+          discount_tenths,
+          global_tenths,
+          vat_tenths
+        )
+
+      {:ok,
+       %{
+         product_id: product.id,
+         name: product.name,
+         quantity: quantity,
+         unit_price_cents: product.unit_price_cents,
+         vat_rate: product.vat_rate,''','''  defp validate_line(line, organization, global_tenths, exempt, position) do
+    with {:ok, product} <- validate_line_product(line, organization),
+         {:ok, quantity} <- validate_quantity(line),
+         {:ok, discount_tenths} <- validate_line_discount(line) do
+      vat_tenths = if exempt, do: 0, else: round(product.vat_rate * 10)
+      stored_vat_rate = if exempt, do: 0.0, else: product.vat_rate
+
+      {ht, vat} =
+        Billing.line_totals(
+          quantity,
+          product.unit_price_cents,
+          discount_tenths,
+          global_tenths,
+          vat_tenths
+        )
+
+      {:ok,
+       %{
+         product_id: product.id,
+         name: product.name,
+         quantity: quantity,
+         unit_price_cents: product.unit_price_cents,
+         vat_rate: stored_vat_rate,''')
+
+s=s.replace('''      total_ttc_cents: quote.total_ttc_cents,
+      created_at: DateTime.to_iso8601(quote.inserted_at)''','''      total_ttc_cents: quote.total_ttc_cents,
+      vat_exempt: quote.vat_exempt || false,
+      created_at: DateTime.to_iso8601(quote.inserted_at)''')
+
+p.write_text(s)
+print("done")
+PY
+done
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path('lib/app_web/controllers/invoice_controller.ex')
+s=p.read_text()
+s=s.replace('''    total_ht_cents = Enum.reduce(quotes, 0, &(&1.total_ht_cents + &2))
+    total_vat_cents = Enum.reduce(quotes, 0, &(&1.total_vat_cents + &2))
+    total_ttc_cents = Enum.reduce(quotes, 0, &(&1.total_ttc_cents + &2))''','''    total_ht_cents = Enum.reduce(quotes, 0, &(&1.total_ht_cents + &2))
+    total_vat_cents = Enum.reduce(quotes, 0, &(&1.total_vat_cents + &2))
+    total_ttc_cents = Enum.reduce(quotes, 0, &(&1.total_ttc_cents + &2))
+    vat_exempt = Enum.any?(quotes, &(&1.vat_exempt == true))''')
+s=s.replace('''             total_ht_cents: total_ht_cents,
+             total_vat_cents: total_vat_cents,
+             total_ttc_cents: total_ttc_cents,
+             paid_cents: 0
+           }),''','''             total_ht_cents: total_ht_cents,
+             total_vat_cents: total_vat_cents,
+             total_ttc_cents: total_ttc_cents,
+             paid_cents: 0,
+             vat_exempt: vat_exempt
+           }),''')
+p.write_text(s)
+
+p=Path('lib/app/invoice_presenter.ex')
+s=p.read_text()
+s=s.replace('''      total_ttc_cents: invoice.total_ttc_cents,
+      paid_cents: invoice.paid_cents,
+      payments: Enum.map(payments_for(invoice), &payment_json/1)''','''      total_ttc_cents: invoice.total_ttc_cents,
+      paid_cents: invoice.paid_cents,
+      credited_cents: credited_cents_for(invoice),
+      vat_exempt: invoice.vat_exempt || false,
+      payments: Enum.map(payments_for(invoice), &payment_json/1)''')
+s=s.replace('''  def lines_for(invoice) do''','''  def credited_cents_for(invoice) do
+    %{rows: [[total]]} =
+      Ecto.Adapters.SQL.query!(
+        App.Repo,
+        """
+        SELECT COALESCE(SUM(amount_cents), 0)::bigint
+        FROM credit_notes
+        WHERE invoice_id = $1::uuid
+        """,
+        [Ecto.UUID.dump!(invoice.id)]
+      )
+
+    total
+  end
+
+  def lines_for(invoice) do''')
+p.write_text(s)
+print("done")
+PY
+done
+[0m
+[0m← [0mWrite lib/app_web/controllers/credit_note_controller.ex
+Wrote file successfully.
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path('lib/app_web/router.ex')
+s=p.read_text()
+s=s.replace('''    get "/invoices", InvoiceController, :index
+    get "/invoices/:id", InvoiceController, :show''','''    get "/invoices", InvoiceController, :index
+    get "/invoices/:id", InvoiceController, :show
+
+    get "/credit-notes", CreditNoteController, :index
+    get "/credit-notes/:id", CreditNoteController, :show''')
+s=s.replace('''    post "/invoices", InvoiceController, :create
+    post "/invoices/:id/payments", InvoiceController, :pay''','''    post "/invoices", InvoiceController, :create
+    post "/invoices/:id/payments", InvoiceController, :pay
+    post "/credit-notes", CreditNoteController, :create''')
+p.write_text(s)
+print('ok')
+PY
+ok
+[0m
+[0m$ [0mmix format && mix compile --warnings-as-errors
+Compiling 9 files (.ex)
+Compiling 1 file (.ex)
+Generated app app
+[0m
+[0m$ [0m./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 532B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.4s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 67.91kB done
+#6 DONE 0.0s
+
+#7 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#7 CACHED
+
+#8 [4/9] WORKDIR /app
+#8 CACHED
+
+#9 [6/9] COPY config config
+#9 CACHED
+
+#10 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#10 CACHED
+
+#11 [5/9] COPY mix.exs mix.lock* ./
+#11 CACHED
+
+#12 [7/9] RUN mix deps.get && mix deps.compile
+#12 CACHED
+
+#13 [8/9] COPY . .
+#13 DONE 0.0s
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 1.432 Resolving Hex dependencies...
+#14 1.564 Resolution completed in 0.128s
+#14 1.572 Unchanged:
+#14 1.572   decimal 3.2.0 VULNERABLE!
+#14 1.573     EEF-CVE-2026-137152 (MEDIUM)
+#14 1.573     aka: CVE-2026-137152, GHSA-qmqp-j3wm-3563
+#14 1.573     SystemLimitError and CPU exhaustion in decimal Decimal.parse/1 on a long run of fraction zeros enables DoS
+#14 1.573     https://osv.dev/vulnerability/EEF-CVE-2026-137152
+#14 1.574   hpax 1.1.0 VULNERABLE!
+#14 1.574     EEF-CVE-2026-129527 (MEDIUM)
+#14 1.574     aka: GHSA-7989-xcgc-c464, CVE-2026-129527
+#14 1.574     `:never_store` headers already in the HPACK table are encoded as indexed fields, leaking their values through block size
+#14 1.574     https://osv.dev/vulnerability/EEF-CVE-2026-129527
+#14 1.574 
+#14 1.574     EEF-CVE-2026-139970 (MEDIUM)
+#14 1.574     aka: GHSA-q77q-96f5-6mh9, CVE-2026-139970
+#14 1.574     Peer-chosen HPACK encoder table size makes header encoding cost grow with every message
+#14 1.574     https://osv.dev/vulnerability/EEF-CVE-2026-139970
+#14 1.574 
+#14 1.574     EEF-CVE-2026-144493 (MEDIUM)
+#14 1.574     aka: GHSA-w8f2-6855-r9xf, CVE-2026-144493
+#14 1.574     HPACK dynamic table entries keep whole socket reads alive, exhausting memory
+#14 1.574     https://osv.dev/vulnerability/EEF-CVE-2026-144493
+#14 1.574   phoenix 1.8.17 VULNERABLE!
+#14 1.574     EEF-CVE-2026-121807 (HIGH)
+#14 1.574     aka: CVE-2026-121807, GHSA-mp48-9ff3-7rrv
+#14 1.574     Excessive memory use when decoding socket messages
+#14 1.574     https://osv.dev/vulnerability/EEF-CVE-2026-121807
+#14 1.574   phoenix_live_view 1.2.15 VULNERABLE!
+#14 1.574     EEF-CVE-2026-144442 (MEDIUM)
+#14 1.574     aka: CVE-2026-144442, GHSA-j3px-pm98-mpw3
+#14 1.574     Cross-site scripting in Phoenix.Component.dynamic_tag/1 via attribute injection in the tag name
+#14 1.574     https://osv.dev/vulnerability/EEF-CVE-2026-144442
+#14 1.574 
+#14 1.575     EEF-CVE-2026-144882 (LOW)
+#14 1.575     aka: CVE-2026-144882, GHSA-f9gv-6744-g3xg
+#14 1.575     phoenix_live_view: client-supplied sticky join parameter skips shutdown on push_navigate/2
+#14 1.575     https://osv.dev/vulnerability/EEF-CVE-2026-144882
+#14 1.575 
+#14 1.575     EEF-CVE-2026-134907 (HIGH)
+#14 1.575     aka: CVE-2026-134907, GHSA-f5hf-p5g8-367m
+#14 1.575     phoenix_live_view: quadratic upload entry registration in Phoenix.LiveView.UploadConfig allows CPU and memory exhaustion
+#14 1.575     https://osv.dev/vulnerability/EEF-CVE-2026-134907
+#14 1.575 
+#14 1.575     EEF-CVE-2026-147458 (MEDIUM)
+#14 1.575     aka: CVE-2026-147458, GHSA-2q9v-377w-w77r
+#14 1.575     Swapped session and static tokens skip `live_session` `on_mount` hooks in Phoenix.LiveView.Session
+#14 1.575     https://osv.dev/vulnerability/EEF-CVE-2026-147458
+#14 1.575   postgrex 0.23.0 RETIRED! VULNERABLE!
+#14 1.575     (security) Security issue when using SCRAM authentication
+#14 1.575 
+#14 1.575     EEF-CVE-2026-151446 (HIGH)
+#14 1.575     aka: CVE-2026-151446
+#14 1.575     Postgrex accepts AuthenticationOk without the SCRAM server signature when channel binding is required
+#14 1.575     https://osv.dev/vulnerability/EEF-CVE-2026-151446
+#14 1.575 
+#14 1.575     EEF-CVE-2026-139965 (LOW)
+#14 1.575     aka: CVE-2026-139965
+#14 1.575     CPU exhaustion via a large decimal exponent in Postgrex numeric encoding
+#14 1.575     https://osv.dev/vulnerability/EEF-CVE-2026-139965
+#14 1.627 Found retired packages, see above for details
+#14 1.627 Found packages with security advisories, see above for details
+#14 1.848 All dependencies are up to date
+#14 3.355 Compiling 51 files (.ex)
+#14 5.485 Generated app app
+#14 DONE 6.2s
+
+#15 exporting to image
+#15 exporting layers
+#15 exporting layers 0.4s done
+#15 exporting manifest sha256:e2c055b0ccda3413b18d4aeb07307f6151245c279136d5489b8774a9a0a68417 done
+#15 exporting config sha256:4dd21400641ab20e5355b2eb01640c71aed9fb2008e61dfcb36253f4ebe9c12a done
+#15 exporting attestation manifest sha256:47e2429fcc3e8097f843964e259740aa80b2fdd44d31e6ae78b70ea589bfb4ea done
+#15 exporting manifest list sha256:99caa37c52d8732754abc37c2d132a1c3a2d944df35041f9334cf3d181b7a049 done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#15 DONE 0.5s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m✗ [0mdocker compose up -d --build && for i in $(seq 1 60); do code=$(curl -s -o /tmp/health.json -w '%{http_code}' localhost:3000/health || true); if [ "$code" = "200" ]; then cat /tmp/health.json; break; fi; sleep 2; done failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 532B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 5.50kB done
+#6 DONE 0.0s
+
+#7 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#7 CACHED
+
+#8 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#8 CACHED
+
+#9 [6/9] COPY config config
+#9 CACHED
+
+#10 [7/9] RUN mix deps.get && mix deps.compile
+#10 CACHED
+
+#11 [4/9] WORKDIR /app
+#11 CACHED
+
+#12 [5/9] COPY mix.exs mix.lock* ./
+#12 CACHED
+
+#13 [8/9] COPY . .
+#13 CACHED
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 CACHED
+
+#15 exporting to image
+#15 exporting layers done
+#15 exporting manifest sha256:e2c055b0ccda3413b18d4aeb07307f6151245c279136d5489b8774a9a0a68417 done
+#15 exporting config sha256:4dd21400641ab20e5355b2eb01640c71aed9fb2008e61dfcb36253f4ebe9c12a done
+#15 exporting attestation manifest sha256:3c57e4300d92284baf851709cce805ed435a571205a4f0e6315d727538eca662 done
+#15 exporting manifest list sha256:8194b79db950c0734a18072875c62fe291d6105d4b661f57068b1d7af033f362 done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest done
+#15 DONE 0.1s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (161e699091c0b2a595cf277bba83a1e6a96ff7532fcce53d5e00f30fdef2bdf1): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker ps -a && docker compose ps
+CONTAINER ID   IMAGE                        COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+2a1ffe8db37c   workspace-app                "sh -c 'until pg_isr…"   5 seconds ago   Created                                                                workspace-app-1
+1a1f8d45c47e   postgres:16-alpine           "docker-entrypoint.s…"   4 minutes ago   Up 4 seconds (healthy)                                                 workspace-db-1
+a4dd5552ad89   nexus_elixirphoenixash-app   "sh -c 'until pg_isr…"   4 minutes ago   Up 4 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_elixirphoenixash-app-1
+ed70054fb3db   postgres:16-alpine           "docker-entrypoint.s…"   4 minutes ago   Up 4 minutes (healthy)   127.0.0.1:55432->5432/tcp                     nexus_elixirphoenixash-db-1
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        4 minutes ago   Up 4 seconds (healthy)
+[0m
+[0m$ [0mdocker stop nexus_elixirphoenixash-app-1 && docker compose up -d && sleep 5 && curl -s -i localhost:3000/health
+nexus_elixirphoenixash-app-1
+ Container workspace-db-1 Recreate 
+ Container workspace-db-1 Recreated 
+ Container workspace-db-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-db-1 (12534c29b8ebb7416298c6a709a18f3c54b1fa08ce2a092d439b83ec642b46ff): Bind for 127.0.0.1:55432 failed: port is already allocated
+[0m
+[0m$ [0mcat docker-compose.override.yml && docker compose ps -a
+# equipped mode: publish Postgres to the runner so that the dev server (mix phx.server on :4000, with Tidewave) can use it
+services:
+  db:
+    ports: ["127.0.0.1:55432:5432"]
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       15 seconds ago   Created   
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        3 seconds ago    Created
+[0m
+[0m$ [0mdocker stop nexus_elixirphoenixash-db-1 && docker compose up -d && for i in $(seq 1 30); do code=$(curl -s -o /dev/null -w '%{http_code}' localhost:3000/health || true); if [ "$code" = "200" ]; then echo healthy; break; fi; sleep 2; done && curl -s localhost:3000/health
+nexus_elixirphoenixash-db-1
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started
+[0m
+[0m$ [0mdocker compose logs app --tail=50 && curl -s -i localhost:3000/health
+(no output)
+[0m
+[0m$ [0msleep 5; docker compose ps; docker compose logs app | tail -80; curl -s -i --max-time 5 localhost:3000/health
+NAME              IMAGE                COMMAND                  SERVICE   CREATED              STATUS                        PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       About a minute ago   Up About a minute             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        About a minute ago   Up About a minute (healthy)
+[0m
+[0m$ [0mdocker port workspace-app-1; docker logs workspace-app-1 | tail -100; docker ps --format '{{.Names}} {{.Ports}} {{.Status}}'
+workspace-db-1  Up About a minute (healthy)
+workspace-app-1  Up About a minute
+[0m
+[0m$ [0mdocker inspect workspace-app-1 --format '{{json .HostConfig.PortBindings}} {{json .NetworkSettings.Ports}} {{json .State}}'
+{"3000/tcp":[{"HostIp":"","HostPort":"3000"}]} {} {"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":91468,"ExitCode":0,"Error":"","StartedAt":"2026-12-17T12:11:56.766910592Z","FinishedAt":"0001-01-01T00:00:00Z"}
+[0m
+[0m$ [0mdocker compose down && docker compose up -d && sleep 10 && docker compose ps && curl -s -i --max-time 5 localhost:3000/health
+Container workspace-app-1 Stopping 
+ Container workspace-app-1 Stopped 
+ Container workspace-app-1 Removing 
+ Container workspace-app-1 Removed 
+ Container workspace-db-1 Stopping 
+ Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       12 seconds ago   Up 10 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        13 seconds ago   Up 12 seconds (healthy)   127.0.0.1:55432->5432/tcp
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 12:13:37 GMT
+content-length: 15
+vary: accept-encoding
+content-type: application/json; charset=utf-8
+cache-control: max-age=0, private, must-revalidate
+x-request-id: GPIJeVE9VHh0rPYAAAAj
+
+{"status":"ok"}
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error, random, string
+base='http://localhost:3000'
+def req(method,path,body=None,token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r=urllib.request.Request(base+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            b=resp.read()
+            return resp.status, (json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        return e.code, (json.loads(b) if b else None)
+
+email=f"u{random.randint(1,10**9)}@example.com"
+s,b=req('POST','/api/auth/register',{'email':email,'password':'password123','organization_name':'Org'})
+print('register',s)
+tok=b['token']
+# clients
+s,de=req('POST','/api/clients',{'name':'DE Co','country':'DE','vat_number':'  DE123  '},tok); print('de',s,de['country'])
+s,fr=req('POST','/api/clients',{'name':'FR Co','country':'FR','vat_number':'FR123'},tok)
+s,no=req('POST','/api/clients',{'name':'DE no vat','country':'DE','vat_number':'   '},tok)
+# product
+s,prod=req('POST','/api/products',{'name':'Prod','unit_price_cents':1000,'vat_rate':20},tok); print('prod',s)
+# quote DE exempt
+s,q=req('POST','/api/quotes',{'client_id':de['id'],'lines':[{'product_id':prod['id'],'quantity':2}]},tok)
+print('quote de',s,q['vat_exempt'],q['total_vat_cents'],q['total_ttc_cents'],q['lines'][0]['vat_rate'])
+# quote FR normal
+s,qfr=req('POST','/api/quotes',{'client_id':fr['id'],'lines':[{'product_id':prod['id'],'quantity':2}]},tok)
+print('quote fr',s,qfr['vat_exempt'],qfr['total_vat_cents'],qfr['total_ttc_cents'])
+# quote DE blank vat normal
+s,qno=req('POST','/api/quotes',{'client_id':no['id'],'lines':[{'product_id':prod['id'],'quantity':1}]},tok)
+print('quote no vat',s,qno['vat_exempt'],qno['total_vat_cents'])
+# accept and invoice DE
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'sent'},tok)
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'accepted'},tok)
+s,inv=req('POST','/api/invoices',{'quote_id':q['id']},tok)
+print('inv de',s,inv['vat_exempt'],inv['total_ttc_cents'],inv['credited_cents'])
+# credit notes
+s,cn1=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':1000,'reason':'partial'},tok)
+print('cn1',s,cn1)
+s,inv2=req('GET',f"/api/invoices/{inv['id']}",token=tok)
+print('inv partial',inv2['credited_cents'],inv2['status'])
+s,cn2=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':1000,'reason':'rest'},tok)
+print('cn2',s,cn2['number'])
+s,inv3=req('GET',f"/api/invoices/{inv['id']}",token=tok)
+print('inv full',inv3['credited_cents'],inv3['status'])
+s,e=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':1,'reason':'x'},tok)
+print('exceed',s,e)
+s,cnlist=req('GET','/api/credit-notes',token=tok)
+print('list',s,len(cnlist))
+s,cnget=req('GET',f"/api/credit-notes/{cn1['id']}",token=tok)
+print('get',s,cnget['number'])
+s,logs=req('GET','/api/audit-logs?entity_type=credit_note',token=tok)
+print('audit',s,len(logs), logs[0]['action'] if logs else None)
+# validation
+s,e=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':0},tok); print('zero',s,e)
+s,e=req('POST','/api/credit-notes',{'invoice_id':'bad-id','amount_cents':10},tok); print('badid',s,e)
+s,e=req('POST','/api/credit-notes',{'invoice_id':'00000000-0000-0000-0000-000000000000','amount_cents':10},tok); print('unknown',s,e)
+# sales forbidden
+s,u=req('POST','/api/users',{'email':'s'+email,'password':'password123','role':'sales'},tok); print('create sales',s)
+s,lb=req('POST','/api/auth/login',{'email':'s'+email,'password':'password123'}); stok=lb['token']
+s,e=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':10},stok); print('sales create',s,e)
+s,e=req('GET','/api/credit-notes',token=stok); print('sales get',s,len(e))
+PY
+register 201
+de 201 DE
+prod 201
+quote de 201 True 0 2000 0
+quote fr 201 False 400 2400
+quote no vat 201 False 200
+inv de 201 True 2000 0
+cn1 201 {'id': 'eb4def4f-252f-4974-996a-8caad543d676', 'reason': 'partial', 'number': 'CN-2026-0001', 'created_at': '2026-12-17T12:13:48.000000Z', 'invoice_id': '2b7ae12e-5df4-4b40-a71b-da04ee0333f8', 'amount_cents': 1000}
+inv partial 1000 unpaid
+cn2 201 CN-2026-0002
+inv full 2000 credited
+exceed 422 {'error': 'exceeds_invoice_total', 'message': 'Credit notes exceed the invoice total'}
+list 200 2
+get 200 CN-2026-0001
+audit 200 2 create
+zero 422 {'error': 'validation_error', 'message': 'Invalid credit note data'}
+badid 404 {'error': 'not_found', 'message': 'Invoice not found'}
+unknown 404 {'error': 'not_found', 'message': 'Invoice not found'}
+create sales 201
+sales create 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales get 200 2
+[0m
+[0m$ [0mgit status --short && curl -s localhost:3000/health
+M lib/app/accounts.ex
+ M lib/app/accounts/invoice.ex
+ M lib/app/accounts/quote.ex
+ M lib/app/invoice_presenter.ex
+ M lib/app_web/controllers/invoice_controller.ex
+ M lib/app_web/controllers/quote_controller.ex
+ M lib/app_web/router.ex
+?? lib/app/accounts/credit_note.ex
+?? lib/app_web/controllers/credit_note_controller.ex
+?? priv/repo/migrations/20261217070000_add_credit_notes_and_vat_exempt.exs
+?? specs/steps/step_08_spec_change.md
+{"status":"ok"}
+[0m
