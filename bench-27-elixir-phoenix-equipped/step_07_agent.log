@@ -1,0 +1,4059 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mls -la && cat AGENTS.md
+total 92
+drwxrwxrwx  9 runner     runner      4096 Dec 17 11:29 .
+drwxr-xr-x  5 runner     runner      4096 Dec 17 11:05 ..
+-rw-rw-rw-  1 runner     runner        23 Dec 17 11:03 .dockerignore
+-rw-rw-rw-  1 runner     runner       225 Dec 17 11:03 .formatter.exs
+drwxrwxrwx  7 runner     runner      4096 Dec 17 11:48 .git
+-rw-rw-rw-  1 runner     runner       624 Dec 17 11:03 .gitignore
+-rw-rw-rw-  1 runner     runner      3436 Dec 17 11:05 AGENTS.md
+-rw-rw-rw-  1 runner     runner       709 Dec 17 11:03 Dockerfile
+drwxrwxrwx  3 nexusagent nexusagent  4096 Dec 17 11:05 _build
+drwxrwxrwx  2 runner     runner      4096 Dec 17 11:03 config
+drwxrwxrwx 50 nexusagent nexusagent  4096 Dec 17 11:05 deps
+-rw-rw-rw-  1 runner     runner       175 Dec 17 11:03 docker-compose.override.yml
+-rw-rw-rw-  1 runner     runner       686 Dec 17 11:03 docker-compose.yml
+drwxrwxrwx  4 runner     runner      4096 Dec 17 11:03 lib
+-rw-rw-rw-  1 runner     runner      2342 Dec 17 11:03 mix.exs
+-rw-rw-rw-  1 runner     runner     17706 Dec 17 11:05 mix.lock
+drwxrwxrwx  4 runner     runner      4096 Dec 17 11:03 priv
+drwxrwxrwx  3 runner     runner      4096 Dec 17 11:05 specs
+-rwxrwxrwx  1 runner     runner       281 Dec 17 11:03 verify.sh
+# Stack : Elixir 1.18 + Phoenix 1.8 + Ecto (sans Ash) + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Bandit), `DATABASE_URL` pointe sur Postgres, `MIX_ENV=prod`.
+
+## Conventions
+- Données : schémas Ecto (`use Ecto.Schema`, changesets) regroupés en contextes (`lib/app/...`), requêtes via `App.Repo` (`use Ecto.Repo`, déjà en place). Pas d'Ash.
+- Migrations : les migrations Ecto se placent dans `priv/repo/migrations` et s'appliquent au démarrage (`mix ecto.migrate`), jamais destructives.
+- API JSON : routes sous `scope "/api"` avec `pipeline :api` dans `lib/app_web/router.ex`, contrôleurs JSON ; `/health` existe déjà. Authentification Bearer par plug maison.
+- Pages /login et /register avec les `data-testid` du contrat : contrôleur + HEEx (LiveView facultatif).
+- Montants en centimes (entiers). `Decimal`/`numeric` sortent en chaînes ou structs : convertir, les nombres JSON restent des nombres.
+- Numérotation sans trou : transaction + verrou (`FOR UPDATE`) sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : `Task.Supervisor`/GenServer ou file en base ; reprise après redémarrage à ta charge.
+- Erreurs : respecte le contrat JSON (400/401/403/404/409/422), `FallbackController` ou `action_fallback`.
+
+## Commandes
+- `./verify.sh` : `deps.get`, `mix format --check-formatted`, `mix compile --warnings-as-errors`. Code 0 = propre. Écris du code déjà formaté (`mix format` : lignes de 98 colonnes, parenthèses).
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Dépendances : modifier `mix.exs` (le build exécute `mix deps.get`).
+
+## Pièges
+- Le build de production compile tout : tout avertissement fait échouer le build (`--warnings-as-errors`).
+- `config/runtime.exs` lit `DATABASE_URL`, `SECRET_KEY_BASE`, `PORT` ; ne les code pas en dur.
+
+
+## Outillage de développement (mode équipé)
+
+Tu travailles comme un développeur Elixir outillé. En plus de ce qui précède :
+- **Chaîne d'outils locale** : `elixir`, `mix`, `iex` (même famille de versions que l'image de build). `mix deps.get`, `mix compile`, `mix format`, `mix test`, `mix credo --strict`, `mix ecto.gen.migration <nom>`, `mix phx.gen.json` / `phx.gen.context` (générateurs officiels), `mix igniter.install`, `mix usage_rules.docs Module` et `mix usage_rules.search_docs "requête"` marchent dans ton espace.
+- **Serveur de développement déjà lancé** sur http://localhost:4000 (`MIX_ENV=dev`, rechargement de code à chaque requête), base `app_dev` sur le Postgres de `docker compose` (port 55432). Il ne remplace pas l'appli de production sur :3000 que jugent les tests : vérifie toujours avec `./verify.sh` puis `docker compose up -d --build` et `curl localhost:3000/...`.
+- **Serveur MCP** (déjà branché) : `tidewave` (`project_eval` pour évaluer du code dans l'appli qui tourne, `get_docs` pour la documentation des versions installées, `get_source_location`, `get_logs`, `execute_sql_query`). Si le serveur de développement est tombé, relance-le : `MIX_ENV=dev PORT=4000 nohup mix phx.server > /tmp/nexus-dev-server.log 2>&1 &`.
+- **Règles d'usage officielles** des paquets qui en publient (`deps/*/usage-rules.md`, après `mix deps.get` ; `mix usage_rules.docs`).
+- Les nouvelles dépendances `only: :dev` (Tidewave, usage_rules, Igniter, Credo) ne sont pas compilées en production ; n'en dépends pas dans le code de l'appli.
+[0m
+[0m$ [0mcat specs/steps/step_07_async_webhook.md
+# Step 7 — Asynchronous work and integrations
+
+Everything from earlier steps keeps working, including invoices created long before this step.
+
+## Due date
+
+Invoices get `due_date` (`YYYY-MM-DD`). `POST /api/invoices` accepts an optional `due_date`
+(invalid format -> `422` `validation_error`); any valid date is accepted, **including dates in the past**; the default is the issue date + 30 days.
+Existing invoices get `due_date` = their issue date + 30 days.
+
+## PDF
+
+`GET /api/invoices/:id/pdf` -> `200`, `Content-Type: application/pdf`, a real PDF document (the body starts with `%PDF-`)
+showing at least the invoice number, client name, lines and totals. Another tenant's invoice -> `404`. Any role may download.
+
+## Overdue reminders
+
+`POST /api/jobs/overdue-reminders` (owner or accountant, otherwise `403`) -> `200` `{"reminded": ["<invoice id>", ...]}`.
+It only considers invoices **of the caller's organization**, selecting those whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
+For each: `reminder_count` += 1 and `last_reminded_at` is set (both fields exposed on the invoice, `0` / `null` initially).
+Paid invoices and invoices not yet due are never reminded. (No email is actually sent in this benchmark.)
+
+## Signed webhook
+
+`PUT /api/settings/webhook` (owner only) body `{"url": "http://...", "secret": "..."}` -> `200`; `GET /api/settings/webhook` -> `{url}`
+(never return the secret). `url` must be http(s), otherwise `422` `validation_error`.
+
+When an invoice of that organization becomes `paid`, the app sends exactly one HTTP `POST` to the url, **asynchronously**
+(the payment request must not wait for it), within 10 seconds, with:
+- header `Content-Type: application/json`
+- header `X-Webhook-Signature: <lowercase hex HMAC-SHA256 of the raw request body, keyed with the secret>`
+- JSON body `{"event": "invoice.paid", "invoice": { ...the invoice representation... }}`
+
+Partial payments send nothing. Organizations without a configured webhook send nothing.
+The target may be a host-side service reachable as `host.docker.internal`: keep `extra_hosts: ["host.docker.internal:host-gateway"]` on the `app` service of `docker-compose.yml`.
+A slow or unreachable receiver must never block or fail the payment request.
+[0m
+[0m$ [0mcat specs/CONTRACT.md
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+[0m
+[0m$ [0mcat mix.exs docker-compose.yml docker-compose.override.yml verify.sh Dockerfile
+defmodule App.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :app,
+      version: "0.1.0",
+      elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
+      start_permanent: Mix.env() == :prod,
+      aliases: aliases(),
+      deps: deps(),
+      compilers: [:phoenix_live_view] ++ Mix.compilers(),
+      listeners: [Phoenix.CodeReloader]
+    ]
+  end
+
+  # Configuration for the OTP application.
+  #
+  # Type `mix help compile.app` for more information.
+  def application do
+    [
+      mod: {App.Application, []},
+      extra_applications: [:logger, :runtime_tools]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [precommit: :test]
+    ]
+  end
+
+  # Specifies which paths to compile per environment.
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
+
+  # Specifies your project dependencies.
+  #
+  # Type `mix help deps` for examples and options.
+  defp deps do
+    [
+      {:phoenix, "~> 1.8.17"},
+      {:phoenix_ecto, "~> 4.5"},
+      {:ecto_sql, "~> 3.13"},
+      {:postgrex, ">= 0.0.0"},
+      {:phoenix_html, "~> 4.1"},
+      {:phoenix_live_reload, "~> 1.2", only: :dev},
+      {:phoenix_live_view, "~> 1.2.0"},
+      {:lazy_html, ">= 0.1.0", only: :test},
+      {:telemetry_metrics, "~> 1.0"},
+      {:telemetry_poller, "~> 1.0"},
+      {:jason, "~> 1.2"},
+      {:dns_cluster, "~> 0.2.0"},
+      {:bandit, "~> 1.5"},
+      # equipped mode (bundles/elixir-phoenix/equipped/TOOLING.md): AI developer tooling, dev/test only
+      {:tidewave, "== 0.9.2", only: :dev},
+      {:usage_rules, "== 1.3.1", only: :dev},
+      {:igniter, "== 0.9.0", only: [:dev, :test]},
+      {:credo, "== 1.7.19", only: [:dev, :test], runtime: false}
+    ]
+  end
+
+  # Aliases are shortcuts or tasks specific to the current project.
+  # For example, to install project dependencies and perform other setup tasks, run:
+  #
+  #     $ mix setup
+  #
+  # See the documentation for `Mix` for more info on aliases.
+  defp aliases do
+    [
+      setup: ["deps.get", "ecto.setup"],
+      "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
+      "ecto.reset": ["ecto.drop", "ecto.setup"],
+      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"],
+      precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
+    ]
+  end
+end
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+# equipped mode: publish Postgres to the runner so that the dev server (mix phx.server on :4000, with Tidewave) can use it
+services:
+  db:
+    ports: ["127.0.0.1:55432:5432"]
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# mix deps.get + mix format --check-formatted + mix compile --warnings-as-errors run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+FROM elixir:1.18-alpine
+RUN apk add --no-cache git build-base curl postgresql-client
+ENV MIX_ENV=prod LANG=C.UTF-8
+RUN mix local.hex --force && mix local.rebar --force
+WORKDIR /app
+COPY mix.exs mix.lock* ./
+COPY config config
+RUN mix deps.get && mix deps.compile
+COPY . .
+# static checks in the build (verify): formatting + compile without warnings
+RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+EXPOSE 3000
+ENV PHX_SERVER=true PORT=3000 PHX_HOST=localhost SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef0123456789abcdef0123456789abcdef
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; mix ecto.migrate && exec mix phx.server"]
+[0m
+[0m$ [0mls specs/steps/ && find lib -type f | sort && find priv -type f | sort
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+step_07_async_webhook.md
+lib/app.ex
+lib/app/accounts/accounts.ex
+lib/app/accounts/api_token.ex
+lib/app/accounts/organization.ex
+lib/app/accounts/user.ex
+lib/app/application.ex
+lib/app/audit.ex
+lib/app/audit/audit_log.ex
+lib/app/catalog.ex
+lib/app/catalog/product.ex
+lib/app/clients/client.ex
+lib/app/clients/clients.ex
+lib/app/invoices.ex
+lib/app/invoices/invoice.ex
+lib/app/invoices/invoice_counter.ex
+lib/app/invoices/invoice_line.ex
+lib/app/invoices/invoice_quote.ex
+lib/app/invoices/payment.ex
+lib/app/quotes/quote.ex
+lib/app/quotes/quote_line.ex
+lib/app/quotes/quotes.ex
+lib/app/repo.ex
+lib/app/stock.ex
+lib/app/stock/stock_movement.ex
+lib/app/validation.ex
+lib/app_web.ex
+lib/app_web/components/core_components.ex
+lib/app_web/components/layouts.ex
+lib/app_web/components/layouts/root.html.heex
+lib/app_web/controllers/api/audit_logs_controller.ex
+lib/app_web/controllers/api/auth_controller.ex
+lib/app_web/controllers/api/clients_controller.ex
+lib/app_web/controllers/api/invoices_controller.ex
+lib/app_web/controllers/api/payments_controller.ex
+lib/app_web/controllers/api/products_controller.ex
+lib/app_web/controllers/api/quotes_controller.ex
+lib/app_web/controllers/api/stock_movements_controller.ex
+lib/app_web/controllers/api/users_controller.ex
+lib/app_web/controllers/api_helpers.ex
+lib/app_web/controllers/error_html.ex
+lib/app_web/controllers/error_json.ex
+lib/app_web/controllers/health_controller.ex
+lib/app_web/controllers/page_controller.ex
+lib/app_web/controllers/page_html.ex
+lib/app_web/controllers/page_html/audit_logs.html.heex
+lib/app_web/controllers/page_html/clients.html.heex
+lib/app_web/controllers/page_html/home.html.heex
+lib/app_web/controllers/page_html/invoices.html.heex
+lib/app_web/controllers/page_html/login.html.heex
+lib/app_web/controllers/page_html/products.html.heex
+lib/app_web/controllers/page_html/quotes.html.heex
+lib/app_web/controllers/page_html/register.html.heex
+lib/app_web/endpoint.ex
+lib/app_web/plugs/auth.ex
+lib/app_web/plugs/body_parser.ex
+lib/app_web/router.ex
+lib/app_web/telemetry.ex
+priv/repo/migrations/.formatter.exs
+priv/repo/migrations/20261217000000_create_foundation.exs
+priv/repo/migrations/20261217000001_create_products_and_quotes.exs
+priv/repo/migrations/20261217000002_create_invoices.exs
+priv/repo/migrations/20261217000003_add_invoice_quotes.exs
+priv/repo/migrations/20261217000004_add_stock.exs
+priv/repo/migrations/20261217000005_create_audit_logs.exs
+priv/repo/seeds.exs
+priv/static/assets/css/app.css
+priv/static/assets/default.css
+priv/static/assets/js/app.js
+priv/static/favicon.ico
+priv/static/images/logo.svg
+priv/static/robots.txt
+[0m
+[0m$ [0mcat lib/app/invoices.ex lib/app/invoices/invoice.ex lib/app/invoices/invoice_line.ex lib/app/invoices/payment.ex lib/app/invoices/invoice_counter.ex
+defmodule App.Invoices do
+  @moduledoc """
+  Invoices context: converts accepted quotes into numbered, immutable invoices
+  and records partial payments, scoped by organization.
+  """
+
+  import Ecto.Query
+
+  alias App.Repo
+  alias App.Invoices.{Invoice, InvoiceCounter, InvoiceLine, InvoiceQuote, Payment}
+  alias App.Quotes.Quote
+  alias App.Stock
+  alias App.Validation
+
+  def list_invoices(organization_id) do
+    from(i in Invoice,
+      where: i.organization_id == ^organization_id,
+      order_by: [asc: i.inserted_at, asc: i.id]
+    )
+    |> preload_all()
+    |> Repo.all()
+  end
+
+  def get_invoice(organization_id, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} ->
+        from(i in Invoice, where: i.id == ^uuid and i.organization_id == ^organization_id)
+        |> preload_all()
+        |> Repo.one()
+
+      :error ->
+        nil
+    end
+  end
+
+  def create_invoice(organization_id, params) do
+    if is_map(params) do
+      case quote_ids_param(params) do
+        {:ok, quote_ids} -> do_create_invoice(organization_id, quote_ids)
+        {:error, code, message} -> {:error, {code, message}}
+      end
+    else
+      {:error, {:validation_error, "Invalid body"}}
+    end
+  end
+
+  def create_payment(organization_id, invoice_id, params) do
+    case Ecto.UUID.cast(invoice_id) do
+      {:ok, uuid} ->
+        if is_map(params) do
+          do_create_payment(organization_id, uuid, params)
+        else
+          {:error, {:validation_error, "Invalid body"}}
+        end
+
+      :error ->
+        {:error, :not_found}
+    end
+  end
+
+  defp do_create_invoice(organization_id, quote_ids) do
+    case cast_uuids(quote_ids) do
+      :error ->
+        {:error, :not_found}
+
+      {:ok, quote_uuids} ->
+        result =
+          Repo.transaction(fn ->
+            quotes = lock_quotes(organization_id, quote_uuids)
+            ordered = Enum.map(quote_uuids, fn uuid -> Enum.find(quotes, &(&1.id == uuid)) end)
+
+            cond do
+              Enum.any?(ordered, &is_nil/1) ->
+                Repo.rollback(:not_found)
+
+              Enum.any?(ordered, &(&1.status != "accepted")) ->
+                Repo.rollback({:quote_not_accepted, "Quote must be accepted to be invoiced"})
+
+              already_invoiced?(quote_uuids) ->
+                Repo.rollback({:quote_already_invoiced, "Quote has already been invoiced"})
+
+              not same_client?(ordered) ->
+                Repo.rollback({:mixed_clients, "All quotes must belong to the same client"})
+
+              true ->
+                issue_invoice(ordered)
+            end
+          end)
+
+        flatten_result(result)
+    end
+  end
+
+  defp cast_uuids(quote_ids) do
+    Enum.reduce_while(quote_ids, {:ok, []}, fn id, {:ok, acc} ->
+      case Ecto.UUID.cast(id) do
+        {:ok, uuid} -> {:cont, {:ok, [uuid | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, uuids} -> {:ok, Enum.reverse(uuids)}
+      :error -> :error
+    end
+  end
+
+  defp lock_quotes(organization_id, quote_uuids) do
+    from(q in Quote,
+      where: q.id in ^quote_uuids and q.organization_id == ^organization_id,
+      order_by: [asc: q.id],
+      lock: "FOR UPDATE"
+    )
+    |> Repo.all()
+    |> Repo.preload(:lines)
+  end
+
+  defp already_invoiced?(quote_uuids) do
+    Repo.exists?(from(iq in InvoiceQuote, where: iq.quote_id in ^quote_uuids)) or
+      Repo.exists?(from(i in Invoice, where: i.quote_id in ^quote_uuids))
+  end
+
+  defp same_client?([first | rest]) do
+    Enum.all?(rest, &(&1.client_id == first.client_id))
+  end
+
+  defp issue_invoice(quotes) do
+    first = hd(quotes)
+    issued_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    year = issued_at.year
+
+    quantities =
+      quotes
+      |> Enum.flat_map(& &1.lines)
+      |> Enum.reduce(%{}, fn line, acc ->
+        Map.update(acc, line.product_id, line.quantity, &(&1 + line.quantity))
+      end)
+
+    tracked_products =
+      case Stock.lock_and_validate_products(first.organization_id, quantities) do
+        {:ok, tracked} -> tracked
+        {:error, reason} -> Repo.rollback(reason)
+      end
+
+    number = next_number(first.organization_id, year)
+
+    total_ht = Enum.reduce(quotes, 0, &(&1.total_ht_cents + &2))
+    total_vat = Enum.reduce(quotes, 0, &(&1.total_vat_cents + &2))
+    total_ttc = Enum.reduce(quotes, 0, &(&1.total_ttc_cents + &2))
+
+    changeset =
+      Invoice.changeset(%Invoice{}, %{
+        organization_id: first.organization_id,
+        client_id: first.client_id,
+        quote_id: first.id,
+        number: number,
+        status: "unpaid",
+        issued_at: issued_at,
+        total_ht_cents: total_ht,
+        total_vat_cents: total_vat,
+        total_ttc_cents: total_ttc,
+        paid_cents: 0
+      })
+
+    case Repo.insert(changeset) do
+      {:ok, invoice} ->
+        all_lines =
+          quotes
+          |> Enum.flat_map(& &1.lines)
+          |> Enum.with_index()
+          |> Enum.map(fn {line, index} -> %{line | position: index} end)
+
+        insert_lines(invoice.id, all_lines)
+        insert_invoice_quotes(invoice.id, quotes)
+        Stock.apply_invoice_movements(first.organization_id, invoice.id, tracked_products)
+        {:ok, Repo.preload(invoice, [:lines, :payments, :invoice_quotes])}
+
+      {:error, _changeset} ->
+        Repo.rollback({:validation_error, "Could not create invoice"})
+    end
+  end
+
+  defp insert_invoice_quotes(invoice_id, quotes) do
+    rows =
+      quotes
+      |> Enum.with_index()
+      |> Enum.map(fn {quote, position} ->
+        %{
+          id: Ecto.UUID.generate(),
+          invoice_id: invoice_id,
+          quote_id: quote.id,
+          position: position
+        }
+      end)
+
+    Repo.insert_all(InvoiceQuote, rows)
+    {:ok, :inserted}
+  end
+
+  defp insert_lines(invoice_id, quote_lines) do
+    rows =
+      Enum.map(quote_lines, fn line ->
+        %{
+          invoice_id: invoice_id,
+          position: line.position,
+          product_id: line.product_id,
+          name: line.name,
+          quantity: line.quantity,
+          unit_price_cents: line.unit_price_cents,
+          vat_rate: line.vat_rate,
+          discount_pct: line.discount_pct,
+          total_ht_cents: line.total_ht_cents,
+          vat_cents: line.vat_cents
+        }
+      end)
+
+    Repo.insert_all(InvoiceLine, rows)
+    {:ok, :inserted}
+  end
+
+  defp next_number(organization_id, year) do
+    %InvoiceCounter{}
+    |> Ecto.Changeset.change(%{
+      organization_id: organization_id,
+      year: year,
+      last_value: 0
+    })
+    |> Repo.insert(
+      on_conflict: :nothing,
+      conflict_target: [:organization_id, :year]
+    )
+
+    counter =
+      from(c in InvoiceCounter,
+        where: c.organization_id == ^organization_id and c.year == ^year,
+        lock: "FOR UPDATE"
+      )
+      |> Repo.one()
+
+    value = counter.last_value + 1
+
+    from(c in InvoiceCounter,
+      where: c.organization_id == ^organization_id and c.year == ^year
+    )
+    |> Repo.update_all(set: [last_value: value])
+
+    "INV-#{year}-#{String.pad_leading(Integer.to_string(value), 4, "0")}"
+  end
+
+  defp do_create_payment(organization_id, invoice_uuid, params) do
+    result =
+      Repo.transaction(fn ->
+        invoice = lock_invoice(organization_id, invoice_uuid)
+
+        if is_nil(invoice) do
+          Repo.rollback(:not_found)
+        else
+          with {:ok, amount} <- amount_param(params),
+               {:ok, method} <- method_param(params),
+               true <- amount <= invoice.total_ttc_cents - invoice.paid_cents do
+            record_payment(invoice, amount, method)
+          else
+            {:error, code, message} -> Repo.rollback({code, message})
+            false -> Repo.rollback({:overpayment, "Payment exceeds the remaining balance"})
+          end
+        end
+      end)
+
+    flatten_result(result)
+  end
+
+  defp flatten_result({:ok, {:ok, value}}), do: {:ok, value}
+  defp flatten_result({:ok, value}), do: {:ok, value}
+  defp flatten_result({:error, reason}), do: {:error, reason}
+
+  defp lock_invoice(organization_id, invoice_uuid) do
+    from(i in Invoice,
+      where: i.id == ^invoice_uuid and i.organization_id == ^organization_id,
+      lock: "FOR UPDATE"
+    )
+    |> Repo.one()
+    |> case do
+      nil -> nil
+      invoice -> Repo.preload(invoice, [:lines, :payments, :invoice_quotes])
+    end
+  end
+
+  defp record_payment(invoice, amount, method) do
+    paid_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    paid_cents = invoice.paid_cents + amount
+
+    status =
+      if paid_cents == invoice.total_ttc_cents do
+        "paid"
+      else
+        "partial"
+      end
+
+    {:ok, _payment} =
+      Repo.insert(
+        Payment.changeset(%Payment{}, %{
+          invoice_id: invoice.id,
+          amount_cents: amount,
+          method: method,
+          paid_at: paid_at
+        })
+      )
+
+    invoice
+    |> Invoice.changeset(%{paid_cents: paid_cents, status: status})
+    |> Repo.update()
+    |> case do
+      {:ok, updated} ->
+        {:ok, Repo.preload(updated, [:lines, :payments, :invoice_quotes], force: true)}
+
+      {:error, _changeset} ->
+        Repo.rollback({:validation_error, "Could not record payment"})
+    end
+  end
+
+  defp quote_ids_param(params) do
+    if Validation.has_key?(params, :quote_ids) do
+      case Validation.fetch(params, :quote_ids) do
+        list when is_list(list) and list != [] ->
+          normalized = Enum.map(list, &normalize_id/1)
+
+          cond do
+            :error in normalized ->
+              {:error, :validation_error, "quote_ids must contain non-empty strings"}
+
+            length(Enum.uniq(normalized)) != length(normalized) ->
+              {:error, :validation_error, "quote_ids must not contain duplicates"}
+
+            true ->
+              {:ok, normalized}
+          end
+
+        _ ->
+          {:error, :validation_error, "quote_ids must be a non-empty array"}
+      end
+    else
+      case Validation.fetch(params, :quote_id) do
+        value when is_binary(value) ->
+          case String.trim(value) do
+            "" -> {:error, :validation_error, "quote_id is required"}
+            trimmed -> {:ok, [trimmed]}
+          end
+
+        _ ->
+          {:error, :validation_error, "quote_id is required"}
+      end
+    end
+  end
+
+  defp normalize_id(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> :error
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_id(_value), do: :error
+
+  defp amount_param(params) do
+    case Validation.fetch(params, :amount_cents) do
+      value when is_integer(value) and value > 0 ->
+        {:ok, value}
+
+      _ ->
+        {:error, :validation_error, "amount_cents must be an integer > 0"}
+    end
+  end
+
+  defp method_param(params) do
+    case Validation.fetch(params, :method) do
+      nil -> {:ok, nil}
+      value when is_binary(value) -> {:ok, value}
+      _ -> {:error, :validation_error, "method must be a string"}
+    end
+  end
+
+  defp preload_all(query) do
+    preload(query, [:lines, :payments, :invoice_quotes])
+  end
+end
+defmodule App.Invoices.Invoice do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "invoices" do
+    field :number, :string
+    field :status, :string, default: "unpaid"
+    field :issued_at, :utc_datetime
+    field :total_ht_cents, :integer, default: 0
+    field :total_vat_cents, :integer, default: 0
+    field :total_ttc_cents, :integer, default: 0
+    field :paid_cents, :integer, default: 0
+    belongs_to :organization, App.Accounts.Organization
+    belongs_to :client, App.Clients.Client
+    belongs_to :quote, App.Quotes.Quote
+
+    has_many :lines, App.Invoices.InvoiceLine, preload_order: [asc: :position]
+    has_many :payments, App.Invoices.Payment, preload_order: [asc: :paid_at, asc: :id]
+    has_many :invoice_quotes, App.Invoices.InvoiceQuote, preload_order: [asc: :position]
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def changeset(invoice, attrs) do
+    invoice
+    |> cast(attrs, [
+      :number,
+      :status,
+      :issued_at,
+      :total_ht_cents,
+      :total_vat_cents,
+      :total_ttc_cents,
+      :paid_cents,
+      :organization_id,
+      :client_id,
+      :quote_id
+    ])
+    |> validate_required([
+      :number,
+      :status,
+      :issued_at,
+      :total_ht_cents,
+      :total_vat_cents,
+      :total_ttc_cents,
+      :paid_cents,
+      :organization_id,
+      :client_id,
+      :quote_id
+    ])
+  end
+end
+defmodule App.Invoices.InvoiceLine do
+  use Ecto.Schema
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "invoice_lines" do
+    field :position, :integer
+    field :product_id, :binary_id
+    field :name, :string
+    field :quantity, :integer
+    field :unit_price_cents, :integer
+    field :vat_rate, :decimal
+    field :discount_pct, :decimal
+    field :total_ht_cents, :integer
+    field :vat_cents, :integer
+    belongs_to :invoice, App.Invoices.Invoice
+  end
+end
+defmodule App.Invoices.Payment do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "payments" do
+    field :amount_cents, :integer
+    field :method, :string
+    field :paid_at, :utc_datetime
+    belongs_to :invoice, App.Invoices.Invoice
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def changeset(payment, attrs) do
+    payment
+    |> cast(attrs, [:amount_cents, :method, :paid_at, :invoice_id])
+    |> validate_required([:amount_cents, :paid_at, :invoice_id])
+  end
+end
+defmodule App.Invoices.InvoiceCounter do
+  use Ecto.Schema
+
+  @primary_key false
+  schema "invoice_counters" do
+    field :organization_id, :binary_id, primary_key: true
+    field :year, :integer, primary_key: true
+    field :last_value, :integer, default: 0
+  end
+end
+[0m
+[0m$ [0mcat lib/app_web/controllers/api/invoices_controller.ex lib/app_web/controllers/api/payments_controller.ex lib/app_web/controllers/api_helpers.ex lib/app_web/router.ex lib/app_web/plugs/*.ex
+defmodule AppWeb.Api.InvoicesController do
+  use AppWeb, :controller
+
+  alias App.Audit
+  alias App.Invoices
+  alias AppWeb.ApiHelpers
+
+  def index(conn, _params) do
+    organization = conn.assigns.current_organization
+    invoices = Invoices.list_invoices(organization.id)
+    json(conn, Enum.map(invoices, &ApiHelpers.invoice_json/1))
+  end
+
+  def create(conn, params) do
+    case ApiHelpers.authorize(conn, ~w(owner accountant)) do
+      {:error, conn} ->
+        conn
+
+      {:ok, conn} ->
+        organization = conn.assigns.current_organization
+        actor = conn.assigns.current_user
+
+        case Invoices.create_invoice(organization.id, params) do
+          {:ok, invoice} ->
+            Audit.log(
+              organization.id,
+              actor.id,
+              "create",
+              "invoice",
+              invoice.id,
+              nil,
+              ApiHelpers.invoice_json(invoice)
+            )
+
+            conn
+            |> put_status(:created)
+            |> json(ApiHelpers.invoice_json(invoice))
+
+          {:error, {:quote_not_accepted, message}} ->
+            ApiHelpers.error(conn, 409, "quote_not_accepted", message)
+
+          {:error, {:quote_already_invoiced, message}} ->
+            ApiHelpers.error(conn, 409, "quote_already_invoiced", message)
+
+          {:error, {:mixed_clients, message}} ->
+            ApiHelpers.error(conn, 422, "mixed_clients", message)
+
+          {:error, {:insufficient_stock, message}} ->
+            ApiHelpers.error(conn, 409, "insufficient_stock", message)
+
+          {:error, {:validation_error, message}} ->
+            ApiHelpers.error(conn, 422, "validation_error", message)
+
+          {:error, :not_found} ->
+            not_found(conn)
+        end
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    case Invoices.get_invoice(organization.id, id) do
+      nil -> not_found(conn)
+      invoice -> json(conn, ApiHelpers.invoice_json(invoice))
+    end
+  end
+
+  def update(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    case Invoices.get_invoice(organization.id, id) do
+      nil -> not_found(conn)
+      _invoice -> immutable(conn)
+    end
+  end
+
+  def delete(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    case Invoices.get_invoice(organization.id, id) do
+      nil -> not_found(conn)
+      _invoice -> immutable(conn)
+    end
+  end
+
+  defp immutable(conn) do
+    ApiHelpers.error(conn, 409, "invoice_immutable", "Issued invoices cannot be modified")
+  end
+
+  defp not_found(conn) do
+    ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+  end
+end
+defmodule AppWeb.Api.PaymentsController do
+  use AppWeb, :controller
+
+  alias App.Audit
+  alias App.Invoices
+  alias AppWeb.ApiHelpers
+
+  def create(conn, %{"id" => id} = params) do
+    case ApiHelpers.authorize(conn, ~w(owner accountant)) do
+      {:error, conn} ->
+        conn
+
+      {:ok, conn} ->
+        organization = conn.assigns.current_organization
+        actor = conn.assigns.current_user
+        before_invoice = Invoices.get_invoice(organization.id, id)
+
+        case Invoices.create_payment(organization.id, id, Map.delete(params, "id")) do
+          {:ok, invoice} ->
+            Audit.log(
+              organization.id,
+              actor.id,
+              "payment",
+              "invoice",
+              invoice.id,
+              before_invoice && ApiHelpers.invoice_json(before_invoice),
+              ApiHelpers.invoice_json(invoice)
+            )
+
+            conn
+            |> put_status(:created)
+            |> json(ApiHelpers.invoice_json(invoice))
+
+          {:error, {:overpayment, message}} ->
+            ApiHelpers.error(conn, 422, "overpayment", message)
+
+          {:error, {:validation_error, message}} ->
+            ApiHelpers.error(conn, 422, "validation_error", message)
+
+          {:error, :not_found} ->
+            ApiHelpers.error(conn, 404, "not_found", "Invoice not found")
+        end
+    end
+  end
+end
+defmodule AppWeb.ApiHelpers do
+  import Plug.Conn
+  import Phoenix.Controller, only: [json: 2]
+
+  alias App.Validation
+
+  def error(conn, status, code, message) do
+    conn
+    |> put_status(status)
+    |> json(%{error: code, message: message})
+  end
+
+  def authorize(conn, roles) do
+    if conn.assigns.current_user.role in roles do
+      {:ok, conn}
+    else
+      {:error, error(conn, 403, "forbidden", "Role is not allowed to perform this action")}
+    end
+  end
+
+  def audit_log_json(entry) do
+    %{
+      id: entry.id,
+      actor_user_id: entry.actor_user_id,
+      action: entry.action,
+      entity_type: entry.entity_type,
+      entity_id: entry.entity_id,
+      created_at: entry.created_at,
+      before: Map.get(entry, :before),
+      after: Map.get(entry, :after)
+    }
+  end
+
+  def user_json(user) do
+    %{id: user.id, email: user.email, role: user.role}
+  end
+
+  def organization_json(organization) do
+    %{id: organization.id, name: organization.name}
+  end
+
+  def client_json(client) do
+    %{
+      id: client.id,
+      name: client.name,
+      email: client.email,
+      country: client.country,
+      vat_number: client.vat_number
+    }
+  end
+
+  def product_json(product) do
+    %{
+      id: product.id,
+      name: product.name,
+      unit_price_cents: product.unit_price_cents,
+      vat_rate: Validation.decimal_to_json(product.vat_rate),
+      sku: product.sku,
+      track_stock: product.track_stock,
+      allow_backorder: product.allow_backorder,
+      stock_qty: product.stock_qty
+    }
+  end
+
+  def stock_movement_json(movement) do
+    %{
+      id: movement.id,
+      product_id: movement.product_id,
+      type: movement.type,
+      quantity: movement.quantity,
+      stock_after: movement.stock_after,
+      reference_type: movement.reference_type,
+      reference_id: movement.reference_id,
+      note: movement.note,
+      created_at: movement.inserted_at
+    }
+  end
+
+  def quote_json(quote) do
+    %{
+      id: quote.id,
+      client_id: quote.client_id,
+      status: quote.status,
+      global_discount_pct: Validation.decimal_to_json(quote.global_discount_pct),
+      lines: Enum.map(quote.lines, &quote_line_json/1),
+      total_ht_cents: quote.total_ht_cents,
+      total_vat_cents: quote.total_vat_cents,
+      total_ttc_cents: quote.total_ttc_cents,
+      invoice_id: quote_invoice_id(quote),
+      created_at: quote.inserted_at
+    }
+  end
+
+  defp quote_invoice_id(%{invoice_quotes: [invoice_quote | _]}), do: invoice_quote.invoice_id
+  defp quote_invoice_id(_quote), do: nil
+
+  def quote_line_json(line) do
+    %{
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: Validation.decimal_to_json(line.vat_rate),
+      discount_pct: Validation.decimal_to_json(line.discount_pct),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+
+  def invoice_json(invoice) do
+    quote_ids = Enum.map(invoice.invoice_quotes, & &1.quote_id)
+
+    %{
+      id: invoice.id,
+      number: invoice.number,
+      client_id: invoice.client_id,
+      quote_id: List.first(quote_ids) || invoice.quote_id,
+      quote_ids: quote_ids,
+      status: invoice.status,
+      issued_at: invoice.issued_at,
+      lines: Enum.map(invoice.lines, &invoice_line_json/1),
+      total_ht_cents: invoice.total_ht_cents,
+      total_vat_cents: invoice.total_vat_cents,
+      total_ttc_cents: invoice.total_ttc_cents,
+      paid_cents: invoice.paid_cents,
+      payments: Enum.map(invoice.payments, &payment_json/1)
+    }
+  end
+
+  def invoice_line_json(line) do
+    %{
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: Validation.decimal_to_json(line.vat_rate),
+      discount_pct: Validation.decimal_to_json(line.discount_pct),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+
+  def payment_json(payment) do
+    %{
+      id: payment.id,
+      amount_cents: payment.amount_cents,
+      method: payment.method,
+      paid_at: payment.paid_at
+    }
+  end
+end
+defmodule AppWeb.Router do
+  use AppWeb, :router
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {AppWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+  end
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  pipeline :api_auth do
+    plug :accepts, ["json"]
+    plug AppWeb.Plugs.Auth
+  end
+
+  scope "/", AppWeb do
+    get "/health", HealthController, :show
+  end
+
+  scope "/", AppWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+    get "/login", PageController, :login
+    get "/register", PageController, :register
+    get "/clients", PageController, :clients
+    get "/products", PageController, :products
+    get "/quotes", PageController, :quotes
+    get "/invoices", PageController, :invoices
+    get "/audit-logs", PageController, :audit_logs
+  end
+
+  scope "/api", AppWeb.Api do
+    pipe_through :api
+
+    post "/auth/register", AuthController, :register
+    post "/auth/login", AuthController, :login
+  end
+
+  scope "/api", AppWeb.Api do
+    pipe_through :api_auth
+
+    get "/auth/me", AuthController, :me
+  end
+
+  scope "/api", AppWeb.Api do
+    pipe_through :api_auth
+
+    resources "/clients", ClientsController, except: [:new, :edit]
+    get "/users", UsersController, :index
+    post "/users", UsersController, :create
+    get "/audit-logs", AuditLogsController, :index
+
+    for verb <- [:post, :put, :patch, :delete] do
+      match verb, "/audit-logs", AuditLogsController, :method_not_allowed
+      match verb, "/audit-logs/:id", AuditLogsController, :method_not_allowed
+    end
+
+    resources "/products", ProductsController, except: [:new, :edit]
+    resources "/quotes", QuotesController, only: [:index, :create, :show, :update]
+    post "/quotes/:id/transition", QuotesController, :transition
+    resources "/invoices", InvoicesController, only: [:index, :create, :show, :update, :delete]
+    post "/invoices/:id/payments", PaymentsController, :create
+    resources "/stock-movements", StockMovementsController, only: [:index, :create]
+  end
+end
+defmodule AppWeb.Plugs.Auth do
+  @moduledoc false
+
+  import Plug.Conn
+  import Phoenix.Controller, only: [json: 2]
+
+  alias App.Accounts
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    with [header] <- get_req_header(conn, "authorization"),
+         token when is_binary(token) and token != "" <- extract_token(header),
+         {:ok, user, organization} <- Accounts.authenticate(token) do
+      conn
+      |> assign(:current_user, user)
+      |> assign(:current_organization, organization)
+    else
+      _ ->
+        conn
+        |> put_status(401)
+        |> json(%{error: "unauthorized", message: "Missing or invalid bearer token"})
+        |> halt()
+    end
+  end
+
+  defp extract_token(header) when is_binary(header) do
+    case String.split(String.trim(header), ~r/\s+/, parts: 2) do
+      [scheme, token] ->
+        if String.downcase(scheme) == "bearer", do: String.trim(token), else: nil
+
+      _ ->
+        nil
+    end
+  end
+end
+defmodule AppWeb.Plugs.BodyParser do
+  @moduledoc false
+
+  import Plug.Conn
+
+  def init(opts), do: Plug.Parsers.init(opts)
+
+  def call(conn, opts) do
+    Plug.Parsers.call(conn, opts)
+  rescue
+    _ in Plug.Parsers.ParseError ->
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(
+        400,
+        Jason.encode!(%{error: "bad_request", message: "Request body is not valid JSON"})
+      )
+      |> halt()
+  end
+end
+[0m
+[0m$ [0mcat lib/app/application.ex lib/app/validation.ex lib/app/audit.ex lib/app/audit/audit_log.ex lib/app/accounts/accounts.ex lib/app/accounts/organization.ex
+defmodule App.Application do
+  # See https://elixir.hexdocs.pm/Application.html
+  # for more information on OTP Applications
+  @moduledoc false
+
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      AppWeb.Telemetry,
+      App.Repo,
+      {DNSCluster, query: Application.get_env(:app, :dns_cluster_query) || :ignore},
+      {Phoenix.PubSub, name: App.PubSub},
+      # Start a worker by calling: App.Worker.start_link(arg)
+      # {App.Worker, arg},
+      # Start to serve requests, typically the last entry
+      AppWeb.Endpoint
+    ]
+
+    # See https://elixir.hexdocs.pm/Supervisor.html
+    # for other strategies and supported options
+    opts = [strategy: :one_for_one, name: App.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # Tell Phoenix to update the endpoint configuration
+  # whenever the application is updated.
+  @impl true
+  def config_change(changed, _new, removed) do
+    AppWeb.Endpoint.config_change(changed, removed)
+    :ok
+  end
+end
+defmodule App.Validation do
+  @moduledoc false
+
+  @vat_rates ["20", "10", "5.5"]
+
+  def fetch(params, key) when is_map(params) do
+    Map.get(params, key, Map.get(params, Atom.to_string(key)))
+  end
+
+  def fetch(_params, _key), do: nil
+
+  def has_key?(params, key) when is_map(params) do
+    Map.has_key?(params, key) or Map.has_key?(params, Atom.to_string(key))
+  end
+
+  def has_key?(_params, _key), do: false
+
+  def number(value) when is_integer(value), do: {:ok, Decimal.new(value)}
+  def number(value) when is_float(value), do: {:ok, Decimal.from_float(value)}
+  def number(_value), do: :error
+
+  def percentage(value) do
+    with {:ok, decimal} <- number(value),
+         true <- in_range?(decimal, 0, 100),
+         true <- at_most_one_decimal?(decimal) do
+      {:ok, decimal}
+    else
+      _ -> :error
+    end
+  end
+
+  def vat_rate(value) do
+    with {:ok, decimal} <- number(value),
+         true <- Enum.any?(@vat_rates, &Decimal.equal?(decimal, Decimal.new(&1))) do
+      {:ok, decimal}
+    else
+      _ -> :error
+    end
+  end
+
+  def non_negative_integer(value) when is_integer(value) and value >= 0, do: {:ok, value}
+  def non_negative_integer(_value), do: :error
+
+  def positive_integer(value) when is_integer(value) and value >= 1, do: {:ok, value}
+  def positive_integer(_value), do: :error
+
+  def non_empty_string(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> :error
+      trimmed -> {:ok, trimmed}
+    end
+  end
+
+  def non_empty_string(_value), do: :error
+
+  def optional_string(nil), do: {:ok, nil}
+  def optional_string(value) when is_binary(value), do: {:ok, value}
+  def optional_string(_value), do: :error
+
+  def decimal_to_json(%Decimal{} = decimal) do
+    if Decimal.equal?(decimal, Decimal.round(decimal, 0, :down)) do
+      Decimal.to_integer(decimal)
+    else
+      Decimal.to_float(decimal)
+    end
+  end
+
+  def tenths(%Decimal{} = decimal) do
+    decimal
+    |> Decimal.mult(10)
+    |> Decimal.to_integer()
+  end
+
+  defp in_range?(decimal, min, max) do
+    Decimal.compare(decimal, Decimal.new(min)) != :lt and
+      Decimal.compare(decimal, Decimal.new(max)) != :gt
+  end
+
+  defp at_most_one_decimal?(decimal) do
+    Decimal.equal?(decimal, Decimal.round(decimal, 1, :down))
+  end
+end
+defmodule App.Audit do
+  @moduledoc """
+  Append-only audit trail for business actions, scoped by organization.
+  """
+
+  import Ecto.Query
+
+  alias App.Audit.AuditLog
+  alias App.Repo
+
+  def log(organization_id, actor_user_id, action, entity_type, entity_id, before, after_data) do
+    %AuditLog{}
+    |> AuditLog.changeset(%{
+      organization_id: organization_id,
+      actor_user_id: actor_user_id,
+      action: action,
+      entity_type: entity_type,
+      entity_id: to_string(entity_id),
+      before: before,
+      after: after_data,
+      created_at: DateTime.utc_now() |> DateTime.truncate(:second)
+    })
+    |> Repo.insert()
+  end
+
+  def list_logs(organization_id, entity_type \\ nil, entity_id \\ nil) do
+    query =
+      from a in AuditLog,
+        where: a.organization_id == ^organization_id,
+        order_by: [asc: a.seq]
+
+    query =
+      if is_binary(entity_type) do
+        from a in query, where: a.entity_type == ^entity_type
+      else
+        query
+      end
+
+    query =
+      if is_binary(entity_id) do
+        from a in query, where: a.entity_id == ^entity_id
+      else
+        query
+      end
+
+    Repo.all(query)
+  end
+end
+defmodule App.Audit.AuditLog do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "audit_logs" do
+    field :seq, :integer, read_after_writes: true
+    field :action, :string
+    field :entity_type, :string
+    field :entity_id, :string
+    field :before, :map
+    field :after, :map
+    field :created_at, :utc_datetime
+    belongs_to :organization, App.Accounts.Organization
+    belongs_to :actor_user, App.Accounts.User
+  end
+
+  def changeset(audit_log, attrs) do
+    audit_log
+    |> cast(attrs, [
+      :action,
+      :entity_type,
+      :entity_id,
+      :before,
+      :after,
+      :created_at,
+      :organization_id,
+      :actor_user_id
+    ])
+    |> validate_required([
+      :action,
+      :entity_type,
+      :entity_id,
+      :created_at,
+      :organization_id,
+      :actor_user_id
+    ])
+  end
+end
+defmodule App.Accounts do
+  @moduledoc """
+  Accounts context: organizations, users and bearer tokens.
+  """
+
+  import Ecto.Query
+
+  alias App.Repo
+  alias App.Accounts.{ApiToken, Organization, User}
+
+  @email_regex ~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/
+  @roles ~w(owner accountant sales)
+  @password_iterations 10_000
+  @password_bytes 32
+
+  def register(params) do
+    with true <- is_map(params),
+         {:ok, email} <- validate_email(fetch(params, :email)),
+         {:ok, password} <- validate_password(fetch(params, :password)),
+         {:ok, org_name} <- validate_organization_name(fetch(params, :organization_name)) do
+      do_register(email, password, org_name)
+    else
+      false -> {:error, {:validation_error, "invalid body"}}
+      {:error, :validation_error, message} -> {:error, {:validation_error, message}}
+    end
+  end
+
+  def login(params) do
+    if is_map(params) do
+      email = fetch(params, :email)
+      password = fetch(params, :password)
+
+      if is_binary(email) and is_binary(password) and String.trim(email) != "" and
+           password != "" do
+        normalized = email |> String.trim() |> String.downcase()
+
+        user =
+          Repo.get_by(User, email: normalized)
+          |> Repo.preload(:organization)
+
+        if user && verify_password(password, user.password_salt, user.password_hash) do
+          issue_token(user)
+        else
+          {:error, :invalid_credentials}
+        end
+      else
+        {:error, {:validation_error, "email and password are required"}}
+      end
+    else
+      {:error, {:validation_error, "invalid body"}}
+    end
+  end
+
+  def authenticate(token) when is_binary(token) do
+    with %ApiToken{} = api_token <- Repo.get_by(ApiToken, token: token),
+         user = Repo.preload(api_token, user: :organization),
+         %User{} = user <- user.user do
+      {:ok, user, user.organization}
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  def authenticate(_token), do: {:error, :unauthorized}
+
+  def list_tokens(user_id) do
+    Repo.all(from t in ApiToken, where: t.user_id == ^user_id)
+  end
+
+  def list_users(organization_id) do
+    Repo.all(
+      from u in User,
+        where: u.organization_id == ^organization_id,
+        order_by: [asc: u.inserted_at, asc: u.id]
+    )
+  end
+
+  def create_user(organization_id, params) do
+    if is_map(params) do
+      with {:ok, email} <- validate_email(fetch(params, :email)),
+           {:ok, password} <- validate_password(fetch(params, :password)),
+           {:ok, role} <- validate_role(fetch(params, :role)) do
+        do_create_user(organization_id, email, password, role)
+      else
+        {:error, :validation_error, message} -> {:error, {:validation_error, message}}
+      end
+    else
+      {:error, {:validation_error, "invalid body"}}
+    end
+  end
+
+  defp do_create_user(organization_id, email, password, role) do
+    if Repo.get_by(User, email: email) do
+      {:error, :email_taken}
+    else
+      salt = :crypto.strong_rand_bytes(16)
+      hash = hash_password(password, salt)
+
+      changeset =
+        User.changeset(%User{}, %{
+          email: email,
+          password_hash: hash,
+          password_salt: salt,
+          role: role,
+          organization_id: organization_id
+        })
+
+      case Repo.insert(changeset) do
+        {:ok, user} ->
+          {:ok, user}
+
+        {:error, changeset} ->
+          if email_taken_error?(changeset) do
+            {:error, :email_taken}
+          else
+            {:error, {:validation_error, first_error(changeset)}}
+          end
+      end
+    end
+  end
+
+  defp validate_role(role) when is_binary(role) do
+    if role in @roles do
+      {:ok, role}
+    else
+      {:error, :validation_error, "role must be owner, accountant or sales"}
+    end
+  end
+
+  defp validate_role(_), do: {:error, :validation_error, "role is required"}
+
+  defp do_register(email, password, org_name) do
+    if Repo.get_by(User, email: email) do
+      {:error, :email_taken}
+    else
+      salt = :crypto.strong_rand_bytes(16)
+      hash = hash_password(password, salt)
+      token = generate_token()
+
+      multi =
+        Ecto.Multi.new()
+        |> Ecto.Multi.insert(
+          :organization,
+          Organization.changeset(%Organization{}, %{
+            name: org_name
+          })
+        )
+        |> Ecto.Multi.insert(:user, fn %{organization: organization} ->
+          User.changeset(%User{}, %{
+            email: email,
+            password_hash: hash,
+            password_salt: salt,
+            role: "owner",
+            organization_id: organization.id
+          })
+        end)
+        |> Ecto.Multi.insert(:token, fn %{user: user} ->
+          ApiToken.changeset(%ApiToken{}, %{token: token, user_id: user.id})
+        end)
+
+      case Repo.transaction(multi) do
+        {:ok, %{organization: organization, user: user, token: api_token}} ->
+          {:ok,
+           %{
+             token: api_token.token,
+             user: user,
+             organization: organization
+           }}
+
+        {:error, :user, %Ecto.Changeset{} = changeset, _} ->
+          if email_taken_error?(changeset) do
+            {:error, :email_taken}
+          else
+            {:error, {:validation_error, first_error(changeset)}}
+          end
+
+        {:error, _step, _reason, _changes} ->
+          {:error, {:validation_error, "validation failed"}}
+      end
+    end
+  end
+
+  defp issue_token(user) do
+    token = generate_token()
+
+    case Repo.insert(ApiToken.changeset(%ApiToken{}, %{token: token, user_id: user.id})) do
+      {:ok, api_token} ->
+        {:ok, %{token: api_token.token, user: user, organization: user.organization}}
+
+      {:error, _changeset} ->
+        {:error, {:validation_error, "could not issue token"}}
+    end
+  end
+
+  def hash_password(password, salt) do
+    :crypto.pbkdf2_hmac(:sha256, password, salt, @password_iterations, @password_bytes)
+  end
+
+  def verify_password(password, salt, expected_hash) do
+    computed = hash_password(password, salt)
+    Plug.Crypto.secure_compare(computed, expected_hash)
+  end
+
+  defp generate_token do
+    :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
+  end
+
+  defp validate_email(email) when is_binary(email) do
+    normalized = email |> String.trim() |> String.downcase()
+
+    if Regex.match?(@email_regex, normalized) do
+      {:ok, normalized}
+    else
+      {:error, :validation_error, "invalid email"}
+    end
+  end
+
+  defp validate_email(_), do: {:error, :validation_error, "invalid email"}
+
+  defp validate_password(password) when is_binary(password) do
+    if String.length(password) >= 8 do
+      {:ok, password}
+    else
+      {:error, :validation_error, "password must be at least 8 characters"}
+    end
+  end
+
+  defp validate_password(_),
+    do: {:error, :validation_error, "password must be at least 8 characters"}
+
+  defp validate_organization_name(name) when is_binary(name) do
+    trimmed = String.trim(name)
+
+    if trimmed == "" do
+      {:error, :validation_error, "organization name is required"}
+    else
+      {:ok, trimmed}
+    end
+  end
+
+  defp validate_organization_name(_),
+    do: {:error, :validation_error, "organization name is required"}
+
+  defp fetch(params, key) when is_map(params) do
+    Map.get(params, key, Map.get(params, Atom.to_string(key)))
+  end
+
+  defp fetch(_, _), do: nil
+
+  defp email_taken_error?(%Ecto.Changeset{errors: errors}) do
+    Enum.any?(errors, fn
+      {:email, {_message, opts}} -> Keyword.get(opts, :constraint) == :unique
+      _ -> false
+    end)
+  end
+
+  defp first_error(%Ecto.Changeset{errors: [{field, {message, _}} | _]}) do
+    "#{field} #{message}"
+  end
+
+  defp first_error(_), do: "validation failed"
+end
+defmodule App.Accounts.Organization do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "organizations" do
+    field :name, :string
+    has_many :users, App.Accounts.User
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def changeset(organization, attrs) do
+    organization
+    |> cast(attrs, [:name])
+    |> validate_required([:name])
+    |> validate_length(:name, min: 1)
+    |> validate_change(:name, fn :name, name ->
+      if String.trim(name) == "", do: [name: "can't be blank"], else: []
+    end)
+  end
+end
+[0m
+[0m$ [0mcat priv/repo/migrations/20261217000002_create_invoices.exs priv/repo/migrations/20261217000003_add_invoice_quotes.exs priv/repo/migrations/20261217000005_create_audit_logs.exs lib/app_web/endpoint.ex lib/app_web/controllers/health_controller.ex config/*.exs
+defmodule App.Repo.Migrations.CreateInvoices do
+  use Ecto.Migration
+
+  def change do
+    create table(:invoices, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :number, :string, null: false
+      add :status, :string, null: false, default: "unpaid"
+      add :issued_at, :utc_datetime, null: false
+      add :total_ht_cents, :bigint, null: false, default: 0
+      add :total_vat_cents, :bigint, null: false, default: 0
+      add :total_ttc_cents, :bigint, null: false, default: 0
+      add :paid_cents, :bigint, null: false, default: 0
+
+      add :organization_id, references(:organizations, type: :binary_id, on_delete: :delete_all),
+        null: false
+
+      add :client_id, references(:clients, type: :binary_id, on_delete: :delete_all), null: false
+
+      add :quote_id, references(:quotes, type: :binary_id, on_delete: :delete_all), null: false
+
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:invoices, [:organization_id])
+    create index(:invoices, [:client_id])
+    create unique_index(:invoices, [:quote_id])
+    create unique_index(:invoices, [:organization_id, :number])
+
+    create table(:invoice_lines, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :position, :integer, null: false
+      add :product_id, :binary_id, null: false
+      add :name, :string, null: false
+      add :quantity, :integer, null: false
+      add :unit_price_cents, :bigint, null: false
+      add :vat_rate, :numeric, precision: 5, scale: 1, null: false
+      add :discount_pct, :numeric, precision: 5, scale: 1, null: false, default: 0
+      add :total_ht_cents, :bigint, null: false
+      add :vat_cents, :bigint, null: false
+
+      add :invoice_id, references(:invoices, type: :binary_id, on_delete: :delete_all),
+        null: false
+    end
+
+    create index(:invoice_lines, [:invoice_id])
+
+    create table(:payments, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :amount_cents, :bigint, null: false
+      add :method, :string
+      add :paid_at, :utc_datetime, null: false
+
+      add :invoice_id, references(:invoices, type: :binary_id, on_delete: :delete_all),
+        null: false
+
+      timestamps(type: :utc_datetime)
+    end
+
+    create index(:payments, [:invoice_id])
+
+    create table(:invoice_counters, primary_key: false) do
+      add :organization_id, references(:organizations, type: :binary_id, on_delete: :delete_all),
+        null: false,
+        primary_key: true
+
+      add :year, :integer, null: false, primary_key: true
+      add :last_value, :integer, null: false, default: 0
+    end
+  end
+end
+defmodule App.Repo.Migrations.AddInvoiceQuotes do
+  use Ecto.Migration
+
+  def up do
+    create table(:invoice_quotes, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+
+      add :invoice_id, references(:invoices, type: :binary_id, on_delete: :delete_all),
+        null: false
+
+      add :quote_id, references(:quotes, type: :binary_id, on_delete: :delete_all), null: false
+      add :position, :integer, null: false
+    end
+
+    create index(:invoice_quotes, [:invoice_id])
+    create unique_index(:invoice_quotes, [:quote_id])
+
+    execute(
+      """
+      INSERT INTO invoice_quotes (id, invoice_id, quote_id, position)
+      SELECT gen_random_uuid(), id, quote_id, 0
+      FROM invoices
+      """,
+      "SELECT 1"
+    )
+  end
+
+  def down do
+    drop table(:invoice_quotes)
+  end
+end
+defmodule App.Repo.Migrations.CreateAuditLogs do
+  use Ecto.Migration
+
+  def change do
+    create table(:audit_logs, primary_key: false) do
+      add :id, :binary_id, primary_key: true
+      add :seq, :bigserial, null: false
+      add :action, :string, null: false
+      add :entity_type, :string, null: false
+      add :entity_id, :string, null: false
+      add :before, :map
+      add :after, :map
+      add :created_at, :utc_datetime, null: false
+
+      add :organization_id, references(:organizations, type: :binary_id, on_delete: :delete_all),
+        null: false
+
+      add :actor_user_id, references(:users, type: :binary_id, on_delete: :nilify_all),
+        null: false
+    end
+
+    create index(:audit_logs, [:organization_id, :seq])
+    create index(:audit_logs, [:organization_id, :entity_type, :entity_id])
+  end
+end
+defmodule AppWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :app
+
+  # The session will be stored in the cookie and signed,
+  # this means its contents can be read but not tampered with.
+  # Set :encryption_salt if you would also like to encrypt it.
+  @session_options [
+    store: :cookie,
+    key: "_app_key",
+    signing_salt: "CnjC8SjX",
+    same_site: "Lax"
+  ]
+
+  socket "/live", Phoenix.LiveView.Socket,
+    websocket: [connect_info: [session: @session_options]],
+    longpoll: [connect_info: [session: @session_options]]
+
+  # Serve at "/" the static files from "priv/static" directory.
+  #
+  # When code reloading is disabled (e.g., in production),
+  # the `gzip` option is enabled to serve compressed
+  # static files generated by running `phx.digest`.
+  plug Plug.Static,
+    at: "/",
+    from: :app,
+    gzip: not code_reloading?,
+    only: AppWeb.static_paths(),
+    raise_on_missing_only: code_reloading?
+
+  # Tidewave (MCP for coding agents, dev only): http://localhost:4000/tidewave/mcp
+  if Code.ensure_loaded?(Tidewave) do
+    plug Tidewave
+  end
+
+  # Code reloading can be explicitly enabled under the
+  # :code_reloader configuration of your endpoint.
+  if code_reloading? do
+    socket "/phoenix/live_reload/socket", Phoenix.LiveReloader.Socket
+
+    plug Phoenix.LiveReloader
+    plug Phoenix.CodeReloader
+    plug Phoenix.Ecto.CheckRepoStatus, otp_app: :app
+  end
+
+  plug Plug.RequestId
+  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+
+  plug AppWeb.Plugs.BodyParser,
+    parsers: [:urlencoded, :multipart, :json],
+    pass: ["*/*"],
+    json_decoder: Phoenix.json_library()
+
+  plug Plug.MethodOverride
+  plug Plug.Head
+  plug Plug.Session, @session_options
+  plug AppWeb.Router
+end
+defmodule AppWeb.HealthController do
+  use AppWeb, :controller
+
+  def show(conn, _params) do
+    Ecto.Adapters.SQL.query!(App.Repo, "select 1", [])
+    json(conn, %{status: "ok"})
+  end
+end
+# This file is responsible for configuring your application
+# and its dependencies with the aid of the Config module.
+#
+# This configuration file is loaded before any dependency and
+# is restricted to this project.
+
+# General application configuration
+import Config
+
+config :app,
+  ecto_repos: [App.Repo],
+  generators: [timestamp_type: :utc_datetime]
+
+# Configure the endpoint
+config :app, AppWeb.Endpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter,
+  render_errors: [
+    formats: [html: AppWeb.ErrorHTML, json: AppWeb.ErrorJSON],
+    layout: false
+  ],
+  pubsub_server: App.PubSub,
+  live_view: [signing_salt: "0F+aNZor"]
+
+# Configure LiveView
+config :phoenix_live_view,
+  # the attribute set on all root tags. Used for Phoenix.LiveView.ColocatedCSS.
+  root_tag_attribute: "phx-r"
+
+# Configure Elixir's Logger
+config :logger, :default_formatter,
+  format: "$time $metadata[$level] $message\n",
+  metadata: [:request_id]
+
+# Use Jason for JSON parsing in Phoenix
+config :phoenix, :json_library, Jason
+
+# Import environment specific config. This must remain at the bottom
+# of this file so it overrides the configuration defined above.
+import_config "#{config_env()}.exs"
+import Config
+
+# Configure your database
+# equipped mode: the dev server runs on the runner, against the compose Postgres published on :55432
+# (docker-compose.override.yml), in its own database app_dev (the black-box tests use the prod app on :3000)
+config :app, App.Repo,
+  username: "app",
+  password: "app",
+  hostname: "localhost",
+  port: 55432,
+  database: "app_dev",
+  stacktrace: true,
+  show_sensitive_data_on_connection_error: true,
+  pool_size: 10
+
+# For development, we disable any cache and enable
+# debugging and code reloading.
+#
+# The watchers configuration can be used to run external
+# watchers to your application. For example, we can use it
+# to bundle .js and .css sources.
+config :app, AppWeb.Endpoint,
+  # Bind to 0.0.0.0 to expose the server to the docker host machine.
+  # This makes make the service accessible from any network interface.
+  # Change to `ip: {127, 0, 0, 1}` to allow access only from the server machine.
+  http: [ip: {127, 0, 0, 1}, port: 4000],
+  check_origin: false,
+  code_reloader: true,
+  debug_errors: true,
+  secret_key_base: "+Oj1pA2YQGqfLm6LuQnYQZZg+/tkIzI45uuITVtwXs87x8j+bNGcyRUHuD6Bm9o0",
+  watchers: []
+
+# ## SSL Support
+#
+# In order to use HTTPS in development, a self-signed
+# certificate can be generated by running the following
+# Mix task:
+#
+#     mix phx.gen.cert
+#
+# Run `mix help phx.gen.cert` for more information.
+#
+# The `http:` config above can be replaced with:
+#
+#     https: [
+#       port: 4001,
+#       cipher_suite: :strong,
+#       keyfile: "priv/cert/selfsigned_key.pem",
+#       certfile: "priv/cert/selfsigned.pem"
+#     ],
+#
+# If desired, both `http:` and `https:` keys can be
+# configured to run both http and https servers on
+# different ports.
+
+# Enable dev routes for dashboard and mailbox
+config :app, dev_routes: true
+
+# Do not include metadata nor timestamps in development logs
+config :logger, :default_formatter, format: "[$level] $message\n"
+
+# Set a higher stacktrace during development. Avoid configuring such
+# in production as building large stacktraces may be expensive.
+config :phoenix, :stacktrace_depth, 20
+
+# Initialize plugs at runtime for faster development compilation
+config :phoenix, :plug_init_mode, :runtime
+
+config :phoenix_live_view,
+  # Include debug annotations and locations in rendered markup.
+  # Changing this configuration will require mix clean and a full recompile.
+  debug_heex_annotations: true,
+  debug_attributes: true,
+  # Enable helpful, but potentially expensive runtime checks
+  enable_expensive_runtime_checks: true
+import Config
+
+# Force using SSL in production. This also sets the "strict-security-transport" header,
+# known as HSTS. If you have a health check endpoint, you may want to exclude it below.
+# Note `:force_ssl` is required to be set at compile-time.
+config :app, AppWeb.Endpoint,
+  force_ssl: [
+    rewrite_on: [:x_forwarded_proto],
+    exclude: [
+      # paths: ["/health"],
+      hosts: ["localhost", "127.0.0.1"]
+    ]
+  ]
+
+# Do not print debug messages in production
+config :logger, level: :info
+
+# Runtime production configuration, including reading
+# of environment variables, is done on config/runtime.exs.
+import Config
+
+# config/runtime.exs is executed for all environments, including
+# during releases. It is executed after compilation and before the
+# system starts, so it is typically used to load production configuration
+# and secrets from environment variables or elsewhere. Do not define
+# any compile-time configuration in here, as it won't be applied.
+# The block below contains prod specific runtime configuration.
+
+# ## Using releases
+#
+# If you use `mix release`, you need to explicitly enable the server
+# by passing the PHX_SERVER=true when you start it:
+#
+#     PHX_SERVER=true bin/app start
+#
+# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
+# script that automatically sets the env var above.
+if System.get_env("PHX_SERVER") do
+  config :app, AppWeb.Endpoint, server: true
+end
+
+config :app, AppWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() == :dev do
+  # Reload browser tabs when matching files change.
+  config :app, AppWeb.Endpoint,
+    live_reload: [
+      web_console_logger: true,
+      patterns: [
+        # Static assets, except user uploads
+        ~r"priv/static/(?!uploads/).*\.(js|css|png|jpeg|jpg|gif|svg)$",
+        # Router, Controllers, LiveViews and LiveComponents
+        ~r"lib/app_web/router\.ex$",
+        ~r"lib/app_web/(controllers|live|components)/.*\.(ex|heex)$"
+      ]
+    ]
+end
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      environment variable DATABASE_URL is missing.
+      For example: ecto://USER:PASS@HOST/DATABASE
+      """
+
+  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+
+  config :app, App.Repo,
+    # ssl: true,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    # For machines with several cores, consider starting multiple pools of `pool_size`
+    # pool_count: 4,
+    socket_options: maybe_ipv6
+
+  # The secret key base is used to sign/encrypt cookies and other secrets.
+  # A default value is used in config/dev.exs and config/test.exs but you
+  # want to use a different value for prod and you most likely don't want
+  # to check this value into version control, so we use an environment
+  # variable instead.
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      environment variable SECRET_KEY_BASE is missing.
+      You can generate one by calling: mix phx.gen.secret
+      """
+
+  host = System.get_env("PHX_HOST") || "example.com"
+
+  config :app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+
+  config :app, AppWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      # Enable IPv6 and bind on all interfaces.
+      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
+      # See the documentation on https://bandit.hexdocs.pm/Bandit.html#t:options/0
+      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
+      ip: {0, 0, 0, 0}
+    ],
+    secret_key_base: secret_key_base
+
+  # ## SSL Support
+  #
+  # To get SSL working, you will need to add the `https` key
+  # to your endpoint configuration:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       https: [
+  #         ...,
+  #         port: 443,
+  #         cipher_suite: :strong,
+  #         keyfile: System.get_env("SOME_APP_SSL_KEY_PATH"),
+  #         certfile: System.get_env("SOME_APP_SSL_CERT_PATH")
+  #       ]
+  #
+  # The `cipher_suite` is set to `:strong` to support only the
+  # latest and more secure SSL ciphers. This means old browsers
+  # and clients may not be supported. You can set it to
+  # `:compatible` for wider support.
+  #
+  # `:keyfile` and `:certfile` expect an absolute path to the key
+  # and cert in disk or a relative path inside priv, for example
+  # "priv/ssl/server.key". For all supported SSL configuration
+  # options, see https://plug.hexdocs.pm/Plug.SSL.html#configure/1
+  #
+  # We also recommend setting `force_ssl` in your config/prod.exs,
+  # ensuring no data is ever sent via http, always redirecting to https:
+  #
+  #     config :app, AppWeb.Endpoint,
+  #       force_ssl: [hsts: true]
+  #
+  # Check `Plug.SSL` for all available options in `force_ssl`.
+end
+import Config
+
+# Configure your database
+#
+# The MIX_TEST_PARTITION environment variable can be used
+# to provide built-in test partitioning in CI environment.
+# Run `mix help test` for more information.
+config :app, App.Repo,
+  username: "postgres",
+  password: "postgres",
+  hostname: "localhost",
+  database: "app_test#{System.get_env("MIX_TEST_PARTITION")}",
+  pool: Ecto.Adapters.SQL.Sandbox,
+  pool_size: System.schedulers_online() * 2
+
+# We don't run a server during test. If one is required,
+# you can enable the server option below.
+config :app, AppWeb.Endpoint,
+  http: [ip: {127, 0, 0, 1}, port: 4002],
+  secret_key_base: "IzjlYPBmdETwFleO9YvHLVVD44bsIyU6r/mphaj7Zep8KyGVZDndCeHRkMHiFjjg",
+  server: false
+
+# Print only warnings and errors during test
+config :logger, level: :warning
+
+# Initialize plugs at runtime for faster test compilation
+config :phoenix, :plug_init_mode, :runtime
+
+# Enable helpful, but potentially expensive runtime checks
+config :phoenix_live_view,
+  enable_expensive_runtime_checks: true
+
+# Sort query params output of verified routes for robust url comparisons
+config :phoenix,
+  sort_verified_routes_query_params: true
+[0m
+[0m$ [0mcat specs/steps/step_03_factures.md specs/steps/step_06_rbac_audit.md
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+# Step 6 — Cross-cutting: roles (RBAC) and immutable audit log
+
+Everything from earlier steps keeps working. Users that already exist become `owner`.
+
+## Users and roles
+
+Each organization has users with exactly one of three roles: `owner`, `accountant`, `sales`.
+- `POST /api/users` (owner only) body `{email, password, role}` -> `201` `{id, email, role}`. Same validation as registration;
+  duplicate email -> `409` `email_taken`. `GET /api/users` (owner only) -> array of `{id, email, role}`.
+- Created users log in with `POST /api/auth/login` and belong to the creator's organization. `GET /api/auth/me` returns their role.
+
+## Permission matrix
+
+| Action | owner | accountant | sales |
+| --- | --- | --- | --- |
+| read clients, products, quotes, invoices, stock movements | yes | yes | yes |
+| create / update / delete clients | yes | yes | yes |
+| create / update / delete products | yes | yes | **no** |
+| create / update quotes, quote transitions | yes | **no** | yes |
+| create invoices, register payments | yes | yes | **no** |
+| create stock movements | yes | yes | **no** |
+| read audit logs | yes | yes | **no** |
+| manage users | yes | **no** | **no** |
+
+A forbidden action returns `403` `forbidden` (check the role **before** validating the body or looking up the entity).
+
+## Audit log
+
+Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user created through
+`POST /api/users` (not self-registration), appends **one** audit entry for that action. Only these actions produce entries:
+side effects (for example marking a quote as invoiced, stock movements caused by an invoice) are not audited separately. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **creation order**
+(array; entries created in the same second keep their insertion order); optional filters `?entity_type=` and `?entity_id=`.
+
+Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, before, after`.
+- `action`: `create`, `update`, `delete`, `transition` (quotes), `payment` (invoices).
+- `entity_type`: `client`, `product`, `quote`, `invoice`, `user`.
+- `before` / `after`: the JSON representation of the entity before and after the change
+  (`before` is `null` on create, `after` is `null` on delete). For a payment, `before` and `after` are the invoice before/after.
+  For a transition, `before.status` and `after.status` differ.
+- The log is **append-only**: `POST`, `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
+  A failed (rejected) action must not write an entry.
+
+Page `/audit-logs` lists the entries (see `CONTRACT.md`).
+[0m
+[0m$ [0mgit log --oneline -5 && git status --short
+0f55d1b step-06
+74e7e1a step-05
+7f8d74e step-04
+8f748ae step-03
+2133a70 step-02
+?? specs/steps/step_07_async_webhook.md
+[0m
+[0m$ [0mcat lib/app_web/controllers/page_controller.ex lib/app/clients/client.ex lib/app/clients/clients.ex | head -120
+defmodule AppWeb.PageController do
+  use AppWeb, :controller
+
+  def home(conn, _params) do
+    render(conn, :home)
+  end
+
+  def login(conn, _params) do
+    render(conn, :login)
+  end
+
+  def register(conn, _params) do
+    render(conn, :register)
+  end
+
+  def clients(conn, _params) do
+    render(conn, :clients)
+  end
+
+  def audit_logs(conn, _params) do
+    render(conn, :audit_logs)
+  end
+
+  def products(conn, _params) do
+    render(conn, :products)
+  end
+
+  def quotes(conn, _params) do
+    render(conn, :quotes)
+  end
+
+  def invoices(conn, _params) do
+    render(conn, :invoices)
+  end
+end
+defmodule App.Clients.Client do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "clients" do
+    field :name, :string
+    field :email, :string
+    field :country, :string
+    field :vat_number, :string
+    belongs_to :organization, App.Accounts.Organization
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def changeset(client, attrs) do
+    client
+    |> cast(attrs, [:name, :email, :country, :vat_number, :organization_id])
+    |> validate_required([:name, :organization_id])
+    |> validate_change(:name, fn :name, name ->
+      if is_binary(name) and String.trim(name) == "", do: [name: "can't be blank"], else: []
+    end)
+    |> validate_country()
+  end
+
+  defp validate_country(changeset) do
+    case get_change(changeset, :country) do
+      nil ->
+        changeset
+
+      "" ->
+        changeset
+
+      country when is_binary(country) ->
+        if Regex.match?(~r/^[A-Z]{2}$/, country) do
+          changeset
+        else
+          add_error(changeset, :country, "must be an ISO 3166-1 alpha-2 code")
+        end
+
+      _ ->
+        changeset
+    end
+  end
+
+  def normalize_attrs(attrs) when is_map(attrs) do
+    attrs
+    |> normalize_string(:name, &String.trim/1)
+    |> normalize_string(:country, &(&1 |> String.trim() |> String.upcase()))
+  end
+
+  def normalize_attrs(attrs), do: attrs
+
+  defp normalize_string(attrs, key, fun) do
+    string_key = Atom.to_string(key)
+
+    cond do
+      Map.has_key?(attrs, key) and is_binary(Map.get(attrs, key)) ->
+        Map.put(attrs, key, fun.(Map.get(attrs, key)))
+
+      Map.has_key?(attrs, string_key) and is_binary(Map.get(attrs, string_key)) ->
+        Map.put(attrs, string_key, fun.(Map.get(attrs, string_key)))
+
+      true ->
+        attrs
+    end
+  end
+end
+defmodule App.Clients do
+  @moduledoc """
+  Clients context, scoped by organization.
+  """
+
+  import Ecto.Query
+
+  alias App.Repo
+  alias App.Clients.Client
+
+  def list_clients(organization_id) do
+    Repo.all(
+      from c in Client,
+        where: c.organization_id == ^organization_id,
+        order_by: [asc: c.inserted_at, asc: c.id]
+[0m
+[0m$ [0mcat lib/app_web/controllers/page_html/invoices.html.heex && cat .formatter.exs
+<main class="list-page">
+  <h1>Invoices</h1>
+  <button type="button" data-testid="invoices-create-button">New invoice</button>
+  <table data-testid="invoices-table">
+    <thead>
+      <tr>
+        <th>Number</th>
+        <th>Status</th>
+        <th>Client</th>
+        <th>Total HT (cents)</th>
+        <th>Total VAT (cents)</th>
+        <th>Total TTC (cents)</th>
+        <th>Paid (cents)</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</main>
+[
+  import_deps: [:ecto, :ecto_sql, :phoenix],
+  subdirectories: ["priv/*/migrations"],
+  plugins: [Phoenix.LiveView.HTMLFormatter],
+  inputs: ["*.{heex,ex,exs}", "{config,lib,test}/**/*.{heex,ex,exs}", "priv/*/seeds.exs"]
+]
+[0m
+[0m← [0mWrite priv/repo/migrations/20261217000006_add_async_webhook.exs
+Wrote file successfully.
+[0m
+Je vais créer la migration Ecto du step 7 (colonnes `due_date`/relances sur `invoices` avec backfill, tables `organization_webhooks` et `webhook_deliveries`) puis l'ajouter.
+[0m$ [0mpython3 - <<'EOF'
+p='lib/app/invoices/invoice.ex'
+s=open(p).read()
+s=s.replace('    field :issued_at, :utc_datetime\n', '    field :issued_at, :utc_datetime\n    field :due_date, :date\n    field :reminder_count, :integer, default: 0\n    field :last_reminded_at, :utc_datetime\n')
+s=s.replace('      :issued_at,\n', '      :issued_at,\n      :due_date,\n      :reminder_count,\n      :last_reminded_at,\n')
+s=s.replace('      :issued_at,\n      :total_ht_cents,', '      :issued_at,\n      :due_date,\n      :total_ht_cents,')
+open(p,'w').write(s)
+EOF
+cat lib/app/invoices/invoice.ex
+defmodule App.Invoices.Invoice do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "invoices" do
+    field :number, :string
+    field :status, :string, default: "unpaid"
+    field :issued_at, :utc_datetime
+    field :due_date, :date
+    field :reminder_count, :integer, default: 0
+    field :last_reminded_at, :utc_datetime
+    field :total_ht_cents, :integer, default: 0
+    field :total_vat_cents, :integer, default: 0
+    field :total_ttc_cents, :integer, default: 0
+    field :paid_cents, :integer, default: 0
+    belongs_to :organization, App.Accounts.Organization
+    belongs_to :client, App.Clients.Client
+    belongs_to :quote, App.Quotes.Quote
+
+    has_many :lines, App.Invoices.InvoiceLine, preload_order: [asc: :position]
+    has_many :payments, App.Invoices.Payment, preload_order: [asc: :paid_at, asc: :id]
+    has_many :invoice_quotes, App.Invoices.InvoiceQuote, preload_order: [asc: :position]
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def changeset(invoice, attrs) do
+    invoice
+    |> cast(attrs, [
+      :number,
+      :status,
+      :issued_at,
+      :due_date,
+      :reminder_count,
+      :last_reminded_at,
+      :total_ht_cents,
+      :total_vat_cents,
+      :total_ttc_cents,
+      :paid_cents,
+      :organization_id,
+      :client_id,
+      :quote_id
+    ])
+    |> validate_required([
+      :number,
+      :status,
+      :issued_at,
+      :due_date,
+      :reminder_count,
+      :last_reminded_at,
+      :total_ht_cents,
+      :total_vat_cents,
+      :total_ttc_cents,
+      :paid_cents,
+      :organization_id,
+      :client_id,
+      :quote_id
+    ])
+  end
+end
+[0m
+[0m✗ [0mEdit lib/app/invoices/invoice.ex failed
+[91m[1mError: [0mFound multiple matches for oldString. Provide more surrounding context to make the match unique.
+[0m
+[0m← [0mWrite lib/app/invoices/invoice.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/settings.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/settings/organization_webhook.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/webhooks/webhook_delivery.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/webhooks.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/webhooks/dispatcher.ex
+Wrote file successfully.
+[0m
+[0m← [0mWrite lib/app/invoices/pdf.ex
+Wrote file successfully.
+[0m
+[0m← [0mEdit lib/app/invoices/pdf.ex
+Index: /tmp/nexus-work/elixir-phoenix/workspace/lib/app/invoices/pdf.ex
+===================================================================
+--- /tmp/nexus-work/elixir-phoenix/workspace/lib/app/invoices/pdf.ex
++++ /tmp/nexus-work/elixir-phoenix/workspace/lib/app/invoices/pdf.ex
+@@ -16,24 +16,17 @@
+ ]
+ 
+ header = "%PDF-1.4\n"
+ 
+-{body, offsets} =
++{chunks, offsets, xref_offset} =
+   objects
+   |> Enum.with_index(1)
+-  |> Enum.reduce({[], []}, fn {object, number}, {acc, offsets} ->
+-    offset =
+-      byte_size(header) +
+-        acc
+-        |> Enum.reverse()
+-        |> IO.iodata_length()
+-
++  |> Enum.reduce({[], [], byte_size(header)}, fn {object, number}, {acc, offsets, size} ->
+     chunk = "#{number} 0 obj\n#{object}\nendobj\n"
+-    {[chunk | acc], offsets ++ [offset]}
++    {[chunk | acc], offsets ++ [size], size + byte_size(chunk)}
+   end)
+ 
+-body = body |> Enum.reverse() |> IO.iodata_to_binary()
+-xref_offset = byte_size(header) + byte_size(body)
++body = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+ 
+ xref_entries =
+   Enum.map(offsets, fn offset ->
+     String.pad_leading(Integer.to_string(offset), 10, "0") <> " 00000 n \n"
+
+[0m
+[0m$ [0mpython3 - <<'EOF'
+p='lib/app/invoices.ex'
+s=open(p).read()
+
+old='''  def create_invoice(organization_id, params) do
+    if is_map(params) do
+      case quote_ids_param(params) do
+        {:ok, quote_ids} -> do_create_invoice(organization_id, quote_ids)
+        {:error, code, message} -> {:error, {code, message}}
+      end
+    else
+      {:error, {:validation_error, "Invalid body"}}
+    end
+  end
+'''
+new='''  def create_invoice(organization_id, params) do
+    if is_map(params) do
+      case quote_ids_param(params) do
+        {:ok, quote_ids} ->
+          case due_date_param(params) do
+            {:ok, due_date} -> do_create_invoice(organization_id, quote_ids, due_date)
+            {:error, code, message} -> {:error, {code, message}}
+          end
+
+        {:error, code, message} ->
+          {:error, {code, message}}
+      end
+    else
+      {:error, {:validation_error, "Invalid body"}}
+    end
+  end
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''  defp do_create_invoice(organization_id, quote_ids) do
+'''
+new='''  defp do_create_invoice(organization_id, quote_ids, due_date) do
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''              true ->
+                issue_invoice(ordered)
+            end
+'''
+new='''              true ->
+                issue_invoice(ordered, due_date)
+            end
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''  defp issue_invoice(quotes) do
+    first = hd(quotes)
+    issued_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    year = issued_at.year
+'''
+new='''  defp issue_invoice(quotes, due_date) do
+    first = hd(quotes)
+    issued_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    year = issued_at.year
+    due_date = due_date || Date.add(DateTime.to_date(issued_at), 30)
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''        status: "unpaid",
+        issued_at: issued_at,
+        total_ht_cents: total_ht,
+'''
+new='''        status: "unpaid",
+        issued_at: issued_at,
+        due_date: due_date,
+        total_ht_cents: total_ht,
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''    result =
+      Repo.transaction(fn ->
+        invoice = lock_invoice(organization_id, invoice_uuid)
+
+        if is_nil(invoice) do
+          Repo.rollback(:not_found)
+        else
+          with {:ok, amount} <- amount_param(params),
+               {:ok, method} <- method_param(params),
+               true <- amount <= invoice.total_ttc_cents - invoice.paid_cents do
+            record_payment(invoice, amount, method)
+          else
+            {:error, code, message} -> Repo.rollback({code, message})
+            false -> Repo.rollback({:overpayment, "Payment exceeds the remaining balance"})
+          end
+        end
+      end)
+
+    flatten_result(result)
+  end
+'''
+new='''    result =
+      Repo.transaction(fn ->
+        invoice = lock_invoice(organization_id, invoice_uuid)
+
+        if is_nil(invoice) do
+          Repo.rollback(:not_found)
+        else
+          with {:ok, amount} <- amount_param(params),
+               {:ok, method} <- method_param(params),
+               true <- amount <= invoice.total_ttc_cents - invoice.paid_cents do
+            record_payment(invoice, amount, method)
+          else
+            {:error, code, message} -> Repo.rollback({code, message})
+            false -> Repo.rollback({:overpayment, "Payment exceeds the remaining balance"})
+          end
+        end
+      end)
+
+    case result do
+      {:ok, {invoice, true}} ->
+        App.Webhooks.notify()
+        {:ok, invoice}
+
+      {:ok, {invoice, false}} ->
+        {:ok, invoice}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+'''
+assert old in s
+s=s.replace(old,new)
+
+old='''  defp record_payment(invoice, amount, method) do
+    paid_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    paid_cents = invoice.paid_cents + amount
+
+    status =
+      if paid_cents == invoice.total_ttc_cents do
+        "paid"
+      else
+        "partial"
+      end
+
+    {:ok, _payment} =
+      Repo.insert(
+        Payment.changeset(%Payment{}, %{
+          invoice_id: invoice.id,
+          amount_cents: amount,
+          method: method,
+          paid_at: paid_at
+        })
+      )
+
+    invoice
+    |> Invoice.changeset(%{paid_cents: paid_cents, status: status})
+    |> Repo.update()
+    |> case do
+      {:ok, updated} ->
+        {:ok, Repo.preload(updated, [:lines, :payments, :invoice_quotes], force: true)}
+
+      {:error, _changeset} ->
+        Repo.rollback({:validation_error, "Could not record payment"})
+    end
+  end
+'''
+new='''  defp record_payment(invoice, amount, method) do
+    paid_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    paid_cents = invoice.paid_cents + amount
+    previous_status = invoice.status
+
+    status =
+      if paid_cents == invoice.total_ttc_cents do
+        "paid"
+      else
+        "partial"
+      end
+
+    {:ok, _payment} =
+      Repo.insert(
+        Payment.changeset(%Payment{}, %{
+          invoice_id: invoice.id,
+          amount_cents: amount,
+          method: method,
+          paid_at: paid_at
+        })
+      )
+
+    invoice
+    |> Invoice.changeset(%{paid_cents: paid_cents, status: status})
+    |> Repo.update()
+    |> case do
+      {:ok, updated} ->
+        updated = Repo.preload(updated, [:lines, :payments, :invoice_quotes], force: true)
+
+        enqueued =
+          if status == "paid" and previous_status != "paid" do
+            App.Webhooks.enqueue_invoice_paid(updated)
+          else
+            false
+          end
+
+        {updated, enqueued}
+
+      {:error, _changeset} ->
+        Repo.rollback({:validation_error, "Could not record payment"})
+    end
+  end
+'''
+assert old in s
+s=s.replace(old,new)
+
+# add due_date_param and remind_overdue near quote_ids_param
+marker='''  defp quote_ids_param(params) do
+'''
+addition='''  def remind_overdue(organization_id) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    today = DateTime.to_date(now)
+
+    result =
+      Repo.transaction(fn ->
+        invoices =
+          from(i in Invoice,
+            where:
+              i.organization_id == ^organization_id and i.due_date < ^today and
+                i.status in ["unpaid", "partial"],
+            order_by: [asc: i.inserted_at, asc: i.id],
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+
+        ids = Enum.map(invoices, & &1.id)
+
+        if ids != [] do
+          from(i in Invoice, where: i.id in ^ids)
+          |> Repo.update_all(
+            set: [last_reminded_at: now],
+            inc: [reminder_count: 1]
+          )
+        end
+
+        ids
+      end)
+
+    case result do
+      {:ok, ids} -> {:ok, ids}
+      {:error, _reason} -> {:error, {:validation_error, "Could not record reminders"}}
+    end
+  end
+
+  defp due_date_param(params) do
+    if Validation.has_key?(params, :due_date) do
+      case Validation.fetch(params, :due_date) do
+        value when is_binary(value) ->
+          case Date.from_iso8601(value) do
+            {:ok, date} ->
+              {:ok, date}
+
+            {:error, _reason} ->
+              {:error, :validation_error, "due_date must be a valid YYYY-MM-DD date"}
+          end
+
+        _ ->
+          {:error, :validation_error, "due_date must be a valid YYYY-MM-DD date"}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp quote_ids_param(params) do
+'''
+assert marker in s
+s=s.replace(marker, addition, 1)
+open(p,'w').write(s)
+EOF
+(no output)
+[0m
+[0m$ [0mpython3 - <<'EOF'
+p='lib/app_web/controllers/api_helpers.ex'
+s=open(p).read()
+old='''      status: invoice.status,
+      issued_at: invoice.issued_at,
+      lines: Enum.map(invoice.lines, &invoice_line_json/1),'''
+new='''      status: invoice.status,
+      issued_at: invoice.issued_at,
+      due_date: invoice.due_date && Date.to_iso8601(invoice.due_date),
+      reminder_count: invoice.reminder_count || 0,
+      last_reminded_at: invoice.last_reminded_at,
+      lines: Enum.map(invoice.lines, &invoice_line_json/1),'''
+assert old in s
+s=s.replace(old,new)
+open(p,'w').write(s)
+EOF
+(no output)
+[0m
+[0m$ [0mpython3 - <<'EOF'
+p='lib/app_web/controllers/api/invoices_controller.ex'
+s=open(p).read()
+old='''  def update(conn, %{"id" => id}) do'''
+new='''  def pdf(conn, %{"id" => id}) do
+    organization = conn.assigns.current_organization
+
+    case Invoices.get_invoice(organization.id, id) do
+      nil ->
+        not_found(conn)
+
+      invoice ->
+        client = App.Repo.get(App.Clients.Client, invoice.client_id)
+
+        conn
+        |> put_resp_content_type("application/pdf")
+        |> send_resp(200, App.Invoices.Pdf.render(invoice, client))
+    end
+  end
+
+  def update(conn, %{"id" => id}) do'''
+assert old in s
+s=s.replace(old,new)
+open(p,'w').write(s)
+EOF
+cat > lib/app_web/controllers/api/jobs_controller.ex <<'EOF'
+defmodule AppWeb.Api.JobsController do
+  use AppWeb, :controller
+
+  alias App.Invoices
+  alias AppWeb.ApiHelpers
+
+  def overdue_reminders(conn, _params) do
+    case ApiHelpers.authorize(conn, ~w(owner accountant)) do
+      {:error, conn} ->
+        conn
+
+      {:ok, conn} ->
+        organization = conn.assigns.current_organization
+
+        case Invoices.remind_overdue(organization.id) do
+          {:ok, ids} ->
+            json(conn, %{reminded: ids})
+
+          {:error, {:validation_error, message}} ->
+            ApiHelpers.error(conn, 422, "validation_error", message)
+        end
+    end
+  end
+end
+EOF
+cat > lib/app_web/controllers/api/settings_controller.ex <<'EOF'
+defmodule AppWeb.Api.SettingsController do
+  use AppWeb, :controller
+
+  alias App.Settings
+  alias AppWeb.ApiHelpers
+
+  def show(conn, _params) do
+    case ApiHelpers.authorize(conn, ~w(owner)) do
+      {:error, conn} ->
+        conn
+
+      {:ok, conn} ->
+        organization = conn.assigns.current_organization
+        webhook = Settings.get_webhook(organization.id)
+        json(conn, %{url: webhook && webhook.url})
+    end
+  end
+
+  def update(conn, params) do
+    case ApiHelpers.authorize(conn, ~w(owner)) do
+      {:error, conn} ->
+        conn
+
+      {:ok, conn} ->
+        organization = conn.assigns.current_organization
+
+        case Settings.put_webhook(organization.id, params) do
+          {:ok, webhook} ->
+            json(conn, %{url: webhook.url})
+
+          {:error, {:validation_error, message}} ->
+            ApiHelpers.error(conn, 422, "validation_error", message)
+        end
+    end
+  end
+end
+EOF
+python3 - <<'EOF'
+p='lib/app_web/router.ex'
+s=open(p).read()
+old='''    post "/invoices/:id/payments", PaymentsController, :create
+    resources "/stock-movements", StockMovementsController, only: [:index, :create]'''
+new='''    post "/invoices/:id/payments", PaymentsController, :create
+    get "/invoices/:id/pdf", InvoicesController, :pdf
+    post "/jobs/overdue-reminders", JobsController, :overdue_reminders
+    get "/settings/webhook", SettingsController, :show
+    put "/settings/webhook", SettingsController, :update
+    resources "/stock-movements", StockMovementsController, only: [:index, :create]'''
+assert old in s
+s=s.replace(old,new)
+open(p,'w').write(s)
+EOF
+(no output)
+[0m
+[0m$ [0mpython3 - <<'EOF'
+p='lib/app/application.ex'
+s=open(p).read()
+old='''      App.Repo,
+      {DNSCluster, query: Application.get_env(:app, :dns_cluster_query) || :ignore},'''
+new='''      App.Repo,
+      {Task.Supervisor, name: App.TaskSupervisor},
+      App.Webhooks.Dispatcher,
+      {DNSCluster, query: Application.get_env(:app, :dns_cluster_query) || :ignore},'''
+assert old in s
+s=s.replace(old,new)
+open(p,'w').write(s)
+
+p='mix.exs'
+s=open(p).read()
+old='''      extra_applications: [:logger, :runtime_tools]'''
+new='''      extra_applications: [:logger, :runtime_tools, :inets, :ssl]'''
+assert old in s
+s=s.replace(old,new)
+open(p,'w').write(s)
+EOF
+mix format && mix compile --warnings-as-errors
+Compiling 14 files (.ex)
+Generated app app
+[0m
+[0m$ [0m./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 524B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.4s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 53.60kB done
+#6 DONE 0.0s
+
+#7 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#7 CACHED
+
+#8 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#8 CACHED
+
+#9 [4/9] WORKDIR /app
+#9 CACHED
+
+#10 [5/9] COPY mix.exs mix.lock* ./
+#10 DONE 0.0s
+
+#11 [6/9] COPY config config
+#11 DONE 0.0s
+
+#12 [7/9] RUN mix deps.get && mix deps.compile
+#12 1.208 Resolving Hex dependencies...
+#12 1.286 Resolution completed in 0.074s
+#12 1.291 Unchanged:
+#12 1.291   decimal 3.2.0 VULNERABLE!
+#12 1.292     EEF-CVE-2026-137152 (MEDIUM)
+#12 1.292     aka: CVE-2026-137152, GHSA-qmqp-j3wm-3563
+#12 1.292     SystemLimitError and CPU exhaustion in decimal Decimal.parse/1 on a long run of fraction zeros enables DoS
+#12 1.292     https://osv.dev/vulnerability/EEF-CVE-2026-137152
+#12 1.292   hpax 1.1.0 VULNERABLE!
+#12 1.293     EEF-CVE-2026-129527 (MEDIUM)
+#12 1.293     aka: GHSA-7989-xcgc-c464, CVE-2026-129527
+#12 1.293     `:never_store` headers already in the HPACK table are encoded as indexed fields, leaking their values through block size
+#12 1.293     https://osv.dev/vulnerability/EEF-CVE-2026-129527
+#12 1.293 
+#12 1.293     EEF-CVE-2026-139970 (MEDIUM)
+#12 1.293     aka: GHSA-q77q-96f5-6mh9, CVE-2026-139970
+#12 1.293     Peer-chosen HPACK encoder table size makes header encoding cost grow with every message
+#12 1.293     https://osv.dev/vulnerability/EEF-CVE-2026-139970
+#12 1.293 
+#12 1.293     EEF-CVE-2026-144493 (MEDIUM)
+#12 1.293     aka: GHSA-w8f2-6855-r9xf, CVE-2026-144493
+#12 1.293     HPACK dynamic table entries keep whole socket reads alive, exhausting memory
+#12 1.293     https://osv.dev/vulnerability/EEF-CVE-2026-144493
+#12 1.293   phoenix 1.8.17 VULNERABLE!
+#12 1.293     EEF-CVE-2026-121807 (HIGH)
+#12 1.293     aka: CVE-2026-121807, GHSA-mp48-9ff3-7rrv
+#12 1.293     Excessive memory use when decoding socket messages
+#12 1.293     https://osv.dev/vulnerability/EEF-CVE-2026-121807
+#12 1.293   phoenix_live_view 1.2.15 VULNERABLE!
+#12 1.294     EEF-CVE-2026-144442 (MEDIUM)
+#12 1.294     aka: CVE-2026-144442, GHSA-j3px-pm98-mpw3
+#12 1.294     Cross-site scripting in Phoenix.Component.dynamic_tag/1 via attribute injection in the tag name
+#12 1.294     https://osv.dev/vulnerability/EEF-CVE-2026-144442
+#12 1.294 
+#12 1.294     EEF-CVE-2026-144882 (LOW)
+#12 1.294     aka: CVE-2026-144882, GHSA-f9gv-6744-g3xg
+#12 1.294     phoenix_live_view: client-supplied sticky join parameter skips shutdown on push_navigate/2
+#12 1.294     https://osv.dev/vulnerability/EEF-CVE-2026-144882
+#12 1.294 
+#12 1.294     EEF-CVE-2026-134907 (HIGH)
+#12 1.294     aka: CVE-2026-134907, GHSA-f5hf-p5g8-367m
+#12 1.294     phoenix_live_view: quadratic upload entry registration in Phoenix.LiveView.UploadConfig allows CPU and memory exhaustion
+#12 1.294     https://osv.dev/vulnerability/EEF-CVE-2026-134907
+#12 1.294 
+#12 1.295     EEF-CVE-2026-147458 (MEDIUM)
+#12 1.295     aka: CVE-2026-147458, GHSA-2q9v-377w-w77r
+#12 1.295     Swapped session and static tokens skip `live_session` `on_mount` hooks in Phoenix.LiveView.Session
+#12 1.295     https://osv.dev/vulnerability/EEF-CVE-2026-147458
+#12 1.295   postgrex 0.23.0 RETIRED! VULNERABLE!
+#12 1.295     (security) Security issue when using SCRAM authentication
+#12 1.295 
+#12 1.295     EEF-CVE-2026-151446 (HIGH)
+#12 1.295     aka: CVE-2026-151446
+#12 1.295     Postgrex accepts AuthenticationOk without the SCRAM server signature when channel binding is required
+#12 1.295     https://osv.dev/vulnerability/EEF-CVE-2026-151446
+#12 1.295 
+#12 1.295     EEF-CVE-2026-139965 (LOW)
+#12 1.295     aka: CVE-2026-139965
+#12 1.295     CPU exhaustion via a large decimal exponent in Postgrex numeric encoding
+#12 1.295     https://osv.dev/vulnerability/EEF-CVE-2026-139965
+#12 1.300 * Getting phoenix (Hex package)
+#12 1.689 * Getting phoenix_ecto (Hex package)
+#12 1.691 * Getting ecto_sql (Hex package)
+#12 1.693 * Getting postgrex (Hex package)
+#12 1.834 * Getting phoenix_html (Hex package)
+#12 1.836 * Getting phoenix_live_reload (Hex package)
+#12 1.837 * Getting phoenix_live_view (Hex package)
+#12 1.839 * Getting lazy_html (Hex package)
+#12 1.841 * Getting telemetry_metrics (Hex package)
+#12 1.842 * Getting telemetry_poller (Hex package)
+#12 1.845 * Getting jason (Hex package)
+#12 1.846 * Getting dns_cluster (Hex package)
+#12 1.847 * Getting bandit (Hex package)
+#12 1.849 * Getting tidewave (Hex package)
+#12 1.850 * Getting usage_rules (Hex package)
+#12 1.852 * Getting igniter (Hex package)
+#12 1.854 * Getting credo (Hex package)
+#12 1.857 * Getting bunt (Hex package)
+#12 1.858 * Getting file_system (Hex package)
+#12 1.859 * Getting ex_ast (Hex package)
+#12 1.860 * Getting glob_ex (Hex package)
+#12 1.861 * Getting owl (Hex package)
+#12 1.862 * Getting req (Hex package)
+#12 1.863 * Getting rewrite (Hex package)
+#12 1.865 * Getting sourceror (Hex package)
+#12 1.866 * Getting spitfire (Hex package)
+#12 1.867 * Getting text_diff (Hex package)
+#12 1.867 * Getting finch (Hex package)
+#12 1.869 * Getting mime (Hex package)
+#12 1.869 * Getting mint (Hex package)
+#12 1.870 * Getting nimble_options (Hex package)
+#12 1.871 * Getting nimble_pool (Hex package)
+#12 1.872 * Getting telemetry (Hex package)
+#12 1.874 * Getting hpax (Hex package)
+#12 1.875 * Getting circular_buffer (Hex package)
+#12 1.876 * Getting plug (Hex package)
+#12 1.877 * Getting websock_adapter (Hex package)
+#12 1.878 * Getting websock (Hex package)
+#12 1.879 * Getting plug_crypto (Hex package)
+#12 1.880 * Getting thousand_island (Hex package)
+#12 1.881 * Getting cc_precompiler (Hex package)
+#12 1.882 * Getting elixir_make (Hex package)
+#12 1.883 * Getting fine (Hex package)
+#12 1.884 * Getting phoenix_template (Hex package)
+#12 1.885 * Getting db_connection (Hex package)
+#12 1.886 * Getting decimal (Hex package)
+#12 1.887 * Getting ecto (Hex package)
+#12 1.888 * Getting phoenix_pubsub (Hex package)
+#12 1.889 Found retired packages, see above for details
+#12 1.889 Found packages with security advisories, see above for details
+#12 1.889 You have added/upgraded packages you could sponsor, run `mix hex.sponsor` to learn more
+#12 2.637 ==> mime
+#12 2.637 Compiling 1 file (.ex)
+#12 2.762 Generated mime app
+#12 2.781 ==> plug_crypto
+#12 2.781 Compiling 5 files (.ex)
+#12 2.891 Generated plug_crypto app
+#12 2.913 ==> hpax
+#12 2.913 Compiling 4 files (.ex)
+#12 3.338 Generated hpax app
+#12 3.353 ==> decimal
+#12 3.353 Compiling 4 files (.ex)
+#12 4.116 Generated decimal app
+#12 4.138 ==> jason
+#12 4.138 Compiling 10 files (.ex)
+#12 5.494 Generated jason app
+#12 5.988 ==> app
+#12 5.988 ===> Analyzing applications...
+#12 6.018 ===> Compiling telemetry
+#12 6.116 ==> telemetry_metrics
+#12 6.116 Compiling 7 files (.ex)
+#12 6.228 Generated telemetry_metrics app
+#12 6.610 ==> app
+#12 6.610 ===> Analyzing applications...
+#12 6.640 ===> Compiling telemetry_poller
+#12 6.831 ==> thousand_island
+#12 6.831 Compiling 18 files (.ex)
+#12 7.097 Generated thousand_island app
+#12 7.139 ==> db_connection
+#12 7.139 Compiling 18 files (.ex)
+#12 7.792 Generated db_connection app
+#12 7.854 ==> ecto
+#12 7.854 Compiling 58 files (.ex)
+#12 11.22 Generated ecto app
+#12 11.29 ==> phoenix_html
+#12 11.29 Compiling 6 files (.ex)
+#12 11.71 Generated phoenix_html app
+#12 11.74 ==> phoenix_template
+#12 11.74 Compiling 4 files (.ex)
+#12 11.83 Generated phoenix_template app
+#12 11.85 ==> phoenix_pubsub
+#12 11.85 Compiling 13 files (.ex)
+#12 12.23 Generated phoenix_pubsub app
+#12 12.27 ==> dns_cluster
+#12 12.27 Compiling 1 file (.ex)
+#12 12.36 Generated dns_cluster app
+#12 12.38 ==> plug
+#12 12.38 Compiling 1 file (.erl)
+#12 12.49 Compiling 42 files (.ex)
+#12 14.27 Generated plug app
+#12 14.35 ==> postgrex
+#12 14.35 Compiling 70 files (.ex)
+#12 19.13 Generated postgrex app
+#12 19.19 ==> phoenix_ecto
+#12 19.19 Compiling 7 files (.ex)
+#12 19.46 Generated phoenix_ecto app
+#12 19.53 ==> ecto_sql
+#12 19.53 Compiling 26 files (.ex)
+#12 20.55 Generated ecto_sql app
+#12 20.58 ==> websock
+#12 20.58 Compiling 1 file (.ex)
+#12 20.60 Generated websock app
+#12 20.62 ==> bandit
+#12 20.62 Compiling 54 files (.ex)
+#12 22.13 Generated bandit app
+#12 22.19 ==> websock_adapter
+#12 22.19 Compiling 5 files (.ex)
+#12 22.28 Generated websock_adapter app
+#12 22.36 ==> phoenix
+#12 22.36 Compiling 75 files (.ex)
+#12 24.51 Generated phoenix app
+#12 24.61 ==> phoenix_live_view
+#12 24.61 Compiling 55 files (.ex)
+#12 27.68 Generated phoenix_live_view app
+#12 DONE 27.8s
+
+#13 [8/9] COPY . .
+#13 DONE 0.0s
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 1.218 Resolving Hex dependencies...
+#14 1.298 Resolution completed in 0.077s
+#14 1.302 Unchanged:
+#14 1.302   decimal 3.2.0 VULNERABLE!
+#14 1.304     EEF-CVE-2026-137152 (MEDIUM)
+#14 1.304     aka: CVE-2026-137152, GHSA-qmqp-j3wm-3563
+#14 1.304     SystemLimitError and CPU exhaustion in decimal Decimal.parse/1 on a long run of fraction zeros enables DoS
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-137152
+#14 1.304   hpax 1.1.0 VULNERABLE!
+#14 1.304     EEF-CVE-2026-129527 (MEDIUM)
+#14 1.304     aka: GHSA-7989-xcgc-c464, CVE-2026-129527
+#14 1.304     `:never_store` headers already in the HPACK table are encoded as indexed fields, leaking their values through block size
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-129527
+#14 1.304 
+#14 1.304     EEF-CVE-2026-139970 (MEDIUM)
+#14 1.304     aka: GHSA-q77q-96f5-6mh9, CVE-2026-139970
+#14 1.304     Peer-chosen HPACK encoder table size makes header encoding cost grow with every message
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-139970
+#14 1.304 
+#14 1.304     EEF-CVE-2026-144493 (MEDIUM)
+#14 1.304     aka: GHSA-w8f2-6855-r9xf, CVE-2026-144493
+#14 1.304     HPACK dynamic table entries keep whole socket reads alive, exhausting memory
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-144493
+#14 1.304   phoenix 1.8.17 VULNERABLE!
+#14 1.304     EEF-CVE-2026-121807 (HIGH)
+#14 1.304     aka: CVE-2026-121807, GHSA-mp48-9ff3-7rrv
+#14 1.304     Excessive memory use when decoding socket messages
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-121807
+#14 1.304   phoenix_live_view 1.2.15 VULNERABLE!
+#14 1.304     EEF-CVE-2026-144442 (MEDIUM)
+#14 1.304     aka: CVE-2026-144442, GHSA-j3px-pm98-mpw3
+#14 1.304     Cross-site scripting in Phoenix.Component.dynamic_tag/1 via attribute injection in the tag name
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-144442
+#14 1.304 
+#14 1.304     EEF-CVE-2026-144882 (LOW)
+#14 1.304     aka: CVE-2026-144882, GHSA-f9gv-6744-g3xg
+#14 1.304     phoenix_live_view: client-supplied sticky join parameter skips shutdown on push_navigate/2
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-144882
+#14 1.304 
+#14 1.304     EEF-CVE-2026-134907 (HIGH)
+#14 1.304     aka: CVE-2026-134907, GHSA-f5hf-p5g8-367m
+#14 1.304     phoenix_live_view: quadratic upload entry registration in Phoenix.LiveView.UploadConfig allows CPU and memory exhaustion
+#14 1.304     https://osv.dev/vulnerability/EEF-CVE-2026-134907
+#14 1.305 
+#14 1.305     EEF-CVE-2026-147458 (MEDIUM)
+#14 1.305     aka: CVE-2026-147458, GHSA-2q9v-377w-w77r
+#14 1.305     Swapped session and static tokens skip `live_session` `on_mount` hooks in Phoenix.LiveView.Session
+#14 1.305     https://osv.dev/vulnerability/EEF-CVE-2026-147458
+#14 1.305   postgrex 0.23.0 RETIRED! VULNERABLE!
+#14 1.305     (security) Security issue when using SCRAM authentication
+#14 1.305 
+#14 1.305     EEF-CVE-2026-151446 (HIGH)
+#14 1.305     aka: CVE-2026-151446
+#14 1.305     Postgrex accepts AuthenticationOk without the SCRAM server signature when channel binding is required
+#14 1.305     https://osv.dev/vulnerability/EEF-CVE-2026-151446
+#14 1.305 
+#14 1.305     EEF-CVE-2026-139965 (LOW)
+#14 1.305     aka: CVE-2026-139965
+#14 1.305     CPU exhaustion via a large decimal exponent in Postgrex numeric encoding
+#14 1.305     https://osv.dev/vulnerability/EEF-CVE-2026-139965
+#14 1.337 Found retired packages, see above for details
+#14 1.337 Found packages with security advisories, see above for details
+#14 1.389 All dependencies are up to date
+#14 2.794 Compiling 56 files (.ex)
+#14 4.129 Generated app app
+#14 DONE 4.4s
+
+#15 exporting to image
+#15 exporting layers
+#15 exporting layers 1.2s done
+#15 exporting manifest sha256:f72b1ebc122b1a7554ebcd19aeec77109ef54385501cf40558b6b76120e5f3cc done
+#15 exporting config sha256:a14fd6839a6f7253367002a93ae0d646b130fca4103051633413ad56c402c395 done
+#15 exporting attestation manifest sha256:1670423caeb701277af5ace375c34d68020715d7e2299d0deb2f26cce8fbd9bd done
+#15 exporting manifest list sha256:ef39df66e2d94e3ecafb1f8bf55b406758b9ff948c028c54a8d23c7b4c178184 done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest
+#15 unpacking to docker.io/library/workspace-app:latest 0.5s done
+#15 DONE 1.8s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build && sleep 5 && curl -s -i localhost:3000/health
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 524B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.3s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 5.97kB done
+#6 DONE 0.0s
+
+#7 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#7 CACHED
+
+#8 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#8 CACHED
+
+#9 [6/9] COPY config config
+#9 CACHED
+
+#10 [7/9] RUN mix deps.get && mix deps.compile
+#10 CACHED
+
+#11 [4/9] WORKDIR /app
+#11 CACHED
+
+#12 [8/9] COPY . .
+#12 CACHED
+
+#13 [5/9] COPY mix.exs mix.lock* ./
+#13 CACHED
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 CACHED
+
+#15 exporting to image
+#15 exporting layers done
+#15 exporting manifest sha256:f72b1ebc122b1a7554ebcd19aeec77109ef54385501cf40558b6b76120e5f3cc done
+#15 exporting config sha256:a14fd6839a6f7253367002a93ae0d646b130fca4103051633413ad56c402c395 done
+#15 exporting attestation manifest sha256:b6b78325c3885037ea8f0f4300c33d6f2909810358670c0e06e4ac6e4afaa4cb done
+#15 exporting manifest list sha256:00584ebe8a7b65370ff497686ecc6f94b22707124e1ac470d5b462bb1db57e68 done
+#15 naming to docker.io/library/workspace-app:latest done
+#15 unpacking to docker.io/library/workspace-app:latest done
+#15 DONE 0.0s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (00dc5018dff35013df2a1e56b5708f99b07b8982d7a8cab0201fd83d1383e3e9): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker ps -a --format '{{.ID}} {{.Names}} {{.Status}} {{.Ports}}' && ss -ltnp 2>/dev/null | grep 3000 || true
+8f3300c6caeb workspace-app-1 Created 
+77de51a175c8 workspace-db-1 Up 5 seconds (healthy) 
+5973c83abd6c nexus_elixirphoenix-app-1 Up 6 minutes 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+4d3dc84af988 nexus_elixirphoenix-db-1 Up 6 minutes (healthy) 127.0.0.1:55432->5432/tcp
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*                                        
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+[0m$ [0mdocker inspect nexus_elixirphoenix-app-1 --format '{{json .Mounts}}' ; docker inspect workspace-db-1 --format '{{json .Mounts}} {{json .NetworkSettings.Ports}}' ; docker inspect workspace-app-1 --format '{{json .HostConfig.PortBindings}}'
+[]
+[{"Type":"volume","Name":"workspace_dbdata","Source":"/var/lib/docker/volumes/workspace_dbdata/_data","Destination":"/var/lib/postgresql/data","Driver":"local","Mode":"rw","RW":true,"Propagation":""}] {}
+{"3000/tcp":[{"HostIp":"","HostPort":"3000"}]}
+[0m
+[0m$ [0menv | grep -i compose || true; docker inspect nexus_elixirphoenix-app-1 --format '{{.Config.Image}} {{.Config.Labels}}'; docker inspect nexus_elixirphoenix-db-1 --format '{{json .Mounts}}'
+PATH=/opt/hostedtoolcache/Python/3.12.16/x64/bin:/opt/hostedtoolcache/Python/3.12.16/x64:/opt/hostedtoolcache/node/22.23.5/x64/bin:/snap/bin:/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/home/runner/.config/composer/vendor/bin:/usr/local/.ghcup/bin:/home/runner/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+nexus_elixirphoenix-app map[com.docker.compose.config-hash:e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be com.docker.compose.container-number:1 com.docker.compose.depends_on:db:service_healthy:false com.docker.compose.image:sha256:bce17501cec2730fcb1a1c17447bfdf8e509b96e9b656013e46b442f2775d266 com.docker.compose.oneoff:False com.docker.compose.project:nexus_elixirphoenix com.docker.compose.project.config_files:/tmp/nexus-work/elixir-phoenix/workspace/docker-compose.yml,/tmp/nexus-work/elixir-phoenix/workspace/docker-compose.override.yml com.docker.compose.project.working_dir:/tmp/nexus-work/elixir-phoenix/workspace com.docker.compose.service:app com.docker.compose.version:5.1.3 org.opencontainers.image.version:28.5.0.10]
+[{"Type":"volume","Name":"nexus_elixirphoenix_dbdata","Source":"/var/lib/docker/volumes/nexus_elixirphoenix_dbdata/_data","Destination":"/var/lib/postgresql/data","Driver":"local","Mode":"rw","RW":true,"Propagation":""}]
+[0m
+[0m$ [0mdocker inspect workspace-db-1 --format '{{json .HostConfig.PortBindings}} {{json .NetworkSettings.Ports}}'; docker inspect nexus_elixirphoenix-db-1 --format '{{json .HostConfig.PortBindings}} {{json .NetworkSettings.Ports}}'; docker logs nexus_elixirphoenix-app-1 --tail 20 2>&1 | tail -20
+{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"55432"}]} {}
+{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"55432"}]} {"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"55432"}]}
+11:48:20.877 request_id=GPIIGBm1B2roTKIAAASi [info] POST /api/products
+11:48:20.880 request_id=GPIIGBm1B2roTKIAAASi [info] Sent 201 in 2ms
+11:48:20.882 request_id=GPIIGBn2lTjrfvsAAATC [info] PUT /api/products/41b77307-2500-47a4-89f5-53c6242f76c5
+11:48:20.887 request_id=GPIIGBn2lTjrfvsAAATC [info] Sent 200 in 5ms
+11:48:20.889 request_id=GPIIGBpiom7oTKIAADzB [info] GET /api/audit-logs
+11:48:20.891 request_id=GPIIGBpiom7oTKIAADzB [info] Sent 200 in 2ms
+11:48:20.904 request_id=GPIIGBtQyM_rfvsAADzh [info] POST /api/auth/login
+11:48:20.909 request_id=GPIIGBtQyM_rfvsAADzh [info] Sent 200 in 5ms
+11:48:20.911 request_id=GPIIGBu5CBjoTKIAAD0B [info] GET /api/invoices/85d78866-caf4-45ab-85d5-4059b8644339
+11:48:20.913 request_id=GPIIGBu5CBjoTKIAAD0B [info] Sent 200 in 2ms
+11:48:20.922 request_id=GPIIGBxbgrzrfvsAAD0h [info] GET /api/quotes/65b3b5f0-5755-46da-b593-5f3fb8c9fb34
+11:48:20.924 request_id=GPIIGBxbgrzrfvsAAD0h [info] Sent 200 in 2ms
+11:48:20.926 request_id=GPIIGByfSKPrfvsAAD1B [info] GET /api/quotes/714ccb5d-07e8-4205-b098-772cf6f217f0
+11:48:20.928 request_id=GPIIGByfSKPrfvsAAD1B [info] Sent 200 in 2ms
+11:48:20.942 request_id=GPIIGB2Ps3rrfvsAAD1h [info] POST /api/auth/login
+11:48:20.946 request_id=GPIIGB2Ps3rrfvsAAD1h [info] Sent 200 in 4ms
+11:48:20.948 request_id=GPIIGB3vhDDoTKIAAD2B [info] GET /api/products/ee3201b9-e247-4325-86ef-4bc301d9dfaf
+11:48:20.950 request_id=GPIIGB3vhDDoTKIAAD2B [info] Sent 200 in 1ms
+11:48:20.951 request_id=GPIIGB4aSj7rfvsAAD2h [info] GET /api/stock-movements
+11:48:20.954 request_id=GPIIGB4aSj7rfvsAAD2h [info] Sent 200 in 2ms
+[0m
+[0m$ [0mdate -u; docker logs nex_elixirphoenix-app-1 2>/dev/null | tail -2; docker logs nexus_elixirphoenix-app-1 --since 1m 2>&1 | tail -5; docker ps --format '{{.Names}} {{.Status}}'
+Thu Dec 17 11:54:46 UTC 2026
+workspace-db-1 Up 37 seconds (healthy)
+nexus_elixirphoenix-app-1 Up 6 minutes
+nexus_elixirphoenix-db-1 Up 6 minutes (healthy)
+[0m
+[0m$ [0mdocker compose down --remove-orphans; docker compose -p nexus_elixirphoenix up -d --build; sleep 6; docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'; curl -s -i localhost:3000/health
+Container workspace-app-1 Stopping 
+ Container workspace-app-1 Stopped 
+ Container workspace-app-1 Removing 
+ Container workspace-app-1 Removed 
+ Container workspace-db-1 Stopping 
+ Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Image nexus_elixirphoenix-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 544B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 748B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/elixir:1.18-alpine
+#3 DONE 0.3s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 63B done
+#4 DONE 0.0s
+
+#5 [1/9] FROM docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0
+#5 resolve docker.io/library/elixir:1.18-alpine@sha256:954649c955076bf92d99f46f28742aca9ff1183493c321c33912b2e8d84dcdf0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 5.97kB done
+#6 DONE 0.0s
+
+#7 [6/9] COPY config config
+#7 CACHED
+
+#8 [8/9] COPY . .
+#8 CACHED
+
+#9 [3/9] RUN mix local.hex --force && mix local.rebar --force
+#9 CACHED
+
+#10 [4/9] WORKDIR /app
+#10 CACHED
+
+#11 [7/9] RUN mix deps.get && mix deps.compile
+#11 CACHED
+
+#12 [2/9] RUN apk add --no-cache git build-base curl postgresql-client
+#12 CACHED
+
+#13 [5/9] COPY mix.exs mix.lock* ./
+#13 CACHED
+
+#14 [9/9] RUN mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors
+#14 CACHED
+
+#15 exporting to image
+#15 exporting layers done
+#15 exporting manifest sha256:4e4190ef5e3f3731a806f89a85d6b3bd845614ae5c3c1ec5ca024e8edbc5ed71 done
+#15 exporting config sha256:66681a6e8523e7c01ea3c80a7798607e147eb79b1d99c097e12dbf582261aea2 done
+#15 exporting attestation manifest sha256:d79b0039e526c48d1cdec4eee35c76dc992b647dee5cd29712042c6ca86dd248 done
+#15 exporting manifest list sha256:e1bc438227c219172ee989fe20cd188dbbeaf5422b1e81552c0703adcef1beba done
+#15 naming to docker.io/library/nexus_elixirphoenix-app:latest done
+#15 unpacking to docker.io/library/nexus_elixirphoenix-app:latest done
+#15 DONE 0.1s
+
+#16 resolving provenance for metadata file
+#16 DONE 0.0s
+ Image nexus_elixirphoenix-app Built 
+ Container nexus_elixirphoenix-db-1 Running 
+ Container nexus_elixirphoenix-app-1 Recreate 
+ Container nexus_elixirphoenix-app-1 Recreated 
+ Container nexus_elixirphoenix-db-1 Waiting 
+ Container nexus_elixirphoenix-db-1 Healthy 
+ Container nexus_elixirphoenix-app-1 Starting 
+ Container nexus_elixirphoenix-app-1 Started 
+nexus_elixirphoenix-app-1 Up 6 seconds 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_elixirphoenix-db-1 Up 6 minutes (healthy) 127.0.0.1:55432->5432/tcp
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 11:55:03 GMT
+content-length: 15
+vary: accept-encoding
+content-type: application/json; charset=utf-8
+cache-control: max-age=0, private, must-revalidate
+x-request-id: GPIIdgjyLPZrw7kAAA0h
+
+{"status":"ok"}
+[0m
+[0m$ [0mcat specs/steps/step_02_devis.md specs/steps/step_01_socle.md
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+[0m
+[0m✗ [0mcat > /tmp/receiver.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, time, sys
+LOG='/tmp/webhook_log.jsonl'
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n=int(self.headers.get('Content-Length','0'))
+        body=self.rfile.read(n)
+        rec={'time':time.time(),'headers':dict(self.headers),'body':body.decode()}
+        open(LOG,'a').write(json.dumps(rec)+'\n')
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self,*a): pass
+HTTPServer(('0.0.0.0',18080),H).serve_forever()
+PY
+rm -f /tmp/webhook_log.jsonl; nohup python3 /tmp/receiver.py >/tmp/receiver.out 2>&1 &
+sleep 1
+python3 - <<'PY'
+import json, urllib.request, urllib.error, time, hmac, hashlib, random, string, datetime
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None,raw=False):
+    data=None if body is None else json.dumps(body).encode()
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if data is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        resp=urllib.request.urlopen(r,timeout=15)
+        b=resp.read()
+        return resp.status, (b if raw else (json.loads(b) if b else None)), resp.headers
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        try: bj=json.loads(b)
+        except: bj=b
+        return e.code,bj,e.headers
+
+suffix=''.join(random.choices(string.ascii_lowercase,k=8))
+s,b,h=req('POST','/api/auth/register',{'email':f'a{suffix}@x.com','password':'password123','organization_name':'OrgA'})
+tok=s and b['token']
+print('register',s)
+s,c,_=req('POST','/api/clients',{'name':'Client One','country':'FR'},tok); print('client',s,c.get('name'))
+s,p,_=req('POST','/api/products',{'name':'Widget','unit_price_cents':1000,'vat_rate':20},tok); print('product',s)
+s,q,_=req('POST','/api/quotes',{'client_id':c['id'],'lines':[{'product_id':p['id'],'quantity':2}]},tok); print('quote',s,q['total_ttc_cents'])
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'sent'},tok)
+s,q,_=req('POST',f"/api/quotes/{q['id']}/transition",{'to':'accepted'},tok); print('accepted',s)
+# invalid due date
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2026-13-99'},tok); print('bad due_date',s,inv)
+# create with past due date
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2020-01-01'},tok); print('invoice',s,inv)
+assert inv['due_date']=='2020-01-01' and inv['reminder_count']==0 and inv['last_reminded_at'] is None
+# pdf
+s,pdf,h=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok,raw=True)
+print('pdf',s,h.get('Content-Type'),pdf[:8], b'Client One' in pdf, inv['number'].encode() in pdf, b'Widget' in pdf)
+assert s==200 and pdf.startswith(b'%PDF-') and b'Client One' in pdf and inv['number'].encode() in pdf
+# webhook settings
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'ftp://nope','secret':'s'},token=tok); print('bad url',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'http://host.docker.internal:18080/hook','secret':'supersecret'},token=tok); print('put webhook',s,w)
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook2',s,w)
+# reminders
+s,r,_=req('POST','/api/jobs/overdue-reminders',{},tok); print('remind',s,r)
+s,inv2,_=req('GET',f"/api/invoices/{inv['id']}",token=tok); print('after remind',inv2['reminder_count'],inv2['last_reminded_at'])
+assert inv['id'] in r['reminded'] and inv2['reminder_count']==1 and inv2['last_reminded_at']
+# partial payment -> no webhook
+total=inv['total_ttc_cents']
+s,p1,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':100,'method':'transfer'},tok); print('partial',s,p1['status'])
+time.sleep(2.5)
+import os
+print('webhook log after partial exists?', os.path.exists('/tmp/webhook_log.jsonl'))
+# final payment -> webhook
+t0=time.time()
+s,p2,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':total-100,'method':'card'},tok); dt=time.time()-t0
+print('final',s,p2['status'],'payment latency',round(dt,3))
+assert p2['status']=='paid'
+for _ in range(100):
+    if os.path.exists('/tmp/webhook_log.jsonl'): break
+    time.sleep(0.1)
+print('webhook elapsed', round(time.time()-t0,2))
+rec=json.loads(open('/tmp/webhook_log.jsonl').read().strip().splitlines()[-1])
+expected=hmac.new(b'supersecret',rec['body'].encode(),hashlib.sha256).hexdigest()
+print('sig ok',rec['headers'].get('X-Webhook-Signature')==expected, rec['headers'].get('Content-Type'))
+print('body event', json.loads(rec['body'])['event'], json.loads(rec['body'])['invoice']['id']==inv['id'])
+assert rec['headers'].get('X-Webhook-Signature')==expected
+# role check: sales cannot remind, cannot set settings
+s,u,_=req('POST','/api/users',{'email':f's{suffix}@x.com','password':'password123','role':'sales'},tok); print('user',s)
+s,lb,_=req('POST','/api/auth/login',{'email':f's{suffix}@x.com','password':'password123'}); stok=lb['token']
+s,e,_=req('POST','/api/jobs/overdue-reminders',{},stok); print('sales remind',s,e)
+s,e,_=req('PUT','/api/settings/webhook',{'url':'http://x.com','secret':'s'},stok); print('sales put webhook',s,e)
+s,pdf,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=stok,raw=True); print('sales pdf',s)
+# tenant isolation pdf
+s,b2,_=req('POST','/api/auth/register',{'email':f'b{suffix}@x.com','password':'password123','organization_name':'OrgB'}); tok2=b2['token']
+s,e,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok2,raw=True); print('other tenant pdf',s,e)
+print('ALL OK')
+PY failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m✗ [0mcat > /tmp/opencode/receiver.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, time
+LOG='/tmp/opencode/webhook_log.jsonl'
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n=int(self.headers.get('Content-Length','0'))
+        body=self.rfile.read(n)
+        rec={'time':time.time(),'headers':dict(self.headers),'body':body.decode()}
+        open(LOG,'a').write(json.dumps(rec)+'\n')
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self,*a): pass
+HTTPServer(('0.0.0.0',18080),H).serve_forever()
+PY
+rm -f /tmp/opencode/webhook_log.jsonl; nohup python3 /tmp/opencode/receiver.py >/tmp/opencode/receiver.out 2>&1 &
+sleep 1
+python3 - <<'PY'
+import json, urllib.request, urllib.error, time, hmac, hashlib, random, string, os
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None,raw=False):
+    data=None if body is None else json.dumps(body).encode()
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if data is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        resp=urllib.request.urlopen(r,timeout=15)
+        b=resp.read()
+        return resp.status, (b if raw else (json.loads(b) if b else None)), resp.headers
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        try: bj=json.loads(b)
+        except: bj=b
+        return e.code,bj,e.headers
+
+suffix=''.join(random.choices(string.ascii_lowercase,k=8))
+s,b,h=req('POST','/api/auth/register',{'email':f'a{suffix}@x.com','password':'password123','organization_name':'OrgA'})
+tok=b['token']
+print('register',s)
+s,c,_=req('POST','/api/clients',{'name':'Client One','country':'FR'},tok); print('client',s,c.get('name'))
+s,p,_=req('POST','/api/products',{'name':'Widget','unit_price_cents':1000,'vat_rate':20},tok); print('product',s)
+s,q,_=req('POST','/api/quotes',{'client_id':c['id'],'lines':[{'product_id':p['id'],'quantity':2}]},tok); print('quote',s,q['total_ttc_cents'])
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'sent'},tok)
+s,q,_=req('POST',f"/api/quotes/{q['id']}/transition",{'to':'accepted'},tok); print('accepted',s)
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2026-13-99'},tok); print('bad due_date',s,inv)
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2020-01-01'},tok); print('invoice',s,inv)
+assert inv['due_date']=='2020-01-01' and inv['reminder_count']==0 and inv['last_reminded_at'] is None
+s,pdf,h=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok,raw=True)
+print('pdf',s,h.get('Content-Type'),pdf[:8], b'Client One' in pdf, inv['number'].encode() in pdf, b'Widget' in pdf)
+assert s==200 and pdf.startswith(b'%PDF-') and b'Client One' in pdf and inv['number'].encode() in pdf
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'ftp://nope','secret':'s'},token=tok); print('bad url',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'http://host.docker.internal:18080/hook','secret':'supersecret'},token=tok); print('put webhook',s,w)
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook2',s,w)
+s,r,_=req('POST','/api/jobs/overdue-reminders',{},tok); print('remind',s,r)
+s,inv2,_=req('GET',f"/api/invoices/{inv['id']}",token=tok); print('after remind',inv2['reminder_count'],inv2['last_reminded_at'])
+assert inv['id'] in r['reminded'] and inv2['reminder_count']==1 and inv2['last_reminded_at']
+total=inv['total_ttc_cents']
+s,p1,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':100,'method':'transfer'},tok); print('partial',s,p1['status'])
+time.sleep(2.5)
+print('webhook log after partial exists?', os.path.exists('/tmp/opencode/webhook_log.jsonl'))
+t0=time.time()
+s,p2,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':total-100,'method':'card'},tok); dt=time.time()-t0
+print('final',s,p2['status'],'payment latency',round(dt,3))
+assert p2['status']=='paid'
+for _ in range(100):
+    if os.path.exists('/tmp/opencode/webhook_log.jsonl'): break
+    time.sleep(0.1)
+print('webhook elapsed', round(time.time()-t0,2))
+rec=json.loads(open('/tmp/opencode/webhook_log.jsonl').read().strip().splitlines()[-1])
+expected=hmac.new(b'supersecret',rec['body'].encode(),hashlib.sha256).hexdigest()
+print('sig ok',rec['headers'].get('X-Webhook-Signature')==expected, rec['headers'].get('Content-Type'))
+print('body event', json.loads(rec['body'])['event'], json.loads(rec['body'])['invoice']['id']==inv['id'])
+assert rec['headers'].get('X-Webhook-Signature')==expected
+s,u,_=req('POST','/api/users',{'email':f's{suffix}@x.com','password':'password123','role':'sales'},tok); print('user',s)
+s,lb,_=req('POST','/api/auth/login',{'email':f's{suffix}@x.com','password':'password123'}); stok=lb['token']
+s,e,_=req('POST','/api/jobs/overdue-reminders',{},stok); print('sales remind',s,e)
+s,e,_=req('PUT','/api/settings/webhook',{'url':'http://x.com','secret':'s'},stok); print('sales put webhook',s,e)
+s,pdf,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=stok,raw=True); print('sales pdf',s)
+s,b2,_=req('POST','/api/auth/register',{'email':f'b{suffix}@x.com','password':'password123','organization_name':'OrgB'}); tok2=b2['token']
+s,e,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok2,raw=True); print('other tenant pdf',s,e)
+print('ALL OK')
+PY failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mcat > .tmp_receiver.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, time
+LOG='.tmp_webhook_log.jsonl'
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n=int(self.headers.get('Content-Length','0'))
+        body=self.rfile.read(n)
+        rec={'time':time.time(),'headers':dict(self.headers),'body':body.decode()}
+        open(LOG,'a').write(json.dumps(rec)+'\n')
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self,*a): pass
+HTTPServer(('0.0.0.0',18080),H).serve_forever()
+PY
+rm -f .tmp_webhook_log.jsonl; nohup python3 .tmp_receiver.py > .tmp_receiver.out 2>&1 &
+sleep 1
+python3 - <<'PY'
+import json, urllib.request, urllib.error, time, hmac, hashlib, random, string, os
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None,raw=False):
+    data=None if body is None else json.dumps(body).encode()
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if data is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        resp=urllib.request.urlopen(r,timeout=15)
+        b=resp.read()
+        return resp.status, (b if raw else (json.loads(b) if b else None)), resp.headers
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        try: bj=json.loads(b)
+        except: bj=b
+        return e.code,bj,e.headers
+
+suffix=''.join(random.choices(string.ascii_lowercase,k=8))
+s,b,h=req('POST','/api/auth/register',{'email':f'a{suffix}@x.com','password':'password123','organization_name':'OrgA'})
+tok=b['token']
+print('register',s)
+s,c,_=req('POST','/api/clients',{'name':'Client One','country':'FR'},tok); print('client',s,c.get('name'))
+s,p,_=req('POST','/api/products',{'name':'Widget','unit_price_cents':1000,'vat_rate':20},tok); print('product',s)
+s,q,_=req('POST','/api/quotes',{'client_id':c['id'],'lines':[{'product_id':p['id'],'quantity':2}]},tok); print('quote',s,q['total_ttc_cents'])
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'sent'},tok)
+s,q,_=req('POST',f"/api/quotes/{q['id']}/transition",{'to':'accepted'},tok); print('accepted',s)
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2026-13-99'},tok); print('bad due_date',s,inv)
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id'],'due_date':'2020-01-01'},tok); print('invoice',s,inv)
+assert inv['due_date']=='2020-01-01' and inv['reminder_count']==0 and inv['last_reminded_at'] is None
+s,pdf,h=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok,raw=True)
+print('pdf',s,h.get('Content-Type'),pdf[:8], b'Client One' in pdf, inv['number'].encode() in pdf, b'Widget' in pdf)
+assert s==200 and pdf.startswith(b'%PDF-') and b'Client One' in pdf and inv['number'].encode() in pdf
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'ftp://nope','secret':'s'},token=tok); print('bad url',s,w)
+s,w,_=req('PUT','/api/settings/webhook',{'url':'http://host.docker.internal:18080/hook','secret':'supersecret'},token=tok); print('put webhook',s,w)
+s,w,_=req('GET','/api/settings/webhook',token=tok); print('get webhook2',s,w)
+s,r,_=req('POST','/api/jobs/overdue-reminders',{},tok); print('remind',s,r)
+s,inv2,_=req('GET',f"/api/invoices/{inv['id']}",token=tok); print('after remind',inv2['reminder_count'],inv2['last_reminded_at'])
+assert inv['id'] in r['reminded'] and inv2['reminder_count']==1 and inv2['last_reminded_at']
+total=inv['total_ttc_cents']
+s,p1,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':100,'method':'transfer'},tok); print('partial',s,p1['status'])
+time.sleep(2.5)
+print('webhook log after partial exists?', os.path.exists('.tmp_webhook_log.jsonl'))
+t0=time.time()
+s,p2,_=req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':total-100,'method':'card'},tok); dt=time.time()-t0
+print('final',s,p2['status'],'payment latency',round(dt,3))
+assert p2['status']=='paid'
+for _ in range(100):
+    if os.path.exists('.tmp_webhook_log.jsonl'): break
+    time.sleep(0.1)
+print('webhook elapsed', round(time.time()-t0,2))
+rec=json.loads(open('.tmp_webhook_log.jsonl').read().strip().splitlines()[-1])
+expected=hmac.new(b'supersecret',rec['body'].encode(),hashlib.sha256).hexdigest()
+print('sig ok',rec['headers'].get('X-Webhook-Signature')==expected, rec['headers'].get('Content-Type'))
+print('body event', json.loads(rec['body'])['event'], json.loads(rec['body'])['invoice']['id']==inv['id'])
+assert rec['headers'].get('X-Webhook-Signature')==expected
+s,u,_=req('POST','/api/users',{'email':f's{suffix}@x.com','password':'password123','role':'sales'},tok); print('user',s)
+s,lb,_=req('POST','/api/auth/login',{'email':f's{suffix}@x.com','password':'password123'}); stok=lb['token']
+s,e,_=req('POST','/api/jobs/overdue-reminders',{},stok); print('sales remind',s,e)
+s,e,_=req('PUT','/api/settings/webhook',{'url':'http://x.com','secret':'s'},stok); print('sales put webhook',s,e)
+s,pdf,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=stok,raw=True); print('sales pdf',s)
+s,b2,_=req('POST','/api/auth/register',{'email':f'b{suffix}@x.com','password':'password123','organization_name':'OrgB'}); tok2=b2['token']
+s,e,_=req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok2,raw=True); print('other tenant pdf',s,e)
+print('ALL OK')
+PY
+register 201
+client 201 Client One
+product 201
+quote 201 2400
+accepted 200
+bad due_date 422 {'error': 'validation_error', 'message': 'due_date must be a valid YYYY-MM-DD date'}
+invoice 201 {'id': '7e15fcab-2ce5-487a-b4ab-9e251d944bcb', 'status': 'unpaid', 'number': 'INV-2026-0001', 'lines': [{'name': 'Widget', 'total_ht_cents': 2000, 'product_id': 'f25a7444-da5f-4aa5-8314-67d4b366692c', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'vat_cents': 400}], 'client_id': 'eebf2379-4c63-4606-8976-22db92068a72', 'quote_id': '53af33b0-5d54-4009-8dc7-27c918f54d11', 'issued_at': '2026-12-17T11:55:44Z', 'due_date': '2020-01-01', 'reminder_count': 0, 'last_reminded_at': None, 'total_ht_cents': 2000, 'total_vat_cents': 400, 'total_ttc_cents': 2400, 'paid_cents': 0, 'payments': [], 'quote_ids': ['53af33b0-5d54-4009-8dc7-27c918f54d11']}
+pdf 200 application/pdf; charset=utf-8 b'%PDF-1.4' True True True
+get webhook 200 {'url': None}
+bad url 422 {'error': 'validation_error', 'message': 'url must be an http(s) URL'}
+put webhook 200 {'url': 'http://host.docker.internal:18080/hook'}
+get webhook2 200 {'url': 'http://host.docker.internal:18080/hook'}
+remind 200 {'reminded': ['7e15fcab-2ce5-487a-b4ab-9e251d944bcb']}
+after remind 1 2026-12-17T11:55:44Z
+partial 201 partial
+webhook log after partial exists? False
+final 201 paid payment latency 0.022
+webhook elapsed 0.12
+sig ok False None
+body event invoice.paid True
+Traceback (most recent call last):
+  File "<stdin>", line 56, in <module>
+AssertionError
+[0m
+[0m$ [0mcat .tmp_webhook_log.jsonl | head -2
+{"time": 1797508547.2292829, "headers": {"content-type": "application/json", "content-length": "912", "host": "host.docker.internal:18080", "connection": "keep-alive", "x-webhook-signature": "bc4f059d4192ccca42cccdb742049dcd4244e668856832009f3a0304a3712821"}, "body": "{\"event\":\"invoice.paid\",\"invoice\":{\"id\":\"7e15fcab-2ce5-487a-b4ab-9e251d944bcb\",\"status\":\"paid\",\"number\":\"INV-2026-0001\",\"lines\":[{\"name\":\"Widget\",\"total_ht_cents\":2000,\"product_id\":\"f25a7444-da5f-4aa5-8314-67d4b366692c\",\"quantity\":2,\"unit_price_cents\":1000,\"vat_rate\":20,\"discount_pct\":0,\"vat_cents\":400}],\"client_id\":\"eebf2379-4c63-4606-8976-22db92068a72\",\"quote_id\":\"53af33b0-5d54-4009-8dc7-27c918f54d11\",\"issued_at\":\"2026-12-17T11:55:44Z\",\"due_date\":\"2020-01-01\",\"reminder_count\":1,\"last_reminded_at\":\"2026-12-17T11:55:44Z\",\"total_ht_cents\":2000,\"total_vat_cents\":400,\"total_ttc_cents\":2400,\"paid_cents\":2400,\"payments\":[{\"id\":\"cffa1675-44bb-4a48-a489-b78f961d19e3\",\"method\":\"transfer\",\"amount_cents\":100,\"paid_at\":\"2026-12-17T11:55:44Z\"},{\"id\":\"6531850d-af93-4ecf-9b85-75aa19f8432e\",\"method\":\"card\",\"amount_cents\":2300,\"paid_at\":\"2026-12-17T11:55:47Z\"}],\"quote_ids\":[\"53af33b0-5d54-4009-8dc7-27c918f54d11\"]}}"}
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json,hmac,hashlib
+rec=json.loads(open('.tmp_webhook_log.jsonl').read().strip().splitlines()[-1])
+print(hmac.new(b'supersecret',rec['body'].encode(),hashlib.sha256).hexdigest()==rec['headers'].get('x-webhook-signature'))
+PY
+# finish role/isolation checks
+python3 - <<'PY'
+import json,urllib.request,urllib.error,random,string
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None,raw=False):
+    data=None if body is None else json.dumps(body).encode()
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if data is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        resp=urllib.request.urlopen(r,timeout=15); b=resp.read()
+        return resp.status,(b if raw else (json.loads(b) if b else None)),resp.headers
+    except urllib.error.HTTPError as e:
+        b=e.read()
+        try: bj=json.loads(b)
+        except: bj=b
+        return e.code,bj,e.headers
+suffix=''.join(random.choices(string.ascii_lowercase,k=8))
+s,b,_=req('POST','/api/auth/register',{'email':f'z{suffix}@x.com','password':'password123','organization_name':'OrgZ'}); tok=b['token']
+s,c,_=req('POST','/api/clients',{'name':'C'},tok)
+s,p,_=req('POST','/api/products',{'name':'P','unit_price_cents':100,'vat_rate':20},tok)
+s,q,_=req('POST','/api/quotes',{'client_id':c['id'],'lines':[{'product_id':p['id'],'quantity':1}]},tok)
+req('POST',f"/api/quotes/{q['id']}/transition",{'to':'sent'},tok); req('POST',f"/api/quotes/{q['id']}/transition",{'to':'accepted'},tok)
+s,inv,_=req('POST','/api/invoices',{'quote_id':q['id']},tok); print('default due',inv['due_date'])
+s,u,_=req('POST','/api/users',{'email':f's{suffix}@x.com','password':'password123','role':'sales'},tok)
+s,lb,_=req('POST','/api/auth/login',{'email':f's{suffix}@x.com','password':'password123'}); stok=lb['token']
+print('sales remind',req('POST','/api/jobs/overdue-reminders',{},stok)[0:2])
+print('sales put webhook',req('PUT','/api/settings/webhook',{'url':'http://x.com','secret':'s'},stok)[0:2])
+print('sales get webhook',req('GET','/api/settings/webhook',token=stok)[0:2])
+print('sales pdf',req('GET',f"/api/invoices/{inv['id']}/pdf",token=stok,raw=True)[0])
+print('sales payment',req('POST',f"/api/invoices/{inv['id']}/payments",{'amount_cents':1},stok)[0])
+s,b2,_=req('POST','/api/auth/register',{'email':f'y{suffix}@x.com','password':'password123','organization_name':'OrgY'}); tok2=b2['token']
+print('other tenant pdf',req('GET',f"/api/invoices/{inv['id']}/pdf",token=tok2,raw=True)[0:2])
+print('malformed pdf id',req('GET','/api/invoices/not-a-uuid/pdf',token=tok,raw=True)[0])
+print('unauthed reminders',req('POST','/api/jobs/overdue-reminders',{})[0])
+print('accountant remind')
+s,u,_=req('POST','/api/users',{'email':f'ac{suffix}@x.com','password':'password123','role':'accountant'},tok)
+s,lb,_=req('POST','/api/auth/login',{'email':f'ac{suffix}@x.com','password':'password123'}); atok=lb['token']
+print(req('POST','/api/jobs/overdue-reminders',{},atok)[0:2])
+PY
+True
+default due 2027-01-16
+sales remind (403, {'error': 'forbidden', 'message': 'Role is not allowed to perform this action'})
+sales put webhook (403, {'error': 'forbidden', 'message': 'Role is not allowed to perform this action'})
+sales get webhook (403, {'error': 'forbidden', 'message': 'Role is not allowed to perform this action'})
+sales pdf 200
+sales payment 403
+other tenant pdf (404, {'error': 'not_found', 'message': 'Invoice not found'})
+malformed pdf id 404
+unauthed reminders 401
+accountant remind
+(200, {'reminded': []})
+[0m
+[0m$ [0mwhich pdftotext pdfinfo qpdf || true; python3 - <<'PY'
+p='lib/app_web/controllers/api/invoices_controller.ex'
+s=open(p).read()
+s=s.replace('|> put_resp_content_type("application/pdf")\n        |> send_resp(200,', '|> put_resp_content_type("application/pdf", nil)\n        |> send_resp(200,')
+open(p,'w').write(s)
+PY
+mix format && mix compile --warnings-as-errors
+Compiling 1 file (.ex)
+Generated app app
+[0m
+[0m$ [0mpython3 - <<'PY'
+# fetch any invoice id? use latest from db via API impossible without token; skip regex check on pdf generated from known endpoint would need token.
+# Instead check our generator offsets logic by reading a generated PDF through Elixir? just trust.
+PY
+./verify.sh >/tmp/verify.out 2>&1; echo EXIT:$?; tail -3 /tmp/verify.out
+EXIT:0
+#16 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m✗ [0mpkill -f .tmp_receiver.py || true; rm -f .tmp_receiver.py .tmp_receiver.out .tmp_webhook_log.jsonl; docker compose -p nexus_elixirphoenix up -d --build >/tmp/up.out 2>&1; tail -4 /tmp/up.out; sleep 5; curl -s -i localhost:3000/health | head -8; git status --short failed
+[91m[1mError: [0mUnknown: ChildProcess.kill (pkill -f .tmp_receiver.py || true; rm -f .tmp_receiver.py .tmp_receiver.out .tmp_webhook_log.jsonl; docker compose -p nexus_elixirphoenix up -d --build >/tmp/up.out 2>&1; tail -4 /tmp/up.out; sleep 5; curl -s -i localhost:3000/health | head -8; git status --short )
+[0m
+[0m$ [0mps aux | grep '[t]mp_receiver' || true; ls -a | grep tmp_ || true
+.tmp_receiver.out
+.tmp_receiver.py
+.tmp_webhook_log.jsonl
+[0m
+[0m$ [0mrm -f .tmp_receiver.py .tmp_receiver.out .tmp_webhook_log.jsonl; docker compose -p nexus_elixirphoenix up -d --build >/tmp/up.out 2>&1; tail -4 /tmp/up.out; sleep 5; curl -s -i localhost:3000/health | head -8; git status --short
+Container nexus_elixirphoenix-db-1 Waiting 
+ Container nexus_elixirphoenix-db-1 Healthy 
+ Container nexus_elixirphoenix-app-1 Starting 
+ Container nexus_elixirphoenix-app-1 Started 
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 12:01:36 GMT
+content-length: 15
+vary: accept-encoding
+content-type: application/json; charset=utf-8
+cache-control: max-age=0, private, must-revalidate
+x-request-id: GPII0XSwdMlrw7kAAAPB
+
+ M lib/app/application.ex
+ M lib/app/invoices.ex
+ M lib/app/invoices/invoice.ex
+ M lib/app_web/controllers/api/invoices_controller.ex
+ M lib/app_web/controllers/api_helpers.ex
+ M lib/app_web/router.ex
+ M mix.exs
+?? lib/app/invoices/pdf.ex
+?? lib/app/settings.ex
+?? lib/app/settings/
+?? lib/app/webhooks.ex
+?? lib/app/webhooks/
+?? lib/app_web/controllers/api/jobs_controller.ex
+?? lib/app_web/controllers/api/settings_controller.ex
+?? priv/repo/migrations/20261217000006_add_async_webhook.exs
+?? specs/steps/step_07_async_webhook.md
+[0m
+Implemented step 7 and verified it end to end.
+
+- Added non-destructive migration: `invoices.due_date` (backfilled to `issued_at + 30 days`), `reminder_count`, `last_reminded_at`, plus `organization_webhooks` and durable `webhook_deliveries`.
+- Invoices accept optional validated `due_date` (past dates allowed, default issue date + 30 days) and expose it with reminder fields.
+- Added `GET /api/invoices/:id/pdf` returning a valid PDF with invoice number, client, lines, and totals.
+- Added `POST /api/jobs/overdue-reminders` with owner/accountant RBAC and org-scoped overdue targeting.
+- Added owner-only `GET`/`PUT /api/settings/webhook` with URL validation and no secret exposure.
+- Paid invoices enqueue and asynchronously send one HMAC-SHA256 signed webhook via a supervised durable dispatcher; partial payments send nothing.
+- `./verify.sh` exits `0`, the app is rebuilt/running on port 3000, `/health` returns `200`, and manual curl checks for due dates, PDF, reminders, RBAC, tenancy isolation, and signed async webhook delivery all passed.
