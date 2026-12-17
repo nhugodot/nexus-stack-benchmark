@@ -29,6 +29,9 @@ from usage_proxy import start_proxy  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 PROVIDERS = {"meta": "https://api.meta.ai/v1", "openrouter": "https://openrouter.ai/api/v1"}
+# "opencode-free": OpenCode's own free tier (opencode/<model>), no key, no metering proxy (the free gateway refuses any caller but opencode).
+# Tokens and cost are NOT measured for these runs (reported as zero/unmetered): never compare their cost with metered runs.
+FREE_PROVIDER = "opencode-free"
 DEFAULT_PRICES = {"muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "muse-spark-1.2-contributor": (0.10, 0.002, 0.20), "deepseek/deepseek-v4-flash": (0.09, 0.0018, 0.18), "meta/muse-spark-1.3-contributor": (0.10, 0.002, 0.20), "meta/muse-ember": (0.10, 0.004, 0.50), "deepseek/deepseek-v4.1-flash-1017": (0.15, 0.003, 0.60), "anthropic/claude-haiku-5.5": (0.10, 0.01, 0.50), "openai/gpt-6.1-terra": (0.50, 0.025, 2.50)}
 LOC_SKIP_FILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "composer.lock", "Gemfile.lock", "mix.lock", "go.sum",
                   "Cargo.lock", "gleam.lock", "manifest.toml", "bun.lockb", "deps.edn.lock", "poetry.lock", "uv.lock"}
@@ -229,6 +232,15 @@ def agent_command(args, prompt: str, ws: Path, cfg_dir: Path, proxy_port: int | 
     for k in ("MODEL_API_KEY", "META_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         if args.harness not in ("muse", "claudecode"):
             env.pop(k, None)  # the agent must not see real keys (the proxy holds them)
+    if args.harness == "opencode" and args.provider == FREE_PROVIDER:
+        cfg = {"$schema": "https://opencode.ai/config.json", "model": f"opencode/{args.model}",
+               "permission": {"edit": "allow", "bash": "allow", "webfetch": "deny", "external_directory": "deny"},
+               "autoupdate": False, "share": "disabled"}
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        path = cfg_dir / "opencode.json"
+        path.write_text(json.dumps(cfg, indent=2))
+        env["OPENCODE_CONFIG"] = str(path)
+        return ["opencode", "run", "--model", f"opencode/{args.model}", prompt], env
     if args.harness == "opencode":
         cfg = {
             "$schema": "https://opencode.ai/config.json",
@@ -320,7 +332,7 @@ def main() -> int:
     ap.add_argument("--agent-user", default=os.environ.get("AGENT_USER", ""),
                     help="run the agent as this unix user (CI isolation: it cannot read tests/reference/other bundles); needs passwordless sudo")
     ap.add_argument("--harness", default=os.environ.get("HARNESS", "opencode"), choices=["opencode", "muse", "claudecode", "custom"])
-    ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS) + ["claude-plan"])
+    ap.add_argument("--provider", default=os.environ.get("PROVIDER", "meta"), choices=sorted(PROVIDERS) + ["claude-plan", FREE_PROVIDER])
     ap.add_argument("--model", default=os.environ.get("MODEL_NAME", "muse-spark-1.3-contributor"))
     ap.add_argument("--step-timeout", type=int, default=int(os.environ.get("STEP_TIMEOUT_MIN", "15")) * 60, help="seconds for the agent, per step")
     ap.add_argument("--max-model-steps", type=int, default=200, help="muse harness only")
@@ -386,7 +398,7 @@ def main() -> int:
 
     proxy = meter = None
     proxy_port = None
-    if not args.no_agent and args.harness not in ("muse", "claudecode"):
+    if not args.no_agent and args.harness not in ("muse", "claudecode") and args.provider != FREE_PROVIDER:
         if not api_key:
             raise SystemExit("MODEL_API_KEY (or META_API_KEY / OPENROUTER_API_KEY) is required")
         proxy, meter, proxy_port = start_proxy(os.environ.get("UPSTREAM_BASE_URL", PROVIDERS[args.provider]), api_key)
