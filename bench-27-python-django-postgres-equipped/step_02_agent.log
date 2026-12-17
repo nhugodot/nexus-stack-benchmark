@@ -1,0 +1,1900 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mls -la && cat AGENTS.md && echo "=== CONTRACT ===" && cat specs/CONTRACT.md
+total 80
+drwxrwxrwx 8 runner     runner     4096 Dec 17 11:06 .
+drwxr-xr-x 5 runner     runner     4096 Dec 17 11:04 ..
+-rw-rw-rw- 1 runner     runner       29 Dec 17 11:03 .dockerignore
+drwxrwxrwx 7 runner     runner     4096 Dec 17 11:06 .git
+-rw-rw-rw- 1 runner     runner       62 Dec 17 11:04 .gitignore
+drwxrwxrwx 3 nexusagent nexusagent 4096 Dec 17 11:06 .ruff_cache
+-rw-rw-rw- 1 runner     runner     3703 Dec 17 11:04 AGENTS.md
+-rw-rw-rw- 1 runner     runner      707 Dec 17 11:03 Dockerfile
+-rw-rw-rw- 1 runner     runner       68 Dec 17 11:03 README.md
+drwxrwxrwx 3 runner     runner     4096 Dec 17 11:04 app
+drwxrwxrwx 4 runner     runner     4096 Dec 17 11:04 core
+-rw-rw-rw- 1 runner     runner      180 Dec 17 11:03 docker-compose.override.yml
+-rw-rw-rw- 1 runner     runner      686 Dec 17 11:03 docker-compose.yml
+-rwxrwxrwx 1 runner     runner      271 Dec 17 11:03 manage.py
+-rw-rw-rw- 1 runner     runner      116 Dec 17 11:03 requirements-dev.txt
+-rw-rw-rw- 1 runner     runner       85 Dec 17 11:03 requirements.txt
+-rw-rw-rw- 1 runner     runner       81 Dec 17 11:03 ruff.toml
+drwxrwxrwx 3 runner     runner     4096 Dec 17 11:04 specs
+drwxrwxrwx 2 runner     runner     4096 Dec 17 11:05 templates
+-rwxrwxrwx 1 runner     runner      265 Dec 17 11:03 verify.sh
+# Stack : Python 3.13 + Django 5.2 + PostgreSQL 16 (gunicorn)
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (gunicorn, 1 worker, 8 threads), `DATABASE_URL` pointe sur Postgres (lu par `dj-database-url` dans `app/settings.py`), `DEBUG=False`.
+
+## Conventions
+- Pas de shell Python local : écris migrations (`core/migrations/NNNN_nom.py`, numérotées à la main), modèles et vues à la main. Les migrations s'appliquent au démarrage (`manage.py migrate`), jamais destructives.
+- API JSON : tu peux rester en Django pur (`JsonResponse`, `json.loads(request.body)`) ou ajouter Django REST framework / Django Ninja dans `requirements.txt` (le build exécute `pip install`). Routes sous `/api/...` dans `app/urls.py` (ou `core/urls.py` inclus), `/health` à la racine. `APPEND_SLASH = False` : les chemins du contrat n'ont pas de `/` final.
+- Protection CSRF : ne s'applique pas aux routes `/api` (Bearer) : `@csrf_exempt` ou retire le middleware pour elles. Les pages `/login` et `/register` sont de simples vues HTML (templates dans `templates/`, déjà déclaré dans `TEMPLATES["DIRS"]`).
+- Authentification Bearer : à la main (table de jetons, en-tête `Authorization`), ou via une librairie de ton choix.
+- Montants en centimes (entiers). `DecimalField` sort en `Decimal` : convertir, les nombres JSON restent des nombres.
+- Numérotation sans trou : `transaction.atomic()` + `select_for_update()` sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : thread ou file en base (processus unique) ; reprise après redémarrage à ta charge.
+- Les erreurs respectent le contrat JSON : 400/401/403/404/409/422 (renvoie-les toi-même depuis les vues ou un middleware).
+
+## Commandes
+- `./verify.sh` : `pip install -r requirements.txt`, `ruff check .`, `ruff format --check .` (style ruff, lignes de 100 colonnes, guillemets doubles) et `python manage.py check`. Code 0 = propre. Écris du code déjà formaté (`ruff format`).
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Paquets : modifier `requirements.txt`.
+
+## Pièges
+- `ALLOWED_HOSTS = ["*"]`, pas de TLS derrière localhost.
+- Pas de Redis ni Celery : une seule base.
+- Le projet est `app/` (réglages), l'application métier est `core/` (modèles, vues, migrations).
+
+
+## Outillage de développement (mode équipé)
+
+Tu travailles comme un développeur Django outillé. En plus de ce qui précède :
+- **Chaîne d'outils locale** : un environnement virtuel Python 3.13 dans `~/.venv-nexus` (dépendances de `requirements-dev.txt`). Commandes : `DJANGO_DEBUG=1 ~/.venv-nexus/bin/python manage.py makemigrations|migrate|shell|test`, `~/.venv-nexus/bin/ruff check .` et `ruff format` (le même contrôle que `./verify.sh`). Une dépendance de production s'ajoute à `requirements.txt`, puis `uv pip install --python ~/.venv-nexus/bin/python -r requirements-dev.txt`.
+- **Serveur de développement déjà lancé** sur http://localhost:4000 (`DJANGO_DEBUG=1`, rechargement automatique), base `app_dev` sur le Postgres de `docker compose` (port 55432). Il ne remplace pas l'appli de production sur :3000 que jugent les tests : vérifie toujours avec `./verify.sh` puis `docker compose up -d --build` et `curl localhost:3000/...`.
+- **Serveur MCP `tidewave`** (déjà branché) : `project_eval` (évaluer du Python dans l'appli qui tourne), `get_docs`, `get_source_location`, `get_logs`, `execute_sql_query`, `get_models`. Si le serveur de développement est tombé : `DJANGO_DEBUG=1 nohup ~/.venv-nexus/bin/python manage.py runserver 127.0.0.1:4000 > /tmp/nexus-dev-server.log 2>&1 &`.
+- En production `DJANGO_DEBUG` n'est jamais défini : Tidewave n'y est ni installé ni chargé.
+=== CONTRACT ===
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+[0m
+[0m$ [0mls -R specs && echo "=== STEP 2 ===" && cat specs/steps/step_02_devis.md
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+=== STEP 2 ===
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+[0m
+[0m$ [0mcat specs/steps/step_01_socle.md && echo "=== TREE ===" && find app core templates -type f -not -path '*/__pycache__/*' | sort && echo "=== REQS ===" && cat requirements.txt requirements-dev.txt verify.sh Dockerfile docker-compose.yml
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+=== TREE ===
+app/__init__.py
+app/settings.py
+app/urls.py
+app/wsgi.py
+core/__init__.py
+core/apps.py
+core/migrations/0001_initial.py
+core/migrations/__init__.py
+core/models.py
+core/views.py
+templates/.gitkeep
+templates/login.html
+templates/register.html
+=== REQS ===
+Django==5.2.*
+psycopg[binary]==3.2.*
+gunicorn==23.*
+dj-database-url==2.*
+ruff==0.8.*
+# equipped mode, local dev only (not installed in the production image)
+-r requirements.txt
+tidewave[django]==0.2.1
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# pip install + ruff (lint and format check) + `manage.py check` run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+FROM python:3.13-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl \
+ && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+# verify: lint + format check + Django system check run in the build
+RUN ruff check . && ruff format --check . && python manage.py check
+EXPOSE 3000
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; python manage.py migrate --noinput && exec gunicorn app.wsgi:application --bind 0.0.0.0:3000 --workers 1 --threads 8 --timeout 60 --access-logfile -"]
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+[0m
+[0m$ [0mfor f in app/settings.py app/urls.py core/models.py core/views.py core/urls.py; do echo "=== $f ==="; cat "$f" 2>/dev/null; done
+=== app/settings.py ===
+import os
+from pathlib import Path
+
+import dj_database_url
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+SECRET_KEY = "benchmark-only-secret-key-0123456789abcdef0123456789abcdef"
+# equipped mode: the dev server (runserver on :4000, with Tidewave) sets DJANGO_DEBUG=1;
+# production never does
+DEBUG = os.environ.get("DJANGO_DEBUG") == "1"
+ALLOWED_HOSTS = ["*"]
+APPEND_SLASH = False
+
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "core",
+]
+
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+]
+
+ROOT_URLCONF = "app.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "app.wsgi.application"
+
+DATABASES = {
+    "default": dj_database_url.config(
+        default="postgres://app:app@localhost:55432/app_dev"
+        if DEBUG
+        else "postgres://app:app@db:5432/app",
+        conn_max_age=60,
+    ),
+}
+
+AUTH_PASSWORD_VALIDATORS = []
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "UTC"
+USE_I18N = False
+USE_TZ = True
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+if DEBUG:  # Tidewave (MCP for coding agents) only runs in DEBUG mode
+    INSTALLED_APPS.insert(0, "tidewave.django.apps.TidewaveConfig")
+    MIDDLEWARE.insert(0, "tidewave.django.Middleware")
+=== app/urls.py ===
+from django.urls import path
+
+from core import views
+
+urlpatterns = [
+    path("health", views.health),
+    path("api/auth/register", views.register),
+    path("api/auth/login", views.login),
+    path("api/auth/me", views.me),
+    path("api/clients", views.clients),
+    path("api/clients/<str:client_id>", views.client_detail),
+    path("login", views.login_page),
+    path("register", views.register_page),
+]
+=== core/models.py ===
+import uuid
+
+from django.db import models
+
+
+class Organization(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class User(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="users")
+    email = models.EmailField(max_length=254, unique=True)
+    password_hash = models.CharField(max_length=255)
+    role = models.CharField(max_length=32, default="owner")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class AuthToken(models.Model):
+    key = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="tokens")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Client(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="clients")
+    name = models.CharField(max_length=255)
+    email = models.CharField(max_length=254, blank=True, default="")
+    country = models.CharField(max_length=2, blank=True, default="")
+    vat_number = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+=== core/views.py ===
+import json
+import re
+import secrets
+import uuid
+from functools import wraps
+
+from django.contrib.auth.hashers import check_password, make_password
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import IntegrityError, transaction
+from django.http import HttpResponse, JsonResponse
+from django.shortcuts import render
+from django.views.decorators.csrf import csrf_exempt
+
+from core.models import AuthToken, Client, Organization, User
+
+COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
+
+
+def health(request):
+    return JsonResponse({"status": "ok"})
+
+
+def error_response(status, code, message):
+    return JsonResponse({"error": code, "message": message}, status=status)
+
+
+def parse_body(request):
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return "invalid"
+    return data
+
+
+def serialize_user(user):
+    return {"id": str(user.id), "email": user.email, "role": user.role}
+
+
+def serialize_organization(org):
+    return {"id": str(org.id), "name": org.name}
+
+
+def serialize_client(client):
+    return {
+        "id": str(client.id),
+        "name": client.name,
+        "email": client.email,
+        "country": client.country,
+        "vat_number": client.vat_number,
+    }
+
+
+def create_token(user):
+    return AuthToken.objects.create(key=secrets.token_hex(32), user=user)
+
+
+def auth_required(view):
+    @wraps(view)
+    def wrapper(request, *args, **kwargs):
+        header = request.headers.get("Authorization", "")
+        parts = header.split()
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return error_response(401, "unauthorized", "Missing or invalid token")
+        try:
+            token = AuthToken.objects.select_related("user__organization").get(key=parts[1])
+        except AuthToken.DoesNotExist:
+            return error_response(401, "unauthorized", "Missing or invalid token")
+        request.auth_user = token.user
+        request.organization = token.user.organization
+        return view(request, *args, **kwargs)
+
+    return wrapper
+
+
+def validate_registration(data):
+    email = data.get("email")
+    password = data.get("password")
+    organization_name = data.get("organization_name")
+    if not isinstance(email, str):
+        return None
+    email = email.strip().lower()
+    try:
+        validate_email(email)
+    except ValidationError:
+        return None
+    if not isinstance(password, str) or len(password) < 8:
+        return None
+    if not isinstance(organization_name, str) or not organization_name.strip():
+        return None
+    return email, password, organization_name.strip()
+
+
+@csrf_exempt
+def register(request):
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    validated = validate_registration(data)
+    if validated is None:
+        return error_response(422, "validation_error", "Invalid registration data")
+    email, password, organization_name = validated
+    if User.objects.filter(email=email).exists():
+        return error_response(409, "email_taken", "Email already registered")
+    try:
+        with transaction.atomic():
+            organization = Organization.objects.create(name=organization_name)
+            user = User.objects.create(
+                organization=organization,
+                email=email,
+                password_hash=make_password(password),
+                role="owner",
+            )
+            token = create_token(user)
+    except IntegrityError:
+        return error_response(409, "email_taken", "Email already registered")
+    return JsonResponse(
+        {
+            "token": token.key,
+            "user": serialize_user(user),
+            "organization": serialize_organization(organization),
+        },
+        status=201,
+    )
+
+
+@csrf_exempt
+def login(request):
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    email = data.get("email")
+    password = data.get("password")
+    if not isinstance(email, str) or not isinstance(password, str):
+        return error_response(422, "validation_error", "Invalid credentials payload")
+    email = email.strip().lower()
+    try:
+        user = User.objects.select_related("organization").get(email=email)
+    except User.DoesNotExist:
+        return error_response(401, "invalid_credentials", "Invalid email or password")
+    if not check_password(password, user.password_hash):
+        return error_response(401, "invalid_credentials", "Invalid email or password")
+    token = create_token(user)
+    return JsonResponse(
+        {
+            "token": token.key,
+            "user": serialize_user(user),
+            "organization": serialize_organization(user.organization),
+        }
+    )
+
+
+@csrf_exempt
+@auth_required
+def me(request):
+    if request.method != "GET":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    return JsonResponse(
+        {
+            "user": serialize_user(request.auth_user),
+            "organization": serialize_organization(request.organization),
+        }
+    )
+
+
+def validate_client_data(data):
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+
+    email = data.get("email", "")
+    if email is None:
+        email = ""
+    if not isinstance(email, str):
+        return None
+    email = email.strip()
+
+    country = data.get("country", "")
+    if country is None:
+        country = ""
+    if not isinstance(country, str):
+        return None
+    country = country.strip()
+    if country:
+        if not COUNTRY_RE.match(country):
+            return None
+        country = country.upper()
+
+    vat_number = data.get("vat_number", "")
+    if vat_number is not None and not isinstance(vat_number, str):
+        return None
+
+    return name, email, country, vat_number
+
+
+@csrf_exempt
+@auth_required
+def clients(request):
+    if request.method == "GET":
+        items = Client.objects.filter(organization=request.organization).order_by("created_at")
+        return JsonResponse([serialize_client(client) for client in items], safe=False)
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    validated = validate_client_data(data)
+    if validated is None:
+        return error_response(422, "validation_error", "Invalid client data")
+    name, email, country, vat_number = validated
+    client = Client.objects.create(
+        organization=request.organization,
+        name=name,
+        email=email,
+        country=country,
+        vat_number=vat_number,
+    )
+    return JsonResponse(serialize_client(client), status=201)
+
+
+@csrf_exempt
+@auth_required
+def client_detail(request, client_id):
+    try:
+        uuid.UUID(client_id)
+    except (ValueError, AttributeError, TypeError):
+        return error_response(404, "not_found", "Client not found")
+    try:
+        client = Client.objects.get(id=client_id, organization=request.organization)
+    except (Client.DoesNotExist, ValidationError):
+        return error_response(404, "not_found", "Client not found")
+
+    if request.method == "GET":
+        return JsonResponse(serialize_client(client))
+    if request.method == "DELETE":
+        client.delete()
+        return HttpResponse(status=204)
+    if request.method == "PUT":
+        data = parse_body(request)
+        if data is None:
+            return error_response(400, "invalid_json", "Invalid JSON body")
+        if data == "invalid":
+            return error_response(422, "validation_error", "Body must be a JSON object")
+        validated = validate_client_data(data)
+        if validated is None:
+            return error_response(422, "validation_error", "Invalid client data")
+        name, email, country, vat_number = validated
+        client.name = name
+        client.email = email
+        client.country = country
+        client.vat_number = vat_number
+        client.save()
+        return JsonResponse(serialize_client(client))
+    return error_response(405, "method_not_allowed", "Method not allowed")
+
+
+def login_page(request):
+    return render(request, "login.html")
+
+
+def register_page(request):
+    return render(request, "register.html")
+=== core/urls.py ===
+[0m
+[0m$ [0mcat core/migrations/0001_initial.py && echo "=== templates ===" && cat templates/login.html templates/register.html && echo "=== ruff ===" && cat ruff.toml && git log --oneline -5
+import uuid
+
+import django.db.models.deletion
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    initial = True
+
+    dependencies = []
+
+    operations = [
+        migrations.CreateModel(
+            name="Organization",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("name", models.CharField(max_length=255)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+            ],
+        ),
+        migrations.CreateModel(
+            name="User",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("email", models.EmailField(max_length=254, unique=True)),
+                ("password_hash", models.CharField(max_length=255)),
+                ("role", models.CharField(default="owner", max_length=32)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                (
+                    "organization",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="users",
+                        to="core.organization",
+                    ),
+                ),
+            ],
+        ),
+        migrations.CreateModel(
+            name="AuthToken",
+            fields=[
+                ("key", models.CharField(max_length=64, primary_key=True, serialize=False)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                (
+                    "user",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="tokens",
+                        to="core.user",
+                    ),
+                ),
+            ],
+        ),
+        migrations.CreateModel(
+            name="Client",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("name", models.CharField(max_length=255)),
+                ("email", models.CharField(blank=True, default="", max_length=254)),
+                ("country", models.CharField(blank=True, default="", max_length=2)),
+                ("vat_number", models.CharField(blank=True, max_length=255, null=True)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
+                (
+                    "organization",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="clients",
+                        to="core.organization",
+                    ),
+                ),
+            ],
+        ),
+    ]
+=== templates ===
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Login</title>
+  </head>
+  <body>
+    <h1>Login</h1>
+    <form data-testid="login-form" method="post">
+      <label>Email <input data-testid="login-email" type="email" name="email" /></label>
+      <label>Password <input data-testid="login-password" type="password" name="password" /></label>
+      <button data-testid="login-submit" type="submit">Login</button>
+    </form>
+  </body>
+</html>
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Register</title>
+  </head>
+  <body>
+    <h1>Register</h1>
+    <form data-testid="register-form" method="post">
+      <label>Email <input data-testid="register-email" type="email" name="email" /></label>
+      <label>Password <input data-testid="register-password" type="password" name="password" /></label>
+      <label
+        >Organization
+        <input data-testid="register-organization-name" type="text" name="organization_name"
+      /></label>
+      <button data-testid="register-submit" type="submit">Register</button>
+    </form>
+  </body>
+</html>
+=== ruff ===
+line-length = 100
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "I", "B"]
+19a1e81 step-01
+c65491a starter
+[0m
+[0m$ [0mcat > core/models.py <<'EOF'
+import uuid
+
+from django.db import models
+
+
+class Organization(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class User(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="users")
+    email = models.EmailField(max_length=254, unique=True)
+    password_hash = models.CharField(max_length=255)
+    role = models.CharField(max_length=32, default="owner")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class AuthToken(models.Model):
+    key = models.CharField(max_length=64, primary_key=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="tokens")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Client(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="clients")
+    name = models.CharField(max_length=255)
+    email = models.CharField(max_length=254, blank=True, default="")
+    country = models.CharField(max_length=2, blank=True, default="")
+    vat_number = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class Product(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        Organization, on_delete=models.CASCADE, related_name="products"
+    )
+    name = models.CharField(max_length=255)
+    unit_price_cents = models.BigIntegerField()
+    vat_rate = models.DecimalField(max_digits=4, decimal_places=1)
+    sku = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class Quote(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        Organization, on_delete=models.CASCADE, related_name="quotes"
+    )
+    client = models.ForeignKey(Client, on_delete=models.CASCADE, related_name="quotes")
+    status = models.CharField(max_length=32, default="draft")
+    global_discount_pct = models.DecimalField(max_digits=4, decimal_places=1, default=0)
+    total_ht_cents = models.BigIntegerField(default=0)
+    total_vat_cents = models.BigIntegerField(default=0)
+    total_ttc_cents = models.BigIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class QuoteLine(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    quote = models.ForeignKey(Quote, on_delete=models.CASCADE, related_name="lines")
+    product_id = models.UUIDField()
+    name = models.CharField(max_length=255)
+    quantity = models.IntegerField()
+    unit_price_cents = models.BigIntegerField()
+    vat_rate = models.DecimalField(max_digits=4, decimal_places=1)
+    discount_pct = models.DecimalField(max_digits=4, decimal_places=1, default=0)
+    total_ht_cents = models.BigIntegerField()
+    vat_cents = models.BigIntegerField()
+    position = models.IntegerField(default=0)
+EOF
+
+cat > core/migrations/0002_products_quotes.py <<'EOF'
+import uuid
+
+import django.db.models.deletion
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("core", "0001_initial"),
+    ]
+
+    operations = [
+        migrations.CreateModel(
+            name="Product",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("name", models.CharField(max_length=255)),
+                ("unit_price_cents", models.BigIntegerField()),
+                ("vat_rate", models.DecimalField(decimal_places=1, max_digits=4)),
+                ("sku", models.CharField(blank=True, max_length=255, null=True)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
+                (
+                    "organization",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="products",
+                        to="core.organization",
+                    ),
+                ),
+            ],
+        ),
+        migrations.CreateModel(
+            name="Quote",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("status", models.CharField(default="draft", max_length=32)),
+                (
+                    "global_discount_pct",
+                    models.DecimalField(decimal_places=1, default=0, max_digits=4),
+                ),
+                ("total_ht_cents", models.BigIntegerField(default=0)),
+                ("total_vat_cents", models.BigIntegerField(default=0)),
+                ("total_ttc_cents", models.BigIntegerField(default=0)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
+                (
+                    "client",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="quotes",
+                        to="core.client",
+                    ),
+                ),
+                (
+                    "organization",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="quotes",
+                        to="core.organization",
+                    ),
+                ),
+            ],
+        ),
+        migrations.CreateModel(
+            name="QuoteLine",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4, editable=False, primary_key=True, serialize=False
+                    ),
+                ),
+                ("product_id", models.UUIDField()),
+                ("name", models.CharField(max_length=255)),
+                ("quantity", models.IntegerField()),
+                ("unit_price_cents", models.BigIntegerField()),
+                ("vat_rate", models.DecimalField(decimal_places=1, max_digits=4)),
+                (
+                    "discount_pct",
+                    models.DecimalField(decimal_places=1, default=0, max_digits=4),
+                ),
+                ("total_ht_cents", models.BigIntegerField()),
+                ("vat_cents", models.BigIntegerField()),
+                ("position", models.IntegerField(default=0)),
+                (
+                    "quote",
+                    models.ForeignKey(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="lines",
+                        to="core.quote",
+                    ),
+                ),
+            ],
+        ),
+    ]
+EOF
+(no output)
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path('core/views.py')
+s=p.read_text()
+s=s.replace('import json\nimport re\nimport secrets\nimport uuid\n', 'import json\nimport math\nimport re\nimport secrets\nimport uuid\nfrom decimal import Decimal, InvalidOperation, ROUND_HALF_UP\n')
+s=s.replace('from core.models import AuthToken, Client, Organization, User\n', 'from core.models import AuthToken, Client, Organization, Product, Quote, QuoteLine, User\n')
+p.write_text(s)
+PY
+cat >> core/views.py <<'EOF'
+
+
+VALID_VAT_RATES = {Decimal("20"), Decimal("10"), Decimal("5.5")}
+VALID_QUOTE_STATUSES = {"draft", "sent", "accepted", "rejected"}
+
+
+def parse_uuid(value):
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def parse_rate(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        number = Decimal(str(value))
+        if number != number.quantize(Decimal("0.1")):
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    return number
+
+
+def serialize_rate(value):
+    number = Decimal(value)
+    if number == number.to_integral_value():
+        return int(number)
+    return float(number)
+
+
+def serialize_product(product):
+    return {
+        "id": str(product.id),
+        "name": product.name,
+        "unit_price_cents": product.unit_price_cents,
+        "vat_rate": serialize_rate(product.vat_rate),
+        "sku": product.sku,
+    }
+
+
+def validate_product_data(data):
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+
+    unit_price = data.get("unit_price_cents")
+    if isinstance(unit_price, bool) or not isinstance(unit_price, int) or unit_price < 0:
+        return None
+
+    if "vat_rate" not in data:
+        return None
+    vat_rate = parse_rate(data.get("vat_rate"))
+    if vat_rate is None or vat_rate not in VALID_VAT_RATES:
+        return None
+
+    sku = data.get("sku")
+    if sku is not None and not isinstance(sku, str):
+        return None
+
+    return name, unit_price, vat_rate, sku
+
+
+@csrf_exempt
+@auth_required
+def products(request):
+    if request.method == "GET":
+        items = Product.objects.filter(organization=request.organization).order_by("created_at")
+        return JsonResponse([serialize_product(product) for product in items], safe=False)
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    validated = validate_product_data(data)
+    if validated is None:
+        return error_response(422, "validation_error", "Invalid product data")
+    name, unit_price, vat_rate, sku = validated
+    product = Product.objects.create(
+        organization=request.organization,
+        name=name,
+        unit_price_cents=unit_price,
+        vat_rate=vat_rate,
+        sku=sku,
+    )
+    return JsonResponse(serialize_product(product), status=201)
+
+
+@csrf_exempt
+@auth_required
+def product_detail(request, product_id):
+    product_uuid = parse_uuid(product_id)
+    if product_uuid is None:
+        return error_response(404, "not_found", "Product not found")
+    try:
+        product = Product.objects.get(id=product_uuid, organization=request.organization)
+    except Product.DoesNotExist:
+        return error_response(404, "not_found", "Product not found")
+
+    if request.method == "GET":
+        return JsonResponse(serialize_product(product))
+    if request.method == "DELETE":
+        product.delete()
+        return HttpResponse(status=204)
+    if request.method == "PUT":
+        data = parse_body(request)
+        if data is None:
+            return error_response(400, "invalid_json", "Invalid JSON body")
+        if data == "invalid":
+            return error_response(422, "validation_error", "Body must be a JSON object")
+        validated = validate_product_data(data)
+        if validated is None:
+            return error_response(422, "validation_error", "Invalid product data")
+        name, unit_price, vat_rate, sku = validated
+        product.name = name
+        product.unit_price_cents = unit_price
+        product.vat_rate = vat_rate
+        product.sku = sku
+        product.save()
+        return JsonResponse(serialize_product(product))
+    return error_response(405, "method_not_allowed", "Method not allowed")
+
+
+def round_cents(value):
+    return int(Decimal(value).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def compute_line(product, quantity, discount_pct, global_discount_pct):
+    gross = Decimal(quantity) * Decimal(product.unit_price_cents)
+    after_line_discount = round_cents(gross * (Decimal(100) - discount_pct) / Decimal(100))
+    total_ht = round_cents(
+        Decimal(after_line_discount) * (Decimal(100) - global_discount_pct) / Decimal(100)
+    )
+    vat = round_cents(Decimal(total_ht) * Decimal(product.vat_rate) / Decimal(100))
+    return total_ht, vat
+
+
+def serialize_quote(quote):
+    lines = quote.lines.order_by("position")
+    return {
+        "id": str(quote.id),
+        "client_id": str(quote.client_id),
+        "status": quote.status,
+        "global_discount_pct": serialize_rate(quote.global_discount_pct),
+        "lines": [
+            {
+                "product_id": str(line.product_id),
+                "name": line.name,
+                "quantity": line.quantity,
+                "unit_price_cents": line.unit_price_cents,
+                "vat_rate": serialize_rate(line.vat_rate),
+                "discount_pct": serialize_rate(line.discount_pct),
+                "total_ht_cents": line.total_ht_cents,
+                "vat_cents": line.vat_cents,
+            }
+            for line in lines
+        ],
+        "total_ht_cents": quote.total_ht_cents,
+        "total_vat_cents": quote.total_vat_cents,
+        "total_ttc_cents": quote.total_ttc_cents,
+        "created_at": quote.created_at.isoformat(),
+    }
+
+
+def validate_quote_payload(data, organization, require_client):
+    global_raw = data.get("global_discount_pct", 0)
+    global_discount = parse_rate(global_raw)
+    if global_discount is None or global_discount < 0 or global_discount > 100:
+        return None, ("validation_error", "Invalid global discount")
+
+    client = None
+    if require_client:
+        raw_client_id = data.get("client_id")
+        if not isinstance(raw_client_id, str):
+            return None, ("validation_error", "client_id is required")
+        client_uuid = parse_uuid(raw_client_id)
+        if client_uuid is None:
+            return None, ("unknown_client", "Unknown client")
+        try:
+            client = Client.objects.get(id=client_uuid, organization=organization)
+        except Client.DoesNotExist:
+            return None, ("unknown_client", "Unknown client")
+
+    raw_lines = data.get("lines")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        return None, ("validation_error", "Lines must be a non-empty array")
+
+    parsed_lines = []
+    for raw_line in raw_lines:
+        if not isinstance(raw_line, dict):
+            return None, ("validation_error", "Invalid line")
+        raw_product_id = raw_line.get("product_id")
+        if not isinstance(raw_product_id, str):
+            return None, ("validation_error", "product_id is required")
+        quantity = raw_line.get("quantity")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+            return None, ("validation_error", "Invalid quantity")
+        discount_pct = parse_rate(raw_line.get("discount_pct", 0))
+        if discount_pct is None or discount_pct < 0 or discount_pct > 100:
+            return None, ("validation_error", "Invalid line discount")
+        product_uuid = parse_uuid(raw_product_id)
+        product = None
+        if product_uuid is not None:
+            try:
+                product = Product.objects.get(id=product_uuid, organization=organization)
+            except Product.DoesNotExist:
+                product = None
+        if product is None:
+            return None, ("unknown_product", "Unknown product")
+        parsed_lines.append((product, quantity, discount_pct))
+
+    return (client, global_discount, parsed_lines), None
+
+
+def build_quote_lines(quote, global_discount, parsed_lines):
+    total_ht_sum = 0
+    total_vat_sum = 0
+    for position, (product, quantity, discount_pct) in enumerate(parsed_lines):
+        total_ht, vat = compute_line(product, quantity, discount_pct, global_discount)
+        QuoteLine.objects.create(
+            quote=quote,
+            product_id=product.id,
+            name=product.name,
+            quantity=quantity,
+            unit_price_cents=product.unit_price_cents,
+            vat_rate=product.vat_rate,
+            discount_pct=discount_pct,
+            total_ht_cents=total_ht,
+            vat_cents=vat,
+            position=position,
+        )
+        total_ht_sum += total_ht
+        total_vat_sum += vat
+    quote.total_ht_cents = total_ht_sum
+    quote.total_vat_cents = total_vat_sum
+    quote.total_ttc_cents = total_ht_sum + total_vat_sum
+    quote.save()
+
+
+@csrf_exempt
+@auth_required
+def quotes(request):
+    if request.method == "GET":
+        items = Quote.objects.filter(organization=request.organization).order_by("created_at")
+        status_filter = request.GET.get("status")
+        if status_filter is not None:
+            items = items.filter(status=status_filter)
+        return JsonResponse([serialize_quote(quote) for quote in items], safe=False)
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    payload, error = validate_quote_payload(data, request.organization, require_client=True)
+    if error is not None:
+        return error_response(422, error[0], error[1])
+    client, global_discount, parsed_lines = payload
+    with transaction.atomic():
+        quote = Quote.objects.create(
+            organization=request.organization,
+            client=client,
+            status="draft",
+            global_discount_pct=global_discount,
+        )
+        build_quote_lines(quote, global_discount, parsed_lines)
+    return JsonResponse(serialize_quote(quote), status=201)
+
+
+@csrf_exempt
+@auth_required
+def quote_detail(request, quote_id):
+    quote_uuid = parse_uuid(quote_id)
+    if quote_uuid is None:
+        return error_response(404, "not_found", "Quote not found")
+    try:
+        quote = Quote.objects.get(id=quote_uuid, organization=request.organization)
+    except Quote.DoesNotExist:
+        return error_response(404, "not_found", "Quote not found")
+
+    if request.method == "GET":
+        return JsonResponse(serialize_quote(quote))
+    if request.method == "DELETE":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    if request.method == "PUT":
+        if quote.status != "draft":
+            return error_response(409, "not_editable", "Quote is not editable")
+        data = parse_body(request)
+        if data is None:
+            return error_response(400, "invalid_json", "Invalid JSON body")
+        if data == "invalid":
+            return error_response(422, "validation_error", "Body must be a JSON object")
+        payload, error = validate_quote_payload(data, request.organization, require_client=False)
+        if error is not None:
+            return error_response(422, error[0], error[1])
+        _, global_discount, parsed_lines = payload
+        with transaction.atomic():
+            quote = Quote.objects.select_for_update().get(
+                id=quote_uuid, organization=request.organization
+            )
+            if quote.status != "draft":
+                return error_response(409, "not_editable", "Quote is not editable")
+            quote.global_discount_pct = global_discount
+            quote.lines.all().delete()
+            build_quote_lines(quote, global_discount, parsed_lines)
+        return JsonResponse(serialize_quote(quote))
+    return error_response(405, "method_not_allowed", "Method not allowed")
+
+
+@csrf_exempt
+@auth_required
+def quote_transition(request, quote_id):
+    if request.method != "POST":
+        return error_response(405, "method_not_allowed", "Method not allowed")
+    quote_uuid = parse_uuid(quote_id)
+    if quote_uuid is None:
+        return error_response(404, "not_found", "Quote not found")
+    try:
+        quote = Quote.objects.get(id=quote_uuid, organization=request.organization)
+    except Quote.DoesNotExist:
+        return error_response(404, "not_found", "Quote not found")
+    data = parse_body(request)
+    if data is None:
+        return error_response(400, "invalid_json", "Invalid JSON body")
+    if data == "invalid":
+        return error_response(422, "validation_error", "Body must be a JSON object")
+    target = data.get("to")
+    if not isinstance(target, str) or target not in VALID_QUOTE_STATUSES:
+        return error_response(422, "validation_error", "Invalid target status")
+    allowed = {
+        "draft": {"sent"},
+        "sent": {"accepted", "rejected"},
+        "accepted": set(),
+        "rejected": set(),
+    }
+    if target not in allowed.get(quote.status, set()):
+        return error_response(409, "invalid_transition", "Transition not allowed")
+    quote.status = target
+    quote.save(update_fields=["status", "updated_at"])
+    return JsonResponse(serialize_quote(quote))
+
+
+def products_page(request):
+    return render(request, "products.html")
+
+
+def quotes_page(request):
+    return render(request, "quotes.html")
+EOF
+(no output)
+[0m
+[0m$ [0mcat > app/urls.py <<'EOF'
+from django.urls import path
+
+from core import views
+
+urlpatterns = [
+    path("health", views.health),
+    path("api/auth/register", views.register),
+    path("api/auth/login", views.login),
+    path("api/auth/me", views.me),
+    path("api/clients", views.clients),
+    path("api/clients/<str:client_id>", views.client_detail),
+    path("api/products", views.products),
+    path("api/products/<str:product_id>", views.product_detail),
+    path("api/quotes", views.quotes),
+    path("api/quotes/<str:quote_id>", views.quote_detail),
+    path("api/quotes/<str:quote_id>/transition", views.quote_transition),
+    path("login", views.login_page),
+    path("register", views.register_page),
+    path("products", views.products_page),
+    path("quotes", views.quotes_page),
+]
+EOF
+cat > templates/products.html <<'EOF'
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Products</title>
+  </head>
+  <body>
+    <h1>Products</h1>
+    <button data-testid="products-create-button" type="button">New product</button>
+    <table data-testid="products-table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>SKU</th>
+          <th>Unit price (cents)</th>
+          <th>VAT rate</th>
+        </tr>
+      </thead>
+      <tbody id="products-body"></tbody>
+    </table>
+    <script>
+      (async function () {
+        const token = localStorage.getItem("token");
+        if (!token) return;
+        try {
+          const res = await fetch("/api/products", {
+            headers: { Authorization: "Bearer " + token },
+          });
+          if (!res.ok) return;
+          const items = await res.json();
+          const body = document.getElementById("products-body");
+          for (const item of items) {
+            const row = document.createElement("tr");
+            for (const value of [
+              item.name,
+              item.sku || "",
+              item.unit_price_cents,
+              item.vat_rate,
+            ]) {
+              const cell = document.createElement("td");
+              cell.textContent = String(value);
+              row.appendChild(cell);
+            }
+            body.appendChild(row);
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      })();
+    </script>
+  </body>
+</html>
+EOF
+cat > templates/quotes.html <<'EOF'
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Quotes</title>
+  </head>
+  <body>
+    <h1>Quotes</h1>
+    <button data-testid="quotes-create-button" type="button">New quote</button>
+    <table data-testid="quotes-table">
+      <thead>
+        <tr>
+          <th>Quote</th>
+          <th>Status</th>
+          <th>Total HT (cents)</th>
+          <th>Total VAT (cents)</th>
+          <th>Total TTC (cents)</th>
+        </tr>
+      </thead>
+      <tbody id="quotes-body"></tbody>
+    </table>
+    <script>
+      (async function () {
+        const token = localStorage.getItem("token");
+        if (!token) return;
+        try {
+          const res = await fetch("/api/quotes", {
+            headers: { Authorization: "Bearer " + token },
+          });
+          if (!res.ok) return;
+          const items = await res.json();
+          const body = document.getElementById("quotes-body");
+          for (const item of items) {
+            const row = document.createElement("tr");
+            const idCell = document.createElement("td");
+            idCell.textContent = item.id;
+            row.appendChild(idCell);
+            const statusCell = document.createElement("td");
+            statusCell.setAttribute("data-testid", "status-cell");
+            statusCell.textContent = item.status;
+            row.appendChild(statusCell);
+            for (const value of [
+              item.total_ht_cents,
+              item.total_vat_cents,
+              item.total_ttc_cents,
+            ]) {
+              const cell = document.createElement("td");
+              cell.textContent = String(value);
+              row.appendChild(cell);
+            }
+            body.appendChild(row);
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      })();
+    </script>
+  </body>
+</html>
+EOF
+./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+#5 resolve docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 91.43kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY requirements.txt ./
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.123 core/views.py:1:1: I001 [*] Import block is un-sorted or un-formatted
+#12 0.123    |
+#12 0.123  1 | / import json
+#12 0.123  2 | | import math
+#12 0.123  3 | | import re
+#12 0.123  4 | | import secrets
+#12 0.123  5 | | import uuid
+#12 0.123  6 | | from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+#12 0.123  7 | | from functools import wraps
+#12 0.123  8 | | 
+#12 0.123  9 | | from django.contrib.auth.hashers import check_password, make_password
+#12 0.123 10 | | from django.core.exceptions import ValidationError
+#12 0.123 11 | | from django.core.validators import validate_email
+#12 0.123 12 | | from django.db import IntegrityError, transaction
+#12 0.123 13 | | from django.http import HttpResponse, JsonResponse
+#12 0.123 14 | | from django.shortcuts import render
+#12 0.123 15 | | from django.views.decorators.csrf import csrf_exempt
+#12 0.123 16 | | 
+#12 0.123 17 | | from core.models import AuthToken, Client, Organization, Product, Quote, QuoteLine, User
+#12 0.123 18 | | 
+#12 0.123 19 | | COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
+#12 0.123    | |_^ I001
+#12 0.123    |
+#12 0.123    = help: Organize imports
+#12 0.123 
+#12 0.123 Found 1 error.
+#12 0.123 [*] 1 fixable with the `--fix` option.
+#12 ERROR: process "/bin/sh -c ruff check . && ruff format --check . && python manage.py check" did not complete successfully: exit code: 1
+------
+ > [7/7] RUN ruff check . && ruff format --check . && python manage.py check:
+0.123 16 | | 
+0.123 17 | | from core.models import AuthToken, Client, Organization, Product, Quote, QuoteLine, User
+0.123 18 | | 
+0.123 19 | | COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
+0.123    | |_^ I001
+0.123    |
+0.123    = help: Organize imports
+0.123 
+0.123 Found 1 error.
+0.123 [*] 1 fixable with the `--fix` option.
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY . .
+
+   9 |     # verify: lint + format check + Django system check run in the build
+
+  10 | >>> RUN ruff check . && ruff format --check . && python manage.py check
+
+  11 |     EXPOSE 3000
+
+  12 |     CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; python manage.py migrate --noinput && exec gunicorn app.wsgi:application --bind 0.0.0.0:3000 --workers 1 --threads 8 --timeout 60 --access-logfile -"]
+
+--------------------
+
+failed to solve: process "/bin/sh -c ruff check . && ruff format --check . && python manage.py check" did not complete successfully: exit code: 1
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff check --fix . && ~/.venv-nexus/bin/ruff format . && ./verify.sh
+Found 1 error (1 fixed, 0 remaining).
+1 file reformatted, 11 files left unchanged
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+#5 resolve docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 30.82kB done
+#6 DONE 0.0s
+
+#7 [3/7] WORKDIR /app
+#7 CACHED
+
+#8 [4/7] COPY requirements.txt ./
+#8 CACHED
+
+#9 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.124 All checks passed!
+#12 0.131 12 files already formatted
+#12 0.683 System check identified no issues (0 silenced).
+#12 DONE 0.8s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:192e7c987e1ce936749bec9f191e70219194272095fde1e84924ef54707e1d7f done
+#13 exporting config sha256:f2c3db14cef33d6d3a27a3703970dc7af02cd15765083d56e499883668f4b51f done
+#13 exporting attestation manifest sha256:edc3f5fc5f2ca31be72407c3e045db1b4010da11835e566633bfbb4801355c85 done
+#13 exporting manifest list sha256:30b98c915a92f2b19bb4ec691c77602f5326358be740de659570595454010d56 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build >/tmp/compose-up.log 2>&1 && sleep 4 && curl -s -o /dev/null -w "%{http_code}\n" localhost:3000/health && curl -s localhost:3000/health
+(no output)
+[0m
+[0m$ [0mdocker compose ps; tail -30 /tmp/compose-up.log; docker compose logs app --tail=30
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        6 minutes ago   Up 4 seconds (healthy)   
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.113 All checks passed!
+#12 0.120 12 files already formatted
+#12 0.672 System check identified no issues (0 silenced).
+#12 DONE 0.7s
+
+#13 exporting to image
+#13 exporting layers 0.0s done
+#13 exporting manifest sha256:800e128d9c606e39ad5dd2a51252b605d8bd1dc788b6abf812add1246ed4d34f done
+#13 exporting config sha256:e65df89ca9e6eac0133bccc05c3d89a5020f2e0d4c7e8b758ee0e0a5726a2e14 done
+#13 exporting attestation manifest sha256:c6672b0b6702359c03b34e8d6e038d67d79be41371d379e0c21d103f2216d4ff done
+#13 exporting manifest list sha256:6e8adcd083f956792380211e0ff6361ad1dfbdf7b5b8e2b3f5fa6c060ecb32fa done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (17c40ed9e71ec44f64d962326167c5bcbdda03d84602605c529501edcaf79550): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker ps -a; ss -ltnp 2>/dev/null | grep -E '3000|4000' || true; docker compose down && docker compose up -d && sleep 4 && curl -si localhost:3000/health
+CONTAINER ID   IMAGE                            COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+427971997a7c   workspace-app                    "sh -c 'until pg_isr…"   7 seconds ago   Created                                                                workspace-app-1
+d90ae85bc92e   postgres:16-alpine               "docker-entrypoint.s…"   6 minutes ago   Up 6 seconds (healthy)                                                 workspace-db-1
+bca0841fdb36   nexus_pythondjangopostgres-app   "sh -c 'until pg_isr…"   6 minutes ago   Up 6 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_pythondjangopostgres-app-1
+b6c6f3fcf1bc   postgres:16-alpine               "docker-entrypoint.s…"   6 minutes ago   Up 6 minutes (healthy)   127.0.0.1:55432->5432/tcp                     nexus_pythondjangopostgres-db-1
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*          
+ Container workspace-app-1 Stopping 
+ Container workspace-app-1 Stopped 
+ Container workspace-app-1 Removing 
+ Container workspace-app-1 Removed 
+ Container workspace-db-1 Stopping 
+ Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-db-1 (8f14cdbdb787f3561ce246b44ab6f73fe2e4b97fee3484f91f67286fe5864419): Bind for 127.0.0.1:55432 failed: port is already allocated
+[0m
+[0m$ [0mdocker inspect nexus_pythondjangopostgres-app --format '{{json .Mounts}} {{json .Config.Image}} {{.Created}}'; docker inspect nexus_pythondjangopostgres-db-1 --format '{{json .Mounts}}'
+template parsing error: template: :1:7: executing "" at <.Mounts>: map has no entry for key "Mounts"
+[{"Type":"volume","Name":"nexus_pythondjangopostgres_dbdata","Source":"/var/lib/docker/volumes/nexus_pythondjangopostgres_dbdata/_data","Destination":"/var/lib/postgresql/data","Driver":"local","Mode":"rw","RW":true,"Propagation":""}]
+[0m
+[0m$ [0mdocker inspect nexus_pythondjangopostgres-app | grep -A5 -E '"Mounts"|"Image"|"WorkingDir"' | head -40; docker inspect nexus_pythondjangopostgres-app | grep -E 'source|destination|"Image"' | head
+"WorkingDir": "/app",
+            "Labels": {
+                "com.docker.compose.project": "nexus_pythondjangopostgres",
+                "com.docker.compose.service": "app",
+                "com.docker.compose.version": "5.1.3"
+            },
+[0m
+[0m$ [0mdocker compose ls -a; docker inspect nexus_pythondjangopostgres-app --format '{{.Config.Image}} {{json .Config.Labels}}' ; docker image ls | head -20
+NAME                         STATUS              CONFIG FILES
+nexus_pythondjangopostgres   running(2)          /tmp/nexus-work/python-django-postgres/workspace/docker-compose.yml,/tmp/nexus-work/python-django-postgres/workspace/docker-compose.override.yml
+workspace                    created(2)          /tmp/nexus-work/python-django-postgres/workspace/docker-compose.yml,/tmp/nexus-work/python-django-postgres/workspace/docker-compose.override.yml
+
+template parsing error: template: :1:9: executing "" at <.Config.Image>: map has no entry for key "Image"
+WARNING: This output is designed for human readability. For machine-readable output, please use --format.
+IMAGE                                               ID             DISK USAGE   CONTENT SIZE   EXTRA
+ghcr.io/dependabot/dependabot-updater-core:latest   b2d988a0d270       1.27GB          340MB        
+ghcr.io/github/gh-aw-firewall/agent:latest          fef2443688fc       1.47GB          372MB        
+ghcr.io/github/gh-aw-firewall/api-proxy:latest      3293e5813a4e        532MB          129MB        
+ghcr.io/github/gh-aw-firewall/squid:latest          ccc189ace632       85.1MB         24.7MB        
+ghcr.io/github/gh-aw-mcpg:latest                    3f6567e6db31        270MB         81.5MB        
+ghcr.io/github/github-mcp-server:latest             f8ee4dedc7d5         73MB         17.9MB        
+nexus_pythondjangopostgres-app:latest               1ef8235edb03        399MB         88.3MB   U    
+postgres:16-alpine                                  32d89e53fae4        435MB          120MB   U    
+workspace-app:latest                                6e8adcd083f9        399MB         88.3MB   U
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres down && docker compose -p nexus_pythondjangopostgres up -d --build && sleep 5 && curl -si localhost:3000/health
+Container nexus_pythondjangopostgres-app-1 Stopping 
+ Container nexus_pythondjangopostgres-app-1 Stopped 
+ Container nexus_pythondjangopostgres-app-1 Removing 
+ Container nexus_pythondjangopostgres-app-1 Removed 
+ Container nexus_pythondjangopostgres-db-1 Stopping 
+ Container nexus_pythondjangopostgres-db-1 Stopped 
+ Container nexus_pythondjangopostgres-db-1 Removing 
+ Container nexus_pythondjangopostgres-db-1 Removed 
+ Network nexus_pythondjangopostgres_default Removing 
+ Network nexus_pythondjangopostgres_default Removed 
+ Image nexus_pythondjangopostgres-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 574B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+#5 resolve docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 2.45kB done
+#6 DONE 0.0s
+
+#7 [3/7] WORKDIR /app
+#7 CACHED
+
+#8 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#8 CACHED
+
+#9 [4/7] COPY requirements.txt ./
+#9 CACHED
+
+#10 [6/7] COPY . .
+#10 CACHED
+
+#11 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#11 CACHED
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:486d0c787e02b1488a5e140f91b6aea0af79a0b072dfdc62be33e1b3c69ddb0d done
+#13 exporting config sha256:622af874f6a07dc5e99333c34e3ccabf66a93337ca49d101ca37f2cfd21dc14c done
+#13 exporting attestation manifest sha256:223ef7402e49b6aac0d2e7a2ec171b761956cbbb198f97ee7efcf4bfc49be3b5 done
+#13 exporting manifest list sha256:73b39beb3c0a5335d90e7a77ce7102acd6e385479dc8bff8ac8e1bbc687510c8 done
+#13 naming to docker.io/library/nexus_pythondjangopostgres-app:latest done
+#13 unpacking to docker.io/library/nexus_pythondjangopostgres-app:latest done
+#13 DONE 0.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image nexus_pythondjangopostgres-app Built 
+ Network nexus_pythondjangopostgres_default Creating 
+ Network nexus_pythondjangopostgres_default Created 
+ Container nexus_pythondjangopostgres-db-1 Creating 
+ Container nexus_pythondjangopostgres-db-1 Created 
+ Container nexus_pythondjangopostgres-app-1 Creating 
+ Container nexus_pythondjangopostgres-app-1 Created 
+ Container nexus_pythondjangopostgres-db-1 Starting 
+ Container nexus_pythondjangopostgres-db-1 Started 
+ Container nexus_pythondjangopostgres-db-1 Waiting 
+ Container nexus_pythondjangopostgres-db-1 Healthy 
+ Container nexus_pythondjangopostgres-app-1 Starting 
+ Container nexus_pythondjangopostgres-app-1 Started 
+HTTP/1.1 200 OK
+Server: gunicorn
+Date: Thu, 17 Dec 2026 11:13:44 GMT
+Connection: keep-alive
+Content-Type: application/json
+Content-Length: 16
+X-Content-Type-Options: nosniff
+Referrer-Policy: same-origin
+Cross-Origin-Opener-Policy: same-origin
+
+{"status": "ok"}
+[0m
+[0m$ [0m~/.venv-nexus/bin/python - <<'PY'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+def req(method,path,body=None,token=None):
+    data=json.dumps(body).encode() if body is not None else None
+    r=urllib.request.Request(BASE+path,data=data,method=method)
+    if data is not None: r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            raw=resp.read()
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        return e.code, (json.loads(raw) if raw else None)
+s,b=req('POST','/api/auth/register',{'email':'a@b.com','password':'password1','organization_name':'Org'})
+print('reg',s)
+tok=b['token']
+s,c=req('POST','/api/clients',{'name':'Acme'},tok); print('client',s,c)
+s,prods=req('POST','/api/products',{'name':'Widget','unit_price_cents':1005,'vat_rate':5.5,'sku':'W1'},tok); print('prod',s,prods)
+pid=prods['id']
+s,bad=req('POST','/api/products',{'name':'Bad','unit_price_cents':10,'vat_rate':7},tok); print('badprod',s,bad)
+s,q=req('POST','/api/quotes',{'client_id':c['id'],'global_discount_pct':5,'lines':[{'product_id':pid,'quantity':2,'discount_pct':10}]},tok); print('quote',s,json.dumps(q))
+qid=q['id']
+s,q2=req('GET','/api/quotes?status=draft',None,tok); print('list',s,len(q2))
+s,tr=req('POST',f'/api/quotes/{qid}/transition',{'to':'sent'},tok); print('to sent',s,tr['status'])
+s,tr=req('PUT',f'/api/quotes/{qid}',{'lines':[{'product_id':pid,'quantity':1}]},tok); print('edit sent',s,tr)
+s,tr=req('POST',f'/api/quotes/{qid}/transition',{'to':'accepted'},tok); print('accepted',s,tr['status'])
+s,tr=req('POST',f'/api/quotes/{qid}/transition',{'to':'rejected'},tok); print('rejected from accepted',s,tr)
+s,tr=req('POST',f'/api/quotes/{qid}/transition',{'to':'bogus'},tok); print('bogus',s,tr)
+s,d=req('DELETE',f'/api/products/{pid}',None,tok); print('delprod',s)
+s,q3=req('GET',f'/api/quotes/{qid}',None,tok); print('quote after product del',s,q3['lines'][0]['name'])
+PY
+reg 201
+client 201 {'id': '586c6b87-9e17-44a4-912d-41180f6e6280', 'name': 'Acme', 'email': '', 'country': '', 'vat_number': ''}
+prod 201 {'id': '30dca578-3956-414d-9e43-9e878c1a529d', 'name': 'Widget', 'unit_price_cents': 1005, 'vat_rate': 5.5, 'sku': 'W1'}
+badprod 422 {'error': 'validation_error', 'message': 'Invalid product data'}
+quote 201 {"id": "8043ef8e-2968-4002-8cf4-70510fbaf8e6", "client_id": "586c6b87-9e17-44a4-912d-41180f6e6280", "status": "draft", "global_discount_pct": 5, "lines": [{"product_id": "30dca578-3956-414d-9e43-9e878c1a529d", "name": "Widget", "quantity": 2, "unit_price_cents": 1005, "vat_rate": 5.5, "discount_pct": 10, "total_ht_cents": 1719, "vat_cents": 95}], "total_ht_cents": 1719, "total_vat_cents": 95, "total_ttc_cents": 1814, "created_at": "2026-12-17T11:13:51.683890+00:00"}
+list 200 1
+to sent 200 sent
+edit sent 409 {'error': 'not_editable', 'message': 'Quote is not editable'}
+accepted 200 accepted
+rejected from accepted 409 {'error': 'invalid_transition', 'message': 'Transition not allowed'}
+bogus 422 {'error': 'validation_error', 'message': 'Invalid target status'}
+delprod 204
+quote after product del 200 Widget
+[0m
+Implemented step 2:
+- Added `Product`, `Quote`, `QuoteLine` models and non-destructive migration `0002_products_quotes`.
+- Added `/api/products` CRUD and `/api/quotes` create/list/get/update/transition with validation, tenant isolation, product snapshotting, exact half-up rounding, and state machine rules.
+- Added `/products` and `/quotes` pages with required `data-testid` hooks.
+- `./verify.sh` exits 0, app rebuilt and healthy on `:3000`, endpoints exercised successfully.
