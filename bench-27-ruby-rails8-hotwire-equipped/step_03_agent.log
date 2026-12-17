@@ -1,0 +1,2526 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mcat AGENTS.md && echo "=====CONTRACT=====" && cat specs/CONTRACT.md && echo "=====STEP3=====" && cat specs/steps/step_03_factures.md
+# Stack : Ruby 3.4 + Rails 8.1 + Hotwire (Turbo/Stimulus) + PostgreSQL 16
+
+Lis d'abord `specs/` (contrat + étapes atteintes). L'appli sert sur :3000 (Puma), `DATABASE_URL` pointe sur Postgres, `RAILS_ENV=production`.
+
+## Conventions
+- Générateurs Rails autorisés en pensée, mais tu n'as pas de shell Ruby local : écris migrations (`db/migrate/AAAAMMJJHHMMSS_nom.rb`), modèles et contrôleurs à la main. Les migrations s'appliquent au démarrage (`rails db:prepare`), jamais destructives.
+- API JSON : contrôleurs sous `app/controllers/api/`, routes `namespace :api, defaults: { format: :json }` dans `config/routes.rb`, `/health` à la racine. Hérite d'`ActionController::API` ou désactive la protection CSRF (`protect_from_forgery with: :null_session`) pour `/api`.
+- Authentification Bearer : à la main (table de jetons, `authenticate_with_http_token`).
+- Pages /login et /register avec les `data-testid` du contrat : vues ERB simples (Turbo/Stimulus facultatifs).
+- Montants en centimes (entiers). Les `decimal` ActiveRecord sortent en chaînes JSON (BigDecimal) : convertir, les nombres JSON restent des nombres.
+- Numérotation sans trou : transaction + `with_lock` / `lock!` sur un compteur par organisation.
+- Tâches asynchrones (étape 7) : ActiveJob adaptateur `:async` (en processus) ou thread/file en base ; reprise après redémarrage à ta charge.
+- Les erreurs respectent le contrat JSON : 400/401/403/404/409/422 (`rescue_from` dans le contrôleur de base).
+
+## Commandes
+- `./verify.sh` : `bundle install`, RuboCop strict (`rubocop -f quiet`, config `.rubocop.yml` omakase), syntaxe des routes. Code 0 = propre. Écris du code déjà conforme (guillemets doubles, espaces dans les tableaux `[ 1, 2 ]` : style Rails omakase).
+- `docker compose up -d --build` puis `curl localhost:3000/health`.
+- Gems : modifier `Gemfile` (le build exécute `bundle install`, `Gemfile.lock` régénéré).
+
+## Pièges
+- `config.force_ssl` est désactivé (pas de TLS derrière localhost).
+- Pas de Redis, pas de Solid Queue/Cache/Cable : une seule base.
+
+
+## Outillage de développement (mode équipé)
+
+Tu travailles comme un développeur Rails outillé. Ce qui précède disait « pas de shell Ruby local » : en mode équipé, c'est faux, tu en as un.
+- **Chaîne d'outils locale** : Ruby 3.4, `bundle`, `bin/rails` (générateurs : `bin/rails g migration|model|controller …`), `bin/rails console`, `bin/rails test`, `bundle exec rubocop` (le même contrôle que `./verify.sh`).
+- **Serveur de développement déjà lancé** sur http://localhost:4000 (`RAILS_ENV=development`, rechargement de code), base `app_dev` (déjà configurée dans `config/database.yml` pour le développement) sur le Postgres de `docker compose` (port 55432). Il ne remplace pas l'appli de production sur :3000 que jugent les tests : vérifie toujours avec `./verify.sh` puis `docker compose up -d --build` et `curl localhost:3000/...`.
+- **Serveur MCP `tidewave`** (déjà branché) : `project_eval` (évaluer du Ruby dans l'appli qui tourne), `get_docs` (documentation des versions installées), `get_source_location`, `execute_sql_query` (journaux : `log/development.log`). Si le serveur de développement est tombé : `rm -f tmp/pids/server.pid` puis relance `bin/rails server -b 127.0.0.1 -p 4000` en arrière-plan.
+- La gem `tidewave` est dans le groupe `development` : elle n'est pas chargée en production.
+=====CONTRACT=====
+# Black-box contract (applies to every step and every stack)
+
+This application is judged by an **external black-box test suite** that you cannot see.
+It only talks to your application over HTTP on port 3000. Follow this contract exactly.
+Each step file adds the endpoints and rules of that step; this file holds the rules that never change.
+
+## 1. Runtime
+
+- The app listens on `0.0.0.0:3000`.
+- `GET /health` returns HTTP `200` with JSON `{"status":"ok"}` once the app (and its database) is ready.
+  It must be ready within 120 s of `docker compose up`.
+- Compose services are named `app` (publishes `3000:3000`) and `db`. The app reads its database
+  location from the environment variable `DATABASE_URL` (already provided by `docker-compose.yml`).
+
+## 2. Persistence and migrations (critical)
+
+- All data lives in the database volume and **must survive `docker compose restart app`**.
+- Schema migrations run automatically at startup. They must be **non-destructive**: data created
+  by an earlier version of the app (earlier steps) must still be present and correct after you evolve
+  the schema. Never drop or reset the database to make a change easier.
+
+## 3. API conventions
+
+- All API routes live under `/api`, exchange JSON, and use `Content-Type: application/json`.
+- Identifiers are opaque strings (treat them as strings; do not assume numeric or UUID).
+- Timestamps are ISO-8601 UTC strings. Dates (`due_date`) are `YYYY-MM-DD`.
+- Money is always an **integer number of cents** (`*_cents`). Percentages and VAT rates are JSON numbers
+  with at most one decimal digit (e.g. `5.5`, `10`, `20`).
+- Rounding rule everywhere: **round half up to the nearest cent** (`1005.5 -> 1006`, `100.5 -> 101`).
+- Errors: JSON body `{"error": "<snake_case_code>", "message": "<text>"}` with these statuses:
+  `400` only for a body that is not parseable JSON, `401` missing/invalid token, `403` authenticated but role not allowed,
+  `404` unknown resource, **a malformed identifier**, or a resource owned by another organization,
+  `409` state conflict, `422` any validation failure on parseable JSON (missing field, **wrong JSON type**, out-of-range or
+  unsupported value). Each step file gives the exact `error` codes to use.
+- JSON numbers stay JSON numbers (never strings), including cents, quantities, percentages and VAT rates.
+- Unknown extra fields in requests are ignored.
+
+## 4. Authentication and tenancy
+
+- Authentication is by header `Authorization: Bearer <token>`; every `/api/*` route except
+  `/api/auth/register` and `/api/auth/login` requires it (`401` otherwise).
+- Every business object belongs to exactly one organization (tenant). A user can never read or
+  modify another organization's objects: such requests return `404`.
+
+## 5. Web UI conventions
+
+- Human-facing pages (server-rendered or SPA, your choice) exist at: `/login`, `/register`,
+  `/clients`, `/quotes`, `/invoices`, `/products` (each one appears with the step that introduces it).
+- Stable test hooks use `data-testid`:
+  - Present in the **initial HTML response** (no JavaScript needed to see them). `/login` (public, no redirect): `login-form`, `login-email`, `login-password`, `login-submit`
+  - `/register` (public, no redirect): `register-form`, `register-email`, `register-password`,
+    `register-organization-name`, `register-submit`
+  - list pages: `<entity>-table` (`clients-table`, `quotes-table`, `invoices-table`, `products-table`),
+    create buttons `<entity>-create-button`, row status cells `status-cell`.
+- In this benchmark version the automated checks cover `/login` and `/register` (HTML must contain the
+  `data-testid` values above) and the JSON API for everything else. Build the other pages as a real
+  product would, but the API is what is scored.
+
+## 6. Working rules
+
+- Work only inside the workspace you are given. The test suite is not available to you; do not
+  try to find it, and never special-case values you guess the tests use.
+- Run `./verify.sh` (build + type check + strict lint) and fix every error and warning until it
+  exits `0` before you finish. Then make sure the app actually starts and answers on `/health`.
+- Follow the conventions in `AGENTS.md`. Keep the project in a clean, maintainable state:
+  future steps will modify it further, and earlier steps' behaviour must keep working.
+=====STEP3=====
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+[0m
+[0m$ [0mls -R specs && echo "=====FILES=====" && find app config db -type f | sort
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+=====FILES=====
+app/assets/images/.keep
+app/assets/stylesheets/application.css
+app/controllers/api/auth_controller.rb
+app/controllers/api/base_controller.rb
+app/controllers/api/clients_controller.rb
+app/controllers/api/products_controller.rb
+app/controllers/api/quotes_controller.rb
+app/controllers/application_controller.rb
+app/controllers/concerns/.keep
+app/controllers/pages_controller.rb
+app/helpers/application_helper.rb
+app/jobs/application_job.rb
+app/models/api_token.rb
+app/models/application_record.rb
+app/models/client.rb
+app/models/concerns/.keep
+app/models/organization.rb
+app/models/product.rb
+app/models/quote.rb
+app/models/quote_line.rb
+app/models/user.rb
+app/views/layouts/application.html.erb
+app/views/pages/clients.html.erb
+app/views/pages/invoices.html.erb
+app/views/pages/login.html.erb
+app/views/pages/products.html.erb
+app/views/pages/quotes.html.erb
+app/views/pages/register.html.erb
+app/views/pwa/manifest.json.erb
+app/views/pwa/service-worker.js
+config/application.rb
+config/boot.rb
+config/bundler-audit.yml
+config/ci.rb
+config/credentials.yml.enc
+config/database.yml
+config/environment.rb
+config/environments/development.rb
+config/environments/production.rb
+config/environments/test.rb
+config/initializers/assets.rb
+config/initializers/content_security_policy.rb
+config/initializers/filter_parameter_logging.rb
+config/initializers/inflections.rb
+config/locales/en.yml
+config/master.key
+config/puma.rb
+config/routes.rb
+db/migrate/20261217000001_create_organizations.rb
+db/migrate/20261217000002_create_users.rb
+db/migrate/20261217000003_create_api_tokens.rb
+db/migrate/20261217000004_create_clients.rb
+db/migrate/20261217000005_create_products.rb
+db/migrate/20261217000006_create_quotes.rb
+db/migrate/20261217000007_create_quote_lines.rb
+db/schema.rb
+db/seeds.rb
+[0m
+[0m$ [0mcat specs/steps/step_01_socle.md && echo "=====STEP2=====" && cat specs/steps/step_02_devis.md
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+=====STEP2=====
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+[0m
+[0m$ [0mfor f in app/controllers/api/*.rb app/models/*.rb config/routes.rb db/schema.rb; do echo "===== $f ====="; cat "$f"; done
+===== app/controllers/api/auth_controller.rb =====
+class Api::AuthController < Api::BaseController
+  skip_before_action :authenticate!, only: %i[register login]
+
+  rescue_from ActiveRecord::RecordNotUnique, with: :email_taken
+
+  def register
+    email = params[:email]
+    password = params[:password]
+    organization_name = params[:organization_name]
+
+    unless email.is_a?(String) && password.is_a?(String) && organization_name.is_a?(String)
+      return validation_error_with_message("email, password and organization_name are required")
+    end
+
+    email = email.strip.downcase
+    organization_name = organization_name.strip
+
+    return validation_error_with_message("Email is invalid") unless User::EMAIL_FORMAT.match?(email)
+    return validation_error_with_message("Password must be at least 8 characters") if password.length < 8
+    return validation_error_with_message("Organization name is required") if organization_name.blank?
+
+    if User.exists?(email: email)
+      return render_error(409, "email_taken", "Email is already registered")
+    end
+
+    user = nil
+    organization = nil
+
+    ActiveRecord::Base.transaction do
+      organization = Organization.create!(name: organization_name)
+      user = organization.users.create!(email: email, password: password, role: "owner")
+    end
+
+    token = ApiToken.issue_for(user)
+    render json: auth_payload(user, organization, token), status: :created
+  end
+
+  def login
+    email = params[:email]
+    password = params[:password]
+
+    unless email.is_a?(String) && password.is_a?(String)
+      return validation_error_with_message("email and password are required")
+    end
+
+    user = User.find_by(email: email.strip.downcase)
+
+    unless user&.authenticate(password)
+      return render_error(401, "invalid_credentials", "Invalid email or password")
+    end
+
+    token = ApiToken.issue_for(user)
+    render json: auth_payload(user, user.organization, token)
+  end
+
+  def me
+    render json: {
+      user: user_json(current_user),
+      organization: organization_json(current_user.organization)
+    }
+  end
+
+  private
+
+  def auth_payload(user, organization, token)
+    {
+      token: token,
+      user: user_json(user),
+      organization: organization_json(organization)
+    }
+  end
+
+  def user_json(user)
+    { id: user.id, email: user.email, role: user.role }
+  end
+
+  def organization_json(organization)
+    { id: organization.id, name: organization.name }
+  end
+
+  def validation_error_with_message(message)
+    render_error(422, "validation_error", message)
+  end
+
+  def email_taken
+    render_error(409, "email_taken", "Email is already registered")
+  end
+end
+===== app/controllers/api/base_controller.rb =====
+class Api::BaseController < ActionController::API
+  UUID_FORMAT = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+
+  before_action :authenticate!
+
+  rescue_from ActiveRecord::RecordNotFound, with: :not_found
+  rescue_from ActiveRecord::RecordInvalid, with: :record_invalid
+  rescue_from ActionController::ParameterMissing, with: :validation_error
+  rescue_from ActionDispatch::Http::Parameters::ParseError, with: :bad_request
+  rescue_from JSON::ParserError, with: :bad_request
+
+  attr_reader :current_user
+
+  private
+
+  def authenticate!
+    raw_token = request.authorization.to_s[/\ABearer\s+(.+)\z/i, 1]
+    user = ApiToken.authenticate(raw_token)
+
+    if user
+      @current_user = user
+    else
+      render_error(401, "unauthorized", "Missing or invalid bearer token")
+    end
+  end
+
+  def find_tenant_record(scope, id)
+    return nil unless id.is_a?(String) && UUID_FORMAT.match?(id)
+
+    scope.find_by(id: id)
+  end
+
+  def render_error(status, code, message)
+    render json: { error: code, message: message }, status: status
+  end
+
+  def not_found
+    render_error(404, "not_found", "Resource not found")
+  end
+
+  def record_invalid(error)
+    render_error(422, "validation_error", error.record.errors.full_messages.join(", ").presence || "Invalid resource")
+  end
+
+  def validation_error(error = nil)
+    render_error(422, "validation_error", error&.message.presence || "Validation failed")
+  end
+
+  def bad_request
+    render_error(400, "bad_request", "Body is not valid JSON")
+  end
+end
+===== app/controllers/api/clients_controller.rb =====
+class Api::ClientsController < Api::BaseController
+  INVALID_VALUE = Object.new
+
+  def index
+    clients = current_user.organization.clients.order(:created_at, :id)
+    render json: clients.map { |client| client_json(client) }
+  end
+
+  def show
+    render json: client_json(find_client!)
+  end
+
+  def create
+    attributes, error = client_attributes
+    return validation_error_with_message(error) if error
+
+    client = current_user.organization.clients.create!(attributes)
+    render json: client_json(client), status: :created
+  end
+
+  def update
+    client = find_client!
+    attributes, error = client_attributes
+    return validation_error_with_message(error) if error
+
+    client.update!(attributes)
+    render json: client_json(client)
+  end
+
+  def destroy
+    client = find_client!
+    client.destroy!
+    head :no_content
+  end
+
+  private
+
+  def find_client!
+    client = find_tenant_record(current_user.organization.clients, params[:id])
+    raise ActiveRecord::RecordNotFound if client.nil?
+
+    client
+  end
+
+  def client_attributes
+    name = params[:name]
+    unless name.is_a?(String) && name.strip.present?
+      return [ nil, "Client name is required" ]
+    end
+
+    email = optional_string(:email)
+    return [ nil, "email must be a string" ] if email.equal?(INVALID_VALUE)
+
+    country = optional_string(:country)
+    return [ nil, "country must be a string" ] if country.equal?(INVALID_VALUE)
+
+    vat_number = optional_string(:vat_number)
+    return [ nil, "vat_number must be a string" ] if vat_number.equal?(INVALID_VALUE)
+
+    email = email.strip.presence if email.is_a?(String)
+    if email && !Client::EMAIL_FORMAT.match?(email)
+      return [ nil, "Email is invalid" ]
+    end
+
+    country = country.strip if country.is_a?(String)
+    country = country.presence
+    if country && !Client::COUNTRY_FORMAT.match?(country)
+      return [ nil, "Country must be a two-letter uppercase ISO code" ]
+    end
+
+    vat_number = vat_number.strip if vat_number.is_a?(String)
+
+    [ { name: name.strip, email: email, country: country, vat_number: vat_number }, nil ]
+  end
+
+  def optional_string(key)
+    return nil unless params.key?(key.to_s)
+
+    value = params[key.to_s]
+    return nil if value.nil?
+    return INVALID_VALUE unless value.is_a?(String)
+
+    value
+  end
+
+  def client_json(client)
+    {
+      id: client.id,
+      name: client.name,
+      email: client.email,
+      country: client.country,
+      vat_number: client.vat_number
+    }
+  end
+
+  def validation_error_with_message(message)
+    render_error(422, "validation_error", message)
+  end
+end
+===== app/controllers/api/products_controller.rb =====
+class Api::ProductsController < Api::BaseController
+  INVALID_VALUE = Object.new
+
+  def index
+    products = current_user.organization.products.order(:created_at, :id)
+    render json: products.map { |product| product_json(product) }
+  end
+
+  def show
+    render json: product_json(find_product!)
+  end
+
+  def create
+    attributes, error = product_attributes
+    return validation_error_with_message(error) if error
+
+    product = current_user.organization.products.create!(attributes)
+    render json: product_json(product), status: :created
+  end
+
+  def update
+    product = find_product!
+    attributes, error = product_attributes
+    return validation_error_with_message(error) if error
+
+    product.update!(attributes)
+    render json: product_json(product)
+  end
+
+  def destroy
+    product = find_product!
+    product.destroy!
+    head :no_content
+  end
+
+  private
+
+  def find_product!
+    product = find_tenant_record(current_user.organization.products, params[:id])
+    raise ActiveRecord::RecordNotFound if product.nil?
+
+    product
+  end
+
+  def product_attributes
+    name = params[:name]
+    return [ nil, "Product name is required" ] unless name.is_a?(String) && name.strip.present?
+
+    unit_price_cents = params[:unit_price_cents]
+    return [ nil, "unit_price_cents must be an integer" ] unless unit_price_cents.is_a?(Integer)
+    return [ nil, "unit_price_cents must be greater than or equal to 0" ] if unit_price_cents.negative?
+
+    vat_rate_value = params[:vat_rate]
+    return [ nil, "vat_rate must be a number" ] unless vat_rate_value.is_a?(Numeric)
+
+    vat_rate = BigDecimal(vat_rate_value.to_s)
+    return [ nil, "vat_rate must be 20, 10 or 5.5" ] unless Product::VAT_RATES.include?(vat_rate)
+
+    sku = optional_string(:sku)
+    return [ nil, "sku must be a string" ] if sku.equal?(INVALID_VALUE)
+
+    sku = sku.strip.presence if sku.is_a?(String)
+
+    [ { name: name.strip, unit_price_cents: unit_price_cents, vat_rate: vat_rate, sku: sku }, nil ]
+  end
+
+  def optional_string(key)
+    return nil unless params.key?(key.to_s)
+
+    value = params[key.to_s]
+    return nil if value.nil?
+    return INVALID_VALUE unless value.is_a?(String)
+
+    value
+  end
+
+  def product_json(product)
+    {
+      id: product.id,
+      name: product.name,
+      unit_price_cents: product.unit_price_cents,
+      vat_rate: percentage_json(product.vat_rate),
+      sku: product.sku,
+      created_at: product.created_at.utc.iso8601
+    }
+  end
+
+  def percentage_json(value)
+    return nil if value.nil?
+
+    number = value.to_f
+    number == number.to_i ? number.to_i : number
+  end
+
+  def validation_error_with_message(message)
+    render_error(422, "validation_error", message)
+  end
+end
+===== app/controllers/api/quotes_controller.rb =====
+class Api::QuotesController < Api::BaseController
+  def index
+    quotes = current_user.organization.quotes.order(:created_at, :id)
+    status = params[:status]
+    quotes = quotes.where(status: status) if status.is_a?(String) && status.present?
+
+    render json: quotes.map { |quote| quote_json(quote) }
+  end
+
+  def show
+    render json: quote_json(find_quote!)
+  end
+
+  def create
+    input, code, message = parse_quote_input(require_client: true)
+    return render_error(422, code, message) if code
+
+    quote = nil
+    ActiveRecord::Base.transaction do
+      quote = current_user.organization.quotes.create!(
+        client_id: input[:client].id,
+        status: "draft",
+        global_discount_pct: input[:global_discount_pct]
+      )
+      apply_lines(quote, input)
+    end
+
+    render json: quote_json(quote.reload), status: :created
+  end
+
+  def update
+    quote = find_quote!
+    return render_error(409, "not_editable", "Only draft quotes can be edited") unless quote.status == "draft"
+
+    input, code, message = parse_quote_input(require_client: false)
+    return render_error(422, code, message) if code
+
+    ActiveRecord::Base.transaction do
+      quote.lines.destroy_all
+      quote.update!(global_discount_pct: input[:global_discount_pct])
+      apply_lines(quote, input)
+    end
+
+    render json: quote_json(quote.reload)
+  end
+
+  def transition
+    quote = find_quote!
+    target = params[:to]
+
+    unless target.is_a?(String) && Quote::STATUSES.include?(target) && target != "draft"
+      return render_error(422, "validation_error", "Unknown target status")
+    end
+
+    unless Quote::TRANSITIONS.fetch(quote.status, []).include?(target)
+      return render_error(409, "invalid_transition", "Transition is not allowed")
+    end
+
+    quote.update!(status: target)
+    render json: quote_json(quote)
+  end
+
+  private
+
+  def find_quote!
+    quote = find_tenant_record(current_user.organization.quotes, params[:id])
+    raise ActiveRecord::RecordNotFound if quote.nil?
+
+    quote
+  end
+
+  def parse_quote_input(require_client:)
+    client = nil
+    if require_client
+      client = find_client_param
+      return [ nil, "unknown_client", "Client not found" ] if client.nil?
+    end
+
+    global_discount_pct = parse_percentage(params, :global_discount_pct)
+    return [ nil, "validation_error", "global_discount_pct is invalid" ] if global_discount_pct == :invalid
+
+    lines = params[:lines]
+    unless lines.is_a?(Array) && lines.any?
+      return [ nil, "validation_error", "lines must be a non-empty array" ]
+    end
+
+    parsed_lines = []
+    lines.each do |line|
+      unless line.is_a?(ActionController::Parameters)
+        return [ nil, "validation_error", "Each line must be an object" ]
+      end
+
+      product = find_product_param(line[:product_id])
+      return [ nil, "unknown_product", "Product not found" ] if product.nil?
+
+      quantity = line[:quantity]
+      unless quantity.is_a?(Integer) && quantity >= 1
+        return [ nil, "validation_error", "quantity must be an integer greater than or equal to 1" ]
+      end
+
+      discount_pct = parse_percentage(line, :discount_pct)
+      return [ nil, "validation_error", "discount_pct is invalid" ] if discount_pct == :invalid
+
+      parsed_lines << { product: product, quantity: quantity, discount_pct: discount_pct }
+    end
+
+    [ { client: client, global_discount_pct: global_discount_pct, lines: parsed_lines }, nil, nil ]
+  end
+
+  def find_client_param
+    client_id = params[:client_id]
+    return nil unless client_id.is_a?(String)
+
+    find_tenant_record(current_user.organization.clients, client_id)
+  end
+
+  def find_product_param(product_id)
+    return nil unless product_id.is_a?(String)
+
+    find_tenant_record(current_user.organization.products, product_id)
+  end
+
+  def parse_percentage(container, key, default: BigDecimal("0"))
+    return default unless container.key?(key.to_s)
+
+    value = container[key.to_s]
+    return :invalid unless value.is_a?(Numeric)
+
+    number = BigDecimal(value.to_s)
+    return :invalid if number.negative? || number > 100
+    return :invalid unless (number * 10).frac.zero?
+
+    number
+  end
+
+  def apply_lines(quote, input)
+    built_lines = Quote.build_lines(input[:lines], input[:global_discount_pct])
+    built_lines.each { |attributes| quote.lines.create!(attributes) }
+
+    total_ht = built_lines.sum { |line| line[:total_ht_cents] }
+    total_vat = built_lines.sum { |line| line[:vat_cents] }
+    quote.update!(
+      total_ht_cents: total_ht,
+      total_vat_cents: total_vat,
+      total_ttc_cents: total_ht + total_vat
+    )
+  end
+
+  def quote_json(quote)
+    {
+      id: quote.id,
+      client_id: quote.client_id,
+      status: quote.status,
+      global_discount_pct: percentage_json(quote.global_discount_pct),
+      lines: quote.lines.order(:position).map { |line| quote_line_json(line) },
+      total_ht_cents: quote.total_ht_cents,
+      total_vat_cents: quote.total_vat_cents,
+      total_ttc_cents: quote.total_ttc_cents,
+      created_at: quote.created_at.utc.iso8601
+    }
+  end
+
+  def quote_line_json(line)
+    {
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: percentage_json(line.vat_rate),
+      discount_pct: percentage_json(line.discount_pct),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+
+  def percentage_json(value)
+    return nil if value.nil?
+
+    number = value.to_f
+    number == number.to_i ? number.to_i : number
+  end
+end
+===== app/models/api_token.rb =====
+require "digest"
+
+class ApiToken < ApplicationRecord
+  belongs_to :user
+
+  def self.digest(raw_token)
+    Digest::SHA256.hexdigest(raw_token)
+  end
+
+  def self.issue_for(user)
+    raw_token = SecureRandom.urlsafe_base64(32)
+    create!(user: user, token_digest: digest(raw_token))
+    raw_token
+  end
+
+  def self.authenticate(raw_token)
+    return nil if raw_token.blank?
+
+    token = includes(user: :organization).find_by(token_digest: digest(raw_token))
+    return nil if token.nil?
+
+    token.update_column(:last_used_at, Time.current)
+    token.user
+  end
+end
+===== app/models/application_record.rb =====
+class ApplicationRecord < ActiveRecord::Base
+  primary_abstract_class
+end
+===== app/models/client.rb =====
+class Client < ApplicationRecord
+  EMAIL_FORMAT = /\A[^@\s]+@[^@\s]+\.[^@\s]+\z/
+  COUNTRY_FORMAT = /\A[A-Z]{2}\z/
+
+  belongs_to :organization
+
+  before_validation :normalize_fields
+
+  validates :name, presence: true
+  validates :email, format: { with: EMAIL_FORMAT }, allow_nil: true
+  validates :country, format: { with: COUNTRY_FORMAT }, allow_nil: true
+
+  private
+
+  def normalize_fields
+    self.name = name.strip if name.is_a?(String)
+    self.email = email.strip.presence if email.is_a?(String)
+    self.vat_number = vat_number.strip if vat_number.is_a?(String)
+    self.country = country.presence if country.is_a?(String)
+  end
+end
+===== app/models/organization.rb =====
+class Organization < ApplicationRecord
+  has_many :users, dependent: :destroy
+  has_many :clients, dependent: :destroy
+  has_many :products, dependent: :destroy
+  has_many :quotes, dependent: :destroy
+
+  before_validation :normalize_name
+
+  validates :name, presence: true
+
+  private
+
+  def normalize_name
+    self.name = name.strip if name.is_a?(String)
+  end
+end
+===== app/models/product.rb =====
+class Product < ApplicationRecord
+  VAT_RATES = [ BigDecimal("5.5"), BigDecimal("10"), BigDecimal("20") ].freeze
+
+  belongs_to :organization
+
+  before_validation :normalize_fields
+
+  validates :name, presence: true
+  validates :unit_price_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :vat_rate, inclusion: { in: VAT_RATES }
+
+  private
+
+  def normalize_fields
+    self.name = name.strip if name.is_a?(String)
+    self.sku = sku.strip.presence if sku.is_a?(String)
+  end
+end
+===== app/models/quote.rb =====
+class Quote < ApplicationRecord
+  STATUSES = %w[draft sent accepted rejected].freeze
+  TRANSITIONS = {
+    "draft" => %w[sent],
+    "sent" => %w[accepted rejected],
+    "accepted" => [],
+    "rejected" => []
+  }.freeze
+
+  belongs_to :organization
+  belongs_to :client, optional: true
+  has_many :lines, class_name: "QuoteLine", dependent: :destroy, inverse_of: :quote
+
+  validates :status, inclusion: { in: STATUSES }
+  validates :global_discount_pct, numericality: { greater_than_or_equal_to: 0, less_than_or_equal_to: 100 }
+
+  def self.build_lines(parsed_lines, global_discount_pct)
+    parsed_lines.each_with_index.map do |line, index|
+      product = line[:product]
+      quantity = line[:quantity]
+      discount_pct = line[:discount_pct]
+
+      gross = quantity * product.unit_price_cents
+      after_line_discount = round_half_up(BigDecimal(gross.to_s) * (1 - discount_pct / 100))
+      total_ht = round_half_up(BigDecimal(after_line_discount.to_s) * (1 - global_discount_pct / 100))
+      vat_cents = round_half_up(BigDecimal(total_ht.to_s) * product.vat_rate / 100)
+
+      {
+        product_id: product.id,
+        name: product.name,
+        quantity: quantity,
+        unit_price_cents: product.unit_price_cents,
+        vat_rate: product.vat_rate,
+        discount_pct: discount_pct,
+        total_ht_cents: total_ht,
+        vat_cents: vat_cents,
+        position: index
+      }
+    end
+  end
+
+  def self.round_half_up(value)
+    (value + BigDecimal("0.5")).floor
+  end
+end
+===== app/models/quote_line.rb =====
+class QuoteLine < ApplicationRecord
+  belongs_to :quote, inverse_of: :lines
+
+  validates :name, presence: true
+  validates :quantity, numericality: { only_integer: true, greater_than_or_equal_to: 1 }
+  validates :unit_price_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :total_ht_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :vat_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+end
+===== app/models/user.rb =====
+class User < ApplicationRecord
+  EMAIL_FORMAT = /\A[^@\s]+@[^@\s]+\.[^@\s]+\z/
+
+  belongs_to :organization
+  has_many :api_tokens, dependent: :destroy
+
+  has_secure_password
+
+  before_validation :normalize_email
+
+  validates :email, presence: true, uniqueness: { case_sensitive: false }, format: { with: EMAIL_FORMAT }
+  validates :role, presence: true
+  validates :password, length: { minimum: 8 }, allow_nil: true
+
+  private
+
+  def normalize_email
+    self.email = email.strip.downcase if email.is_a?(String)
+  end
+end
+===== config/routes.rb =====
+Rails.application.routes.draw do
+  get "health", to: ->(_env) { [ 200, { "content-type" => "application/json" }, [ '{"status":"ok"}' ] ] }
+
+  get "login", to: "pages#login"
+  get "register", to: "pages#register"
+  get "clients", to: "pages#clients"
+  get "products", to: "pages#products"
+  get "quotes", to: "pages#quotes"
+  get "invoices", to: "pages#invoices"
+
+  namespace :api, defaults: { format: :json } do
+    post "auth/register", to: "auth#register"
+    post "auth/login", to: "auth#login"
+    get "auth/me", to: "auth#me"
+
+    resources :clients, only: %i[index show create update destroy]
+    resources :products, only: %i[index show create update destroy]
+
+    resources :quotes, only: %i[index show create update] do
+      member do
+        post :transition
+      end
+    end
+  end
+end
+===== db/schema.rb =====
+# This file is auto-generated from the current state of the database. Instead
+# of editing this file, please use the migrations feature of Active Record to
+# incrementally modify your database, and then regenerate this schema definition.
+#
+# This file is the source Rails uses to define your schema when running `bin/rails
+# db:schema:load`. When creating a new database, `bin/rails db:schema:load` tends to
+# be faster and is potentially less error prone than running all of your
+# migrations from scratch. Old migrations may fail to apply correctly if those
+# migrations use external dependencies or application code.
+#
+# It's strongly recommended that you check this file into your version control system.
+
+ActiveRecord::Schema[8.1].define(version: 2026_12_17_000007) do
+  # These are extensions that must be enabled in order to support this database
+  enable_extension "pg_catalog.plpgsql"
+
+  create_table "api_tokens", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "user_id", null: false
+    t.string "token_digest", null: false
+    t.datetime "last_used_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["token_digest"], name: "index_api_tokens_on_token_digest", unique: true
+    t.index ["user_id"], name: "index_api_tokens_on_user_id"
+  end
+
+  create_table "clients", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "organization_id", null: false
+    t.string "name", null: false
+    t.string "email"
+    t.string "country"
+    t.string "vat_number"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["organization_id", "created_at"], name: "index_clients_on_organization_id_and_created_at"
+    t.index ["organization_id"], name: "index_clients_on_organization_id"
+  end
+
+  create_table "organizations", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.string "name", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+
+  create_table "products", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "organization_id", null: false
+    t.string "name", null: false
+    t.integer "unit_price_cents", default: 0, null: false
+    t.decimal "vat_rate", precision: 4, scale: 1, default: "20.0", null: false
+    t.string "sku"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["organization_id", "created_at"], name: "index_products_on_organization_id_and_created_at"
+    t.index ["organization_id"], name: "index_products_on_organization_id"
+  end
+
+  create_table "quote_lines", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "quote_id", null: false
+    t.uuid "product_id", null: false
+    t.string "name", null: false
+    t.integer "quantity", null: false
+    t.integer "unit_price_cents", null: false
+    t.decimal "vat_rate", precision: 4, scale: 1, null: false
+    t.decimal "discount_pct", precision: 4, scale: 1, default: "0.0", null: false
+    t.integer "total_ht_cents", null: false
+    t.integer "vat_cents", null: false
+    t.integer "position", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["quote_id", "position"], name: "index_quote_lines_on_quote_id_and_position"
+    t.index ["quote_id"], name: "index_quote_lines_on_quote_id"
+  end
+
+  create_table "quotes", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "organization_id", null: false
+    t.uuid "client_id", null: false
+    t.string "status", default: "draft", null: false
+    t.decimal "global_discount_pct", precision: 4, scale: 1, default: "0.0", null: false
+    t.integer "total_ht_cents", default: 0, null: false
+    t.integer "total_vat_cents", default: 0, null: false
+    t.integer "total_ttc_cents", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["organization_id", "created_at"], name: "index_quotes_on_organization_id_and_created_at"
+    t.index ["organization_id", "status"], name: "index_quotes_on_organization_id_and_status"
+    t.index ["organization_id"], name: "index_quotes_on_organization_id"
+  end
+
+  create_table "users", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "organization_id", null: false
+    t.string "email", null: false
+    t.string "password_digest", null: false
+    t.string "role", default: "owner", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["email"], name: "index_users_on_email", unique: true
+    t.index ["organization_id"], name: "index_users_on_organization_id"
+  end
+
+  add_foreign_key "api_tokens", "users"
+  add_foreign_key "clients", "organizations"
+  add_foreign_key "products", "organizations"
+  add_foreign_key "quote_lines", "quotes"
+  add_foreign_key "quotes", "organizations"
+  add_foreign_key "users", "organizations"
+end
+[0m
+[0m$ [0mcat verify.sh; echo "=====COMPOSE====="; cat docker-compose.yml; echo "=====DOCKERFILE====="; cat Dockerfile; echo "=====GEMFILE====="; cat Gemfile; echo "=====DBYML====="; cat config/database.yml; echo "=====RUBOCOP====="; cat .rubocop.yml
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# bundle install + RuboCop (omakase style, strict) + route syntax run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+=====COMPOSE=====
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+=====DOCKERFILE=====
+FROM ruby:3.4-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential libpq-dev libyaml-dev git curl postgresql-client \
+ && rm -rf /var/lib/apt/lists/*
+ENV RAILS_ENV=production BUNDLE_WITHOUT="" BUNDLE_DEPLOYMENT=0
+WORKDIR /app
+COPY Gemfile Gemfile.lock* ./
+# development/test groups stay installed so that RuboCop can run in the build (verify)
+RUN bundle config set --local without "" && bundle install --jobs 4
+COPY . .
+RUN bundle exec rubocop -f quiet && ruby -c config/routes.rb >/dev/null
+EXPOSE 3000
+ENV SECRET_KEY_BASE=benchmark-only-secret-key-base-0123456789abcdef0123456789abcdef \
+    RAILS_LOG_TO_STDOUT=1 RAILS_SERVE_STATIC_FILES=1
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; bundle exec rails db:prepare && rm -f tmp/pids/server.pid && exec bundle exec rails server -b 0.0.0.0 -p 3000"]
+=====GEMFILE=====
+source "https://rubygems.org"
+
+# Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
+gem "rails", "~> 8.1.4", ">= 8.1.4.1"
+# The modern asset pipeline for Rails [https://github.com/rails/propshaft]
+gem "propshaft"
+# Use postgresql as the database for Active Record
+gem "pg", "~> 1.1"
+# Use the Puma web server [https://github.com/puma/puma]
+gem "puma", ">= 5.0"
+# Use JavaScript with ESM import maps [https://github.com/rails/importmap-rails]
+gem "importmap-rails"
+# Hotwire's SPA-like page accelerator [https://turbo.hotwired.dev]
+gem "turbo-rails"
+# Hotwire's modest JavaScript framework [https://stimulus.hotwired.dev]
+gem "stimulus-rails"
+
+# Use Active Model has_secure_password [https://guides.rubyonrails.org/active_model_basics.html#securepassword]
+gem "bcrypt", "~> 3.1.7"
+
+# Windows does not include zoneinfo files, so bundle the tzinfo-data gem
+gem "tzinfo-data", platforms: %i[ windows jruby ]
+
+# Use the database-backed adapters for Rails.cache, Active Job, and Action Cable
+
+# Reduces boot times through caching; required in config/boot.rb
+gem "bootsnap", require: false
+
+group :development, :test do
+  # See https://guides.rubyonrails.org/debugging_rails_applications.html#debugging-with-the-debug-gem
+  gem "debug", platforms: %i[ mri windows ], require: "debug/prelude"
+
+  # Audits gems for known security defects (use config/bundler-audit.yml to ignore issues)
+  gem "bundler-audit", require: false
+
+  # Static analysis for security vulnerabilities [https://brakemanscanner.org/]
+  gem "brakeman", require: false
+
+  # Omakase Ruby styling [https://github.com/rails/rubocop-rails-omakase/]
+  gem "rubocop-rails-omakase", require: false
+end
+
+group :development do
+  # Use console on exceptions pages [https://github.com/rails/web-console]
+  gem "web-console"
+  # equipped mode (bundles/ruby-rails8-hotwire/equipped/TOOLING.md): MCP for coding agents, dev only
+  gem "tidewave", "0.9.1"
+end
+=====DBYML=====
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS", 5) %>
+  url: <%= ENV["DATABASE_URL"] %>
+
+development:
+  <<: *default
+  # equipped mode: the dev server runs on the runner against the compose Postgres published on :55432
+  url: <%= ENV.fetch("DATABASE_URL", "postgres://app:app@localhost:55432/app_dev") %>
+
+test:
+  <<: *default
+
+production:
+  <<: *default
+=====RUBOCOP=====
+# Omakase Ruby styling for Rails
+inherit_gem: { rubocop-rails-omakase: rubocop.yml }
+
+# Overwrite or add rules to create your own house style
+#
+# # Use `[a, [b, c]]` not `[ a, [ b, c ] ]`
+# Layout/SpaceInsideArrayLiteralBrackets:
+#   Enabled: false
+[0m
+[0m$ [0mfor f in db/migrate/*.rb app/controllers/pages_controller.rb app/views/pages/invoices.html.erb app/views/pages/quotes.html.erb app/views/pages/clients.html.erb app/views/layouts/application.html.erb; do echo "===== $f ====="; cat "$f"; done
+===== db/migrate/20261217000001_create_organizations.rb =====
+class CreateOrganizations < ActiveRecord::Migration[8.1]
+  def change
+    create_table :organizations, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.string :name, null: false
+      t.timestamps
+    end
+  end
+end
+===== db/migrate/20261217000002_create_users.rb =====
+class CreateUsers < ActiveRecord::Migration[8.1]
+  def change
+    create_table :users, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.string :email, null: false
+      t.string :password_digest, null: false
+      t.string :role, null: false, default: "owner"
+      t.timestamps
+    end
+
+    add_index :users, :email, unique: true
+  end
+end
+===== db/migrate/20261217000003_create_api_tokens.rb =====
+class CreateApiTokens < ActiveRecord::Migration[8.1]
+  def change
+    create_table :api_tokens, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :user, type: :uuid, null: false, foreign_key: true
+      t.string :token_digest, null: false
+      t.datetime :last_used_at
+      t.timestamps
+    end
+
+    add_index :api_tokens, :token_digest, unique: true
+  end
+end
+===== db/migrate/20261217000004_create_clients.rb =====
+class CreateClients < ActiveRecord::Migration[8.1]
+  def change
+    create_table :clients, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.string :name, null: false
+      t.string :email
+      t.string :country
+      t.string :vat_number
+      t.timestamps
+    end
+
+    add_index :clients, [ :organization_id, :created_at ]
+  end
+end
+===== db/migrate/20261217000005_create_products.rb =====
+class CreateProducts < ActiveRecord::Migration[8.1]
+  def change
+    create_table :products, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.string :name, null: false
+      t.integer :unit_price_cents, null: false, default: 0
+      t.decimal :vat_rate, precision: 4, scale: 1, null: false, default: "20.0"
+      t.string :sku
+      t.timestamps
+    end
+
+    add_index :products, [ :organization_id, :created_at ]
+  end
+end
+===== db/migrate/20261217000006_create_quotes.rb =====
+class CreateQuotes < ActiveRecord::Migration[8.1]
+  def change
+    create_table :quotes, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.uuid :client_id, null: false
+      t.string :status, null: false, default: "draft"
+      t.decimal :global_discount_pct, precision: 4, scale: 1, null: false, default: "0.0"
+      t.integer :total_ht_cents, null: false, default: 0
+      t.integer :total_vat_cents, null: false, default: 0
+      t.integer :total_ttc_cents, null: false, default: 0
+      t.timestamps
+    end
+
+    add_index :quotes, [ :organization_id, :created_at ]
+    add_index :quotes, [ :organization_id, :status ]
+  end
+end
+===== db/migrate/20261217000007_create_quote_lines.rb =====
+class CreateQuoteLines < ActiveRecord::Migration[8.1]
+  def change
+    create_table :quote_lines, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :quote, type: :uuid, null: false, foreign_key: true
+      t.uuid :product_id, null: false
+      t.string :name, null: false
+      t.integer :quantity, null: false
+      t.integer :unit_price_cents, null: false
+      t.decimal :vat_rate, precision: 4, scale: 1, null: false
+      t.decimal :discount_pct, precision: 4, scale: 1, null: false, default: "0.0"
+      t.integer :total_ht_cents, null: false
+      t.integer :vat_cents, null: false
+      t.integer :position, null: false, default: 0
+      t.timestamps
+    end
+
+    add_index :quote_lines, [ :quote_id, :position ]
+  end
+end
+===== app/controllers/pages_controller.rb =====
+class PagesController < ApplicationController
+  def login
+  end
+
+  def register
+  end
+
+  def clients
+  end
+
+  def products
+  end
+
+  def quotes
+  end
+
+  def invoices
+  end
+end
+===== app/views/pages/invoices.html.erb =====
+<main>
+  <h1>Invoices</h1>
+  <button data-testid="invoices-create-button" type="button">New invoice</button>
+  <table data-testid="invoices-table">
+    <thead>
+      <tr>
+        <th>Client</th>
+        <th>Status</th>
+        <th>Total HT (cents)</th>
+        <th>Total VAT (cents)</th>
+        <th>Total TTC (cents)</th>
+      </tr>
+    </thead>
+    <tbody>
+    </tbody>
+  </table>
+</main>
+===== app/views/pages/quotes.html.erb =====
+<main>
+  <h1>Quotes</h1>
+  <button data-testid="quotes-create-button" type="button">New quote</button>
+  <table data-testid="quotes-table">
+    <thead>
+      <tr>
+        <th>Client</th>
+        <th>Status</th>
+        <th>Total HT (cents)</th>
+        <th>Total VAT (cents)</th>
+        <th>Total TTC (cents)</th>
+      </tr>
+    </thead>
+    <tbody>
+    </tbody>
+  </table>
+</main>
+===== app/views/pages/clients.html.erb =====
+<main>
+  <h1>Clients</h1>
+  <button data-testid="clients-create-button" type="button">New client</button>
+  <table data-testid="clients-table">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Email</th>
+        <th>Country</th>
+        <th>VAT number</th>
+      </tr>
+    </thead>
+    <tbody>
+    </tbody>
+  </table>
+</main>
+===== app/views/layouts/application.html.erb =====
+<!DOCTYPE html>
+<html>
+  <head>
+    <title><%= content_for(:title) || "App" %></title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="application-name" content="App">
+    <meta name="mobile-web-app-capable" content="yes">
+    <%= csrf_meta_tags %>
+    <%= csp_meta_tag %>
+
+    <%= yield :head %>
+
+    <%# Enable PWA manifest for installable apps (make sure to enable in config/routes.rb too!) %>
+    <%#= tag.link rel: "manifest", href: pwa_manifest_path(format: :json) %>
+
+    <link rel="icon" href="/icon.png" type="image/png">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon.png">
+
+    <%# Includes all stylesheet files in app/assets/stylesheets %>
+    <%= stylesheet_link_tag :app, "data-turbo-track": "reload" %>
+  </head>
+
+  <body>
+    <%= yield %>
+  </body>
+</html>
+[0m
+[0m$ [0mcat > db/migrate/20261217000008_create_invoice_sequences.rb <<'RUBY'
+class CreateInvoiceSequences < ActiveRecord::Migration[8.1]
+  def change
+    create_table :invoice_sequences, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.integer :year, null: false
+      t.integer :last_number, null: false, default: 0
+      t.timestamps
+    end
+
+    add_index :invoice_sequences, [ :organization_id, :year ], unique: true
+  end
+end
+RUBY
+cat > db/migrate/20261217000009_create_invoices.rb <<'RUBY'
+class CreateInvoices < ActiveRecord::Migration[8.1]
+  def change
+    create_table :invoices, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :organization, type: :uuid, null: false, foreign_key: true
+      t.uuid :client_id, null: false
+      t.uuid :quote_id, null: false
+      t.string :number, null: false
+      t.string :status, null: false, default: "unpaid"
+      t.datetime :issued_at, null: false
+      t.integer :total_ht_cents, null: false, default: 0
+      t.integer :total_vat_cents, null: false, default: 0
+      t.integer :total_ttc_cents, null: false, default: 0
+      t.integer :paid_cents, null: false, default: 0
+      t.timestamps
+    end
+
+    add_index :invoices, [ :organization_id, :number ], unique: true
+    add_index :invoices, :quote_id, unique: true
+    add_index :invoices, [ :organization_id, :created_at ]
+    add_foreign_key :invoices, :clients
+    add_foreign_key :invoices, :quotes
+  end
+end
+RUBY
+cat > db/migrate/20261217000010_create_invoice_lines.rb <<'RUBY'
+class CreateInvoiceLines < ActiveRecord::Migration[8.1]
+  def change
+    create_table :invoice_lines, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :invoice, type: :uuid, null: false, foreign_key: true
+      t.uuid :product_id, null: false
+      t.string :name, null: false
+      t.integer :quantity, null: false
+      t.integer :unit_price_cents, null: false
+      t.decimal :vat_rate, precision: 4, scale: 1, null: false
+      t.decimal :discount_pct, precision: 4, scale: 1, null: false, default: "0.0"
+      t.integer :total_ht_cents, null: false
+      t.integer :vat_cents, null: false
+      t.integer :position, null: false, default: 0
+      t.timestamps
+    end
+
+    add_index :invoice_lines, [ :invoice_id, :position ]
+  end
+end
+RUBY
+cat > db/migrate/20261217000011_create_payments.rb <<'RUBY'
+class CreatePayments < ActiveRecord::Migration[8.1]
+  def change
+    create_table :payments, id: :uuid, default: -> { "gen_random_uuid()" } do |t|
+      t.references :invoice, type: :uuid, null: false, foreign_key: true
+      t.integer :amount_cents, null: false
+      t.string :method
+      t.datetime :paid_at, null: false
+      t.timestamps
+    end
+
+    add_index :payments, [ :invoice_id, :paid_at ]
+  end
+end
+RUBY
+ls db/migrate
+20261217000001_create_organizations.rb
+20261217000002_create_users.rb
+20261217000003_create_api_tokens.rb
+20261217000004_create_clients.rb
+20261217000005_create_products.rb
+20261217000006_create_quotes.rb
+20261217000007_create_quote_lines.rb
+20261217000008_create_invoice_sequences.rb
+20261217000009_create_invoices.rb
+20261217000010_create_invoice_lines.rb
+20261217000011_create_payments.rb
+[0m
+[0m$ [0mcat > app/models/invoice_sequence.rb <<'RUBY'
+class InvoiceSequence < ApplicationRecord
+  belongs_to :organization
+
+  validates :year, presence: true, uniqueness: { scope: :organization_id }
+  validates :last_number, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+end
+RUBY
+cat > app/models/invoice.rb <<'RUBY'
+class Invoice < ApplicationRecord
+  STATUSES = %w[unpaid partial paid].freeze
+
+  belongs_to :organization
+  belongs_to :client
+  belongs_to :quote
+  has_many :lines, class_name: "InvoiceLine", dependent: :destroy, inverse_of: :invoice
+  has_many :payments, dependent: :destroy, inverse_of: :invoice
+
+  validates :number, presence: true, uniqueness: { scope: :organization_id }
+  validates :quote_id, uniqueness: true
+  validates :status, inclusion: { in: STATUSES }
+  validates :paid_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+
+  def self.issue_from_quote!(quote)
+    issued_at = Time.current.utc
+    year = issued_at.year
+    sequence = InvoiceSequence.create_or_find_by!(
+      organization_id: quote.organization_id,
+      year: year
+    )
+
+    invoice = nil
+    transaction do
+      sequence.with_lock do
+        sequence.update!(last_number: sequence.last_number + 1)
+        invoice = quote.organization.invoices.create!(
+          client_id: quote.client_id,
+          quote_id: quote.id,
+          status: "unpaid",
+          issued_at: issued_at,
+          number: format("INV-%d-%04d", year, sequence.last_number),
+          total_ht_cents: quote.total_ht_cents,
+          total_vat_cents: quote.total_vat_cents,
+          total_ttc_cents: quote.total_ttc_cents,
+          paid_cents: 0
+        )
+
+        quote.lines.order(:position).each do |line|
+          invoice.lines.create!(
+            product_id: line.product_id,
+            name: line.name,
+            quantity: line.quantity,
+            unit_price_cents: line.unit_price_cents,
+            vat_rate: line.vat_rate,
+            discount_pct: line.discount_pct,
+            total_ht_cents: line.total_ht_cents,
+            vat_cents: line.vat_cents,
+            position: line.position
+          )
+        end
+      end
+    end
+
+    invoice.reload
+  end
+
+  def remaining_cents
+    total_ttc_cents - paid_cents
+  end
+end
+RUBY
+cat > app/models/invoice_line.rb <<'RUBY'
+class InvoiceLine < ApplicationRecord
+  belongs_to :invoice, inverse_of: :lines
+
+  validates :name, presence: true
+  validates :quantity, numericality: { only_integer: true, greater_than_or_equal_to: 1 }
+  validates :unit_price_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :total_ht_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+  validates :vat_cents, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+end
+RUBY
+cat > app/models/payment.rb <<'RUBY'
+class Payment < ApplicationRecord
+  belongs_to :invoice, inverse_of: :payments
+
+  validates :amount_cents, numericality: { only_integer: true, greater_than: 0 }
+  validates :paid_at, presence: true
+end
+RUBY
+python3 - <<'PY'
+from pathlib import Path
+p = Path("app/models/organization.rb")
+s = p.read_text()
+s = s.replace('  has_many :quotes, dependent: :destroy\n', '  has_many :quotes, dependent: :destroy\n  has_many :invoices, dependent: :destroy\n  has_many :invoice_sequences, dependent: :destroy\n')
+p.write_text(s)
+PY
+cat app/models/organization.rb
+class Organization < ApplicationRecord
+  has_many :users, dependent: :destroy
+  has_many :clients, dependent: :destroy
+  has_many :products, dependent: :destroy
+  has_many :quotes, dependent: :destroy
+  has_many :invoices, dependent: :destroy
+  has_many :invoice_sequences, dependent: :destroy
+
+  before_validation :normalize_name
+
+  validates :name, presence: true
+
+  private
+
+  def normalize_name
+    self.name = name.strip if name.is_a?(String)
+  end
+end
+[0m
+[0m$ [0mcat > app/controllers/api/invoices_controller.rb <<'RUBY'
+class Api::InvoicesController < Api::BaseController
+  def index
+    invoices = current_user.organization.invoices.order(:created_at, :id)
+    render json: invoices.map { |invoice| invoice_json(invoice) }
+  end
+
+  def show
+    render json: invoice_json(find_invoice!)
+  end
+
+  def create
+    quote = find_tenant_record(current_user.organization.quotes, params[:quote_id])
+    raise ActiveRecord::RecordNotFound if quote.nil?
+
+    if Invoice.exists?(quote_id: quote.id)
+      return render_error(409, "quote_already_invoiced", "Quote has already been invoiced")
+    end
+
+    unless quote.status == "accepted"
+      return render_error(409, "quote_not_accepted", "Only accepted quotes can be invoiced")
+    end
+
+    invoice = Invoice.issue_from_quote!(quote)
+    render json: invoice_json(invoice), status: :created
+  rescue ActiveRecord::RecordNotUnique
+    render_error(409, "quote_already_invoiced", "Quote has already been invoiced")
+  end
+
+  def update
+    find_invoice!
+    render_error(409, "invoice_immutable", "An issued invoice cannot be modified")
+  end
+
+  def destroy
+    find_invoice!
+    render_error(409, "invoice_immutable", "An issued invoice cannot be deleted")
+  end
+
+  def payments
+    invoice = find_invoice!
+    amount_cents = params[:amount_cents]
+
+    unless amount_cents.is_a?(Integer) && amount_cents.positive?
+      return render_error(422, "validation_error", "amount_cents must be an integer greater than 0")
+    end
+
+    method = params[:method]
+    if params.key?("method") && !method.nil? && !method.is_a?(String)
+      return render_error(422, "validation_error", "method must be a string")
+    end
+
+    method = method.strip.presence if method.is_a?(String)
+
+    overpayment = false
+    invoice.with_lock do
+      if amount_cents > invoice.remaining_cents
+        overpayment = true
+        raise ActiveRecord::Rollback
+      end
+
+      invoice.payments.create!(
+        amount_cents: amount_cents,
+        method: method,
+        paid_at: Time.current.utc
+      )
+
+      new_paid_cents = invoice.paid_cents + amount_cents
+      invoice.update!(
+        paid_cents: new_paid_cents,
+        status: new_paid_cents == invoice.total_ttc_cents ? "paid" : "partial"
+      )
+    end
+
+    if overpayment
+      return render_error(422, "overpayment", "Payment exceeds the remaining balance")
+    end
+
+    render json: invoice_json(invoice.reload), status: :created
+  end
+
+  private
+
+  def find_invoice!
+    invoice = find_tenant_record(current_user.organization.invoices, params[:id])
+    raise ActiveRecord::RecordNotFound if invoice.nil?
+
+    invoice
+  end
+
+  def invoice_json(invoice)
+    {
+      id: invoice.id,
+      number: invoice.number,
+      client_id: invoice.client_id,
+      quote_id: invoice.quote_id,
+      status: invoice.status,
+      issued_at: invoice.issued_at.utc.iso8601,
+      lines: invoice.lines.order(:position).map { |line| invoice_line_json(line) },
+      total_ht_cents: invoice.total_ht_cents,
+      total_vat_cents: invoice.total_vat_cents,
+      total_ttc_cents: invoice.total_ttc_cents,
+      paid_cents: invoice.paid_cents,
+      payments: invoice.payments.order(:paid_at, :id).map { |payment| payment_json(payment) }
+    }
+  end
+
+  def invoice_line_json(line)
+    {
+      product_id: line.product_id,
+      name: line.name,
+      quantity: line.quantity,
+      unit_price_cents: line.unit_price_cents,
+      vat_rate: percentage_json(line.vat_rate),
+      discount_pct: percentage_json(line.discount_pct),
+      total_ht_cents: line.total_ht_cents,
+      vat_cents: line.vat_cents
+    }
+  end
+
+  def payment_json(payment)
+    {
+      id: payment.id,
+      amount_cents: payment.amount_cents,
+      method: payment.method,
+      paid_at: payment.paid_at.utc.iso8601
+    }
+  end
+
+  def percentage_json(value)
+    return nil if value.nil?
+
+    number = value.to_f
+    number == number.to_i ? number.to_i : number
+  end
+end
+RUBY
+python3 - <<'PY'
+from pathlib import Path
+p = Path("config/routes.rb")
+s = p.read_text()
+s = s.replace('''    resources :quotes, only: %i[index show create update] do
+      member do
+        post :transition
+      end
+    end
+''', '''    resources :quotes, only: %i[index show create update] do
+      member do
+        post :transition
+      end
+    end
+
+    resources :invoices, only: %i[index show create update destroy] do
+      member do
+        post :payments
+      end
+    end
+''')
+p.write_text(s)
+PY
+cat config/routes.rb
+Rails.application.routes.draw do
+  get "health", to: ->(_env) { [ 200, { "content-type" => "application/json" }, [ '{"status":"ok"}' ] ] }
+
+  get "login", to: "pages#login"
+  get "register", to: "pages#register"
+  get "clients", to: "pages#clients"
+  get "products", to: "pages#products"
+  get "quotes", to: "pages#quotes"
+  get "invoices", to: "pages#invoices"
+
+  namespace :api, defaults: { format: :json } do
+    post "auth/register", to: "auth#register"
+    post "auth/login", to: "auth#login"
+    get "auth/me", to: "auth#me"
+
+    resources :clients, only: %i[index show create update destroy]
+    resources :products, only: %i[index show create update destroy]
+
+    resources :quotes, only: %i[index show create update] do
+      member do
+        post :transition
+      end
+    end
+
+    resources :invoices, only: %i[index show create update destroy] do
+      member do
+        post :payments
+      end
+    end
+  end
+end
+[0m
+[0m$ [0mruby -v && bundle -v && bundle exec rubocop -f quiet 2>&1 | tail -40
+ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +PRISM [x86_64-linux]
+Bundler version 2.6.9
+[0m
+[0m$ [0mdocker compose ps 2>/dev/null; pg_isready -h localhost -p 55432 -U app -d app_dev 2>&1 || true
+NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS
+localhost:55432 - accepting connections
+[0m
+[0m$ [0mbundle exec rubocop -f quiet; echo "rubocop_exit=$?"; ruby -c config/routes.rb
+rubocop_exit=0
+Syntax OK
+[0m
+[0m$ [0mbundle exec rails db:migrate 2>&1 | tail -40
+== 20261217000008 CreateInvoiceSequences: migrating ===========================
+-- create_table(:invoice_sequences, {id: :uuid, default: #<Proc:0x0000739983b34698 /tmp/nexus-work/ruby-rails8-hotwire/workspace/db/migrate/20261217000008_create_invoice_sequences.rb:3 (lambda)>})
+   -> 0.0121s
+-- add_index(:invoice_sequences, [:organization_id, :year], {unique: true})
+   -> 0.0022s
+== 20261217000008 CreateInvoiceSequences: migrated (0.0143s) ==================
+
+== 20261217000009 CreateInvoices: migrating ===================================
+-- create_table(:invoices, {id: :uuid, default: #<Proc:0x0000739983109d58 /tmp/nexus-work/ruby-rails8-hotwire/workspace/db/migrate/20261217000009_create_invoices.rb:3 (lambda)>})
+   -> 0.0105s
+-- add_index(:invoices, [:organization_id, :number], {unique: true})
+   -> 0.0026s
+-- add_index(:invoices, :quote_id, {unique: true})
+   -> 0.0017s
+-- add_index(:invoices, [:organization_id, :created_at])
+   -> 0.0025s
+-- add_foreign_key(:invoices, :clients)
+   -> 0.0030s
+-- add_foreign_key(:invoices, :quotes)
+   -> 0.0034s
+== 20261217000009 CreateInvoices: migrated (0.0239s) ==========================
+
+== 20261217000010 CreateInvoiceLines: migrating ===============================
+-- create_table(:invoice_lines, {id: :uuid, default: #<Proc:0x0000739981f61970 /tmp/nexus-work/ruby-rails8-hotwire/workspace/db/migrate/20261217000010_create_invoice_lines.rb:3 (lambda)>})
+   -> 0.0101s
+-- add_index(:invoice_lines, [:invoice_id, :position])
+   -> 0.0021s
+== 20261217000010 CreateInvoiceLines: migrated (0.0123s) ======================
+
+== 20261217000011 CreatePayments: migrating ===================================
+-- create_table(:payments, {id: :uuid, default: #<Proc:0x0000739981da3098 /tmp/nexus-work/ruby-rails8-hotwire/workspace/db/migrate/20261217000011_create_payments.rb:3 (lambda)>})
+   -> 0.0086s
+-- add_index(:payments, [:invoice_id, :paid_at])
+   -> 0.0019s
+== 20261217000011 CreatePayments: migrated (0.0105s) ==========================
+[0m
+[0m$ [0mgrep -n "version:" db/schema.rb | head; grep -n "invoice\|payment" db/schema.rb | head -40; curl -s -o /dev/null -w "%{http_code}\n" http://localhost:4000/health || true
+13:ActiveRecord::Schema[8.1].define(version: 2026_12_17_000011) do
+39:  create_table "invoice_lines", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+40:    t.uuid "invoice_id", null: false
+52:    t.index ["invoice_id", "position"], name: "index_invoice_lines_on_invoice_id_and_position"
+53:    t.index ["invoice_id"], name: "index_invoice_lines_on_invoice_id"
+56:  create_table "invoice_sequences", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+62:    t.index ["organization_id", "year"], name: "index_invoice_sequences_on_organization_id_and_year", unique: true
+63:    t.index ["organization_id"], name: "index_invoice_sequences_on_organization_id"
+66:  create_table "invoices", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+79:    t.index ["organization_id", "created_at"], name: "index_invoices_on_organization_id_and_created_at"
+80:    t.index ["organization_id", "number"], name: "index_invoices_on_organization_id_and_number", unique: true
+81:    t.index ["organization_id"], name: "index_invoices_on_organization_id"
+82:    t.index ["quote_id"], name: "index_invoices_on_quote_id", unique: true
+91:  create_table "payments", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+92:    t.uuid "invoice_id", null: false
+98:    t.index ["invoice_id", "paid_at"], name: "index_payments_on_invoice_id_and_paid_at"
+99:    t.index ["invoice_id"], name: "index_payments_on_invoice_id"
+159:  add_foreign_key "invoice_lines", "invoices"
+160:  add_foreign_key "invoice_sequences", "organizations"
+161:  add_foreign_key "invoices", "clients"
+162:  add_foreign_key "invoices", "organizations"
+163:  add_foreign_key "invoices", "quotes"
+164:  add_foreign_key "payments", "invoices"
+200
+[0m
+[0m$ [0mwhich jq || echo nojq
+/usr/bin/jq
+[0m
+[0m✗ [0mset -e
+B=http://localhost:4000
+EMAIL="inv$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Inv Org\"}")
+echo "REG=$REG"
+TOKEN=$(echo "$REG" | jq -r .token)
+AUTH="Authorization: Bearer $TOKEN"
+CLIENT=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}')
+CID=$(echo "$CLIENT" | jq -r .id)
+PROD=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}')
+PID=$(echo "$PROD" | jq -r .id)
+QUOTE=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"global_discount_pct\":5,\"lines\":[{\"product_id\":\"$PID\",\"quantity\":2,\"discount_pct\":10}]}")
+echo "QUOTE=$QUOTE"
+QID=$(echo "$QUOTE" | jq -r .id)
+# draft invoice -> 409 quote_not_accepted
+echo "draft invoice: $(curl -s -o /tmp/r1 -w '%{http_code}' -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}") $(cat /tmp/r1)"
+# transition sent then accepted
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+INV=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")
+echo "INV=$INV"
+IID=$(echo "$INV" | jq -r .id)
+echo "again: $(curl -s -o /tmp/r2 -w '%{http_code}' -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}") $(cat /tmp/r2)"
+TTC=$(echo "$INV" | jq -r .total_ttc_cents)
+echo "TTC=$TTC"
+echo "pay 1000: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":1000,"method":"transfer"}')"
+echo "overpay: $(curl -s -o /tmp/r3 -w '%{http_code}' -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$TTC}") $(cat /tmp/r3)"
+echo "pay rest: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$((TTC-1000))}")"
+echo "list: $(curl -s $B/api/invoices -H "$AUTH")"
+echo "put: $(curl -s -o /tmp/r4 -w '%{http_code}' -X PUT $B/api/invoices/$IID -H "$AUTH" -H 'Content-Type: application/json' -d '{}') $(cat /tmp/r4)"
+echo "delete: $(curl -s -o /tmp/r5 -w '%{http_code}' -X DELETE $B/api/invoices/$IID -H "$AUTH") $(cat /tmp/r5)"
+echo "malformed: $(curl -s -o /tmp/r6 -w '%{http_code}' $B/api/invoices/not-a-uuid -H "$AUTH") $(cat /tmp/r6)" failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mset -e
+B=http://localhost:4000
+D=/tmp/opencode
+EMAIL="inv$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Inv Org\"}")
+echo "REG=$REG"
+TOKEN=$(echo "$REG" | jq -r .token)
+AUTH="Authorization: Bearer $TOKEN"
+CLIENT=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}')
+CID=$(echo "$CLIENT" | jq -r .id)
+PROD=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}')
+PID=$(echo "$PROD" | jq -r .id)
+QUOTE=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"global_discount_pct\":5,\"lines\":[{\"product_id\":\"$PID\",\"quantity\":2,\"discount_pct\":10}]}")
+echo "QUOTE=$QUOTE"
+QID=$(echo "$QUOTE" | jq -r .id)
+echo "draft invoice: $(curl -s -o $D/r1 -w '%{http_code}' -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}") $(cat $D/r1)"
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+INV=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")
+echo "INV=$INV"
+IID=$(echo "$INV" | jq -r .id)
+echo "again: $(curl -s -o $D/r2 -w '%{http_code}' -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}") $(cat $D/r2)"
+TTC=$(echo "$INV" | jq -r .total_ttc_cents)
+echo "TTC=$TTC"
+echo "pay 1000: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":1000,"method":"transfer"}')"
+echo "overpay: $(curl -s -o $D/r3 -w '%{http_code}' -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$TTC}") $(cat $D/r3)"
+echo "pay rest: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$((TTC-1000))}")"
+echo "list: $(curl -s $B/api/invoices -H "$AUTH")"
+echo "put: $(curl -s -o $D/r4 -w '%{http_code}' -X PUT $B/api/invoices/$IID -H "$AUTH" -H 'Content-Type: application/json' -d '{}') $(cat $D/r4)"
+echo "delete: $(curl -s -o $D/r5 -w '%{http_code}' -X DELETE $B/api/invoices/$IID -H "$AUTH") $(cat $D/r5)"
+echo "malformed: $(curl -s -o $D/r6 -w '%{http_code}' $B/api/invoices/not-a-uuid -H "$AUTH") $(cat $D/r6)"
+REG={"token":"y-gvLXjGAr6quXPUtldDQ5G-wcdibR6CeDc8Mcm9WqI","user":{"id":"97a6ed7d-330f-4666-a303-6ab50e6d1bcb","email":"inv1797506442@example.com","role":"owner"},"organization":{"id":"1c92b79e-11ef-4a30-abbd-1ad01e07a468","name":"Inv Org"}}
+QUOTE={"id":"63ac1a66-b685-4002-bc30-4996c668756a","client_id":"0a27f0ae-33c4-4740-9828-8ee6a3e9f8ee","status":"draft","global_discount_pct":5,"lines":[{"product_id":"d747a24c-1082-4d17-b7f5-f4d0894e79ff","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":10,"total_ht_cents":1710,"vat_cents":342}],"total_ht_cents":1710,"total_vat_cents":342,"total_ttc_cents":2052,"created_at":"2026-12-17T11:20:42Z"}
+cat: /tmp/opencode/r1: No such file or directory
+draft invoice: 409 
+INV={"id":"89f755e8-8e1d-4884-a897-604a0aa917b5","number":"INV-2026-0001","client_id":"0a27f0ae-33c4-4740-9828-8ee6a3e9f8ee","quote_id":"63ac1a66-b685-4002-bc30-4996c668756a","status":"unpaid","issued_at":"2026-12-17T11:20:43Z","lines":[{"product_id":"d747a24c-1082-4d17-b7f5-f4d0894e79ff","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":10,"total_ht_cents":1710,"vat_cents":342}],"total_ht_cents":1710,"total_vat_cents":342,"total_ttc_cents":2052,"paid_cents":0,"payments":[]}
+cat: /tmp/opencode/r2: No such file or directory
+again: 409 
+TTC=2052
+pay 1000: {"id":"89f755e8-8e1d-4884-a897-604a0aa917b5","number":"INV-2026-0001","client_id":"0a27f0ae-33c4-4740-9828-8ee6a3e9f8ee","quote_id":"63ac1a66-b685-4002-bc30-4996c668756a","status":"partial","issued_at":"2026-12-17T11:20:43Z","lines":[{"product_id":"d747a24c-1082-4d17-b7f5-f4d0894e79ff","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":10,"total_ht_cents":1710,"vat_cents":342}],"total_ht_cents":1710,"total_vat_cents":342,"total_ttc_cents":2052,"paid_cents":1000,"payments":[{"id":"fd5e7a0d-a4bb-40ce-a072-3928f15ce8bb","amount_cents":1000,"method":"transfer","paid_at":"2026-12-17T11:20:43Z"}]}
+cat: /tmp/opencode/r3: No such file or directory
+overpay: 422 
+pay rest: {"id":"89f755e8-8e1d-4884-a897-604a0aa917b5","number":"INV-2026-0001","client_id":"0a27f0ae-33c4-4740-9828-8ee6a3e9f8ee","quote_id":"63ac1a66-b685-4002-bc30-4996c668756a","status":"paid","issued_at":"2026-12-17T11:20:43Z","lines":[{"product_id":"d747a24c-1082-4d17-b7f5-f4d0894e79ff","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":10,"total_ht_cents":1710,"vat_cents":342}],"total_ht_cents":1710,"total_vat_cents":342,"total_ttc_cents":2052,"paid_cents":2052,"payments":[{"id":"fd5e7a0d-a4bb-40ce-a072-3928f15ce8bb","amount_cents":1000,"method":"transfer","paid_at":"2026-12-17T11:20:43Z"},{"id":"60796218-dd95-4cd7-89fe-0dc4ee78aa0c","amount_cents":1052,"method":null,"paid_at":"2026-12-17T11:20:43Z"}]}
+list: [{"id":"89f755e8-8e1d-4884-a897-604a0aa917b5","number":"INV-2026-0001","client_id":"0a27f0ae-33c4-4740-9828-8ee6a3e9f8ee","quote_id":"63ac1a66-b685-4002-bc30-4996c668756a","status":"paid","issued_at":"2026-12-17T11:20:43Z","lines":[{"product_id":"d747a24c-1082-4d17-b7f5-f4d0894e79ff","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":20,"discount_pct":10,"total_ht_cents":1710,"vat_cents":342}],"total_ht_cents":1710,"total_vat_cents":342,"total_ttc_cents":2052,"paid_cents":2052,"payments":[{"id":"fd5e7a0d-a4bb-40ce-a072-3928f15ce8bb","amount_cents":1000,"method":"transfer","paid_at":"2026-12-17T11:20:43Z"},{"id":"60796218-dd95-4cd7-89fe-0dc4ee78aa0c","amount_cents":1052,"method":null,"paid_at":"2026-12-17T11:20:43Z"}]}]
+cat: /tmp/opencode/r4: No such file or directory
+put: 409 
+cat: /tmp/opencode/r5: No such file or directory
+delete: 409 
+cat: /tmp/opencode/r6: No such file or directory
+malformed: 404
+[0m
+[0m$ [0mB=http://localhost:4000
+EMAIL="inv2$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Inv Org2\"}")
+TOKEN=$(echo "$REG" | jq -r .token); AUTH="Authorization: Bearer $TOKEN"
+CID=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme"}' | jq -r .id)
+PID=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"W","unit_price_cents":1000,"vat_rate":20}' | jq -r .id)
+QID=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | jq -r .id)
+echo "draft: $(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")"
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+IID=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}" | jq -r .id)
+echo "again: $(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")"
+echo "overpay: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":999999}')"
+echo "zero: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":0}')"
+echo "put: $(curl -s -X PUT $B/api/invoices/$IID -H "$AUTH" -H 'Content-Type: application/json' -d '{}')"
+echo "del: $(curl -s -X DELETE $B/api/invoices/$IID -H "$AUTH")"
+echo "unknown quote: $(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d '{"quote_id":"00000000-0000-0000-0000-000000000000"}')"
+draft: {"error":"quote_not_accepted","message":"Only accepted quotes can be invoiced"}
+again: {"error":"quote_already_invoiced","message":"Quote has already been invoiced"}
+overpay: {"error":"overpayment","message":"Payment exceeds the remaining balance"}
+zero: {"error":"validation_error","message":"amount_cents must be an integer greater than 0"}
+put: {"error":"invoice_immutable","message":"An issued invoice cannot be modified"}
+del: {"error":"invoice_immutable","message":"An issued invoice cannot be deleted"}
+unknown quote: {"error":"not_found","message":"Resource not found"}
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path("app/controllers/api/invoices_controller.rb")
+s=p.read_text().replace("invoice.payments.order(:paid_at, :id)","invoice.payments.order(:created_at, :id)")
+p.write_text(s)
+PY
+bundle exec rubocop -f quiet; echo "rubocop=$?"
+./verify.sh
+rubocop=0
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 534B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 911B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/ruby:3.4-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 73B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/ruby:3.4-slim@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130
+#5 resolve docker.io/library/ruby:3.4-slim@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 46.70kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential libpq-dev libyaml-dev git curl postgresql-client  && rm -rf /var/lib/apt/lists/*
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY Gemfile Gemfile.lock* ./
+#9 CACHED
+
+#10 [5/7] RUN bundle config set --local without "" && bundle install --jobs 4
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN bundle exec rubocop -f quiet && ruby -c config/routes.rb >/dev/null
+#12 DONE 1.5s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:1e04ce2f5aeb4d4f83e644c4b7241a377479b455d82a2f73369f14e40c7c3ad5 done
+#13 exporting config sha256:5426b937796249a18d492c6dc4d0220307945dc492f52e331041810f03eb0398 done
+#13 exporting attestation manifest sha256:903a75a55a7091bd45486279f906b86d74fad8d3c31af4e4b2db6d630505a38d done
+#13 exporting manifest list sha256:c44f819c3f43102ebb8b17d65d8d385c8842a4bbeb70baab0b991e4b36a9492b done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build && for i in $(seq 1 60); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done; curl -s http://localhost:3000/health; echo; docker compose ps
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 534B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 911B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/ruby:3.4-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 73B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/ruby:3.4-slim@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130
+#5 resolve docker.io/library/ruby:3.4-slim@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 5.28kB done
+#6 DONE 0.0s
+
+#7 [3/7] WORKDIR /app
+#7 CACHED
+
+#8 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential libpq-dev libyaml-dev git curl postgresql-client  && rm -rf /var/lib/apt/lists/*
+#8 CACHED
+
+#9 [4/7] COPY Gemfile Gemfile.lock* ./
+#9 CACHED
+
+#10 [5/7] RUN bundle config set --local without "" && bundle install --jobs 4
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 CACHED
+
+#12 [7/7] RUN bundle exec rubocop -f quiet && ruby -c config/routes.rb >/dev/null
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:1e04ce2f5aeb4d4f83e644c4b7241a377479b455d82a2f73369f14e40c7c3ad5 done
+#13 exporting config sha256:5426b937796249a18d492c6dc4d0220307945dc492f52e331041810f03eb0398 done
+#13 exporting attestation manifest sha256:e117750eb6ac80cec9b8e46a8bcc9a59036239d7f03836c23323bd13512c4e9e done
+#13 exporting manifest list sha256:c89f7d8f9b228c5fb98e64ccab8c638f2d1715d1691fbad37e89eeba3fc49922 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (2f3c5b6f6378a29d2f77f18e6fbc780599e9e1cc218796fcdb5cd59f21684dbe): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        3 minutes ago   Up 2 seconds (healthy)
+[0m
+[0m$ [0mdocker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}} {{.Ports}}'; echo "---"; (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep ':3000' || true
+24ccff524b8c workspace-app-1 workspace-app Created 
+110b63384cd6 workspace-db-1 postgres:16-alpine Up 3 seconds (healthy) 
+63d825d947ea nexus_rubyrails8hotwire-app-1 nexus_rubyrails8hotwire-app Up 3 minutes 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+6ea4c07844b5 nexus_rubyrails8hotwire-db-1 postgres:16-alpine Up 3 minutes (healthy) 127.0.0.1:55432->5432/tcp
+---
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*                                   
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+[0m$ [0mdocker inspect 63d825d947ea --format '{{json .Config.Labels}}'; echo; docker inspect 63d825d947ea --format '{{.Mounts}}'; docker inspect 63d825d947ea --format '{{.Created}}'
+{"com.docker.compose.config-hash":"e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be","com.docker.compose.container-number":"1","com.docker.compose.depends_on":"db:service_healthy:false","com.docker.compose.image":"sha256:411cdf65d053fe63a1b882b018dc0ba6b837aecdbca1373b9c750d01271fb8fd","com.docker.compose.oneoff":"False","com.docker.compose.project":"nexus_rubyrails8hotwire","com.docker.compose.project.config_files":"/tmp/nexus-work/ruby-rails8-hotwire/workspace/docker-compose.yml,/tmp/nexus-work/ruby-rails8-hotwire/workspace/docker-compose.override.yml","com.docker.compose.project.working_dir":"/tmp/nexus-work/ruby-rails8-hotwire/workspace","com.docker.compose.service":"app","com.docker.compose.version":"5.1.3"}
+
+[]
+2026-12-17T11:17:11.325763308Z
+[0m
+[0m$ [0mcat docker-compose.override.yml 2>/dev/null || echo "no override"; echo "---"; docker compose -p nexus_rubyrails8hotwire ps 2>/dev/null || true
+# equipped mode: publish Postgres to the runner so that the dev server (bin/rails server on :4000, with Tidewave) can use it
+services:
+  db:
+    ports: ["127.0.0.1:55432:5432"]
+---
+NAME                            IMAGE                         COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+nexus_rubyrails8hotwire-app-1   nexus_rubyrails8hotwire-app   "sh -c 'until pg_isr…"   app       3 minutes ago   Up 3 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_rubyrails8hotwire-db-1    postgres:16-alpine            "docker-entrypoint.s…"   db        3 minutes ago   Up 3 minutes (healthy)   127.0.0.1:55432->5432/tcp
+[0m
+[0m$ [0menv | grep -i compose || true; docker compose config --format json 2>/dev/null | jq -r '.name' || true
+PATH=/opt/hostedtoolcache/Python/3.12.16/x64/bin:/opt/hostedtoolcache/Python/3.12.16/x64:/opt/hostedtoolcache/node/22.23.5/x64/bin:/snap/bin:/home/runner/.local/bin:/opt/pipx_bin:/home/runner/.cargo/bin:/home/runner/.config/composer/vendor/bin:/usr/local/.ghcup/bin:/home/runner/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+workspace
+[0m
+[0m$ [0mdocker compose down 2>&1 | tail -5; docker compose -p nexus_rubyrails8hotwire up -d --build 2>&1 | tail -25; for i in $(seq 1 90); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done; curl -s http://localhost:3000/health; echo; docker compose -p nexus_rubyrails8hotwire ps
+Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+#11 CACHED
+
+#12 [7/7] RUN bundle exec rubocop -f quiet && ruby -c config/routes.rb >/dev/null
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:d28accc0e275d64e6eb067babf1dbbeee4e47400c40b71ad5378db001d50b5ed done
+#13 exporting config sha256:914a882c471c9261c3de09d39f781dc87fcbaea1ad0b372a02cebd8cb051a68e done
+#13 exporting attestation manifest sha256:aff411a95ef16c4fa89813898cd9d96f06e56b4719077377762f00b2f7bfada6 done
+#13 exporting manifest list sha256:95903213b64aa424a7fa8e9d8a1d6f607840b7916bbdac75a029e26a94f8bc64 done
+#13 naming to docker.io/library/nexus_rubyrails8hotwire-app:latest done
+#13 unpacking to docker.io/library/nexus_rubyrails8hotwire-app:latest done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image nexus_rubyrails8hotwire-app Built 
+ Container nexus_rubyrails8hotwire-db-1 Running 
+ Container nexus_rubyrails8hotwire-app-1 Recreate 
+ Container nexus_rubyrails8hotwire-app-1 Recreated 
+ Container nexus_rubyrails8hotwire-db-1 Waiting 
+ Container nexus_rubyrails8hotwire-db-1 Healthy 
+ Container nexus_rubyrails8hotwire-app-1 Starting 
+ Container nexus_rubyrails8hotwire-app-1 Started 
+health=200 after 5s
+{"status":"ok"}
+NAME                            IMAGE                         COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+nexus_rubyrails8hotwire-app-1   nexus_rubyrails8hotwire-app   "sh -c 'until pg_isr…"   app       5 seconds ago   Up 4 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_rubyrails8hotwire-db-1    postgres:16-alpine            "docker-entrypoint.s…"   db        4 minutes ago   Up 4 minutes (healthy)   127.0.0.1:55432->5432/tcp
+[0m
+[0m$ [0mset -e
+B=http://localhost:3000
+EMAIL="prod$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Prod Org\"}")
+TOKEN=$(echo "$REG" | jq -r .token); AUTH="Authorization: Bearer $TOKEN"
+CID=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}' | jq -r .id)
+PID=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}' | jq -r .id)
+mkquote() { curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | jq -r .id; }
+Q1=$(mkquote); Q2=$(mkquote); Q3=$(mkquote)
+for Q in $Q1 $Q2 $Q3; do curl -s -X POST $B/api/quotes/$Q/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null; curl -s -X POST $B/api/quotes/$Q/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null; done
+echo "invoice1: $(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q1\"}" | jq -c '{number,status,total_ttc_cents,paid_cents}')"
+echo "invoice2: $(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q2\"}" | jq -c '{number,status}')"
+I3=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$Q3\"}")
+echo "invoice3: $(echo "$I3" | jq -c '{id,number,status,total_ttc_cents}')"
+IID=$(echo "$I3" | jq -r .id); TTC=$(echo "$I3" | jq -r .total_ttc_cents)
+echo "pay: $(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":100,"method":"card"}' | jq -c '{status,paid_cents,payments}')"
+echo "list count: $(curl -s $B/api/invoices -H "$AUTH" | jq length)"
+echo "show: $(curl -s $B/api/invoices/$IID -H "$AUTH" | jq -c '{number,status,paid_cents}')"
+echo "$TOKEN" > /tmp/opencode/token
+echo "$IID" > /tmp/opencode/iid
+invoice1: {"number":"INV-2026-0001","status":"unpaid","total_ttc_cents":1200,"paid_cents":0}
+invoice2: {"number":null,"status":null}
+invoice3: {"id":null,"number":null,"status":null,"total_ttc_cents":null}
+pay: {"status":null,"paid_cents":null,"payments":null}
+list count: 1
+show: {"number":null,"status":null,"paid_cents":null}
+/usr/bin/bash: line 19: /tmp/opencode/token: Permission denied
+[0m
+[0m$ [0mB=http://localhost:3000
+EMAIL="prod2$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Prod Org2\"}")
+TOKEN=$(echo "$REG" | jq -r .token); AUTH="Authorization: Bearer $TOKEN"
+CID=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}' | jq -r .id)
+PID=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}' | jq -r .id)
+for n in 1 2 3; do
+  Q=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}")
+  echo "quote$n=$Q"
+  QID=$(echo "$Q" | jq -r .id)
+  echo "sent$n=$(curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' | jq -c '{status,error}')"
+  echo "acc$n=$(curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' | jq -c '{status,error}')"
+  echo "inv$n=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")"
+done
+quote1={"id":"9477b280-f5a1-4c28-b14c-f824d75e9f3f","client_id":"dee150d8-cc66-4886-ac56-663e426334af","status":"draft","global_discount_pct":0,"lines":[{"product_id":"17bb8f3b-4520-46c7-b5c7-0cbbf88d41ec","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"created_at":"2026-12-17T11:21:25Z"}
+sent1={"status":"sent","error":null}
+acc1={"status":"accepted","error":null}
+inv1={"id":"0eae3345-9c9f-460f-a7ac-55b008f92619","number":"INV-2026-0001","client_id":"dee150d8-cc66-4886-ac56-663e426334af","quote_id":"9477b280-f5a1-4c28-b14c-f824d75e9f3f","status":"unpaid","issued_at":"2026-12-17T11:21:25Z","lines":[{"product_id":"17bb8f3b-4520-46c7-b5c7-0cbbf88d41ec","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"paid_cents":0,"payments":[]}
+quote2={"id":"05972e8b-0568-44d9-9728-84faa851a581","client_id":"dee150d8-cc66-4886-ac56-663e426334af","status":"draft","global_discount_pct":0,"lines":[{"product_id":"17bb8f3b-4520-46c7-b5c7-0cbbf88d41ec","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"created_at":"2026-12-17T11:21:26Z"}
+sent2={"status":"sent","error":null}
+acc2={"status":"accepted","error":null}
+inv2={"error":"validation_error","message":"Year has already been taken"}
+quote3={"id":"b7ecc894-6417-4a1e-a034-e8f8195bb153","client_id":"dee150d8-cc66-4886-ac56-663e426334af","status":"draft","global_discount_pct":0,"lines":[{"product_id":"17bb8f3b-4520-46c7-b5c7-0cbbf88d41ec","name":"Widget","quantity":1,"unit_price_cents":1000,"vat_rate":20,"discount_pct":0,"total_ht_cents":1000,"vat_cents":200}],"total_ht_cents":1000,"total_vat_cents":200,"total_ttc_cents":1200,"created_at":"2026-12-17T11:21:26Z"}
+sent3={"status":"sent","error":null}
+acc3={"status":"accepted","error":null}
+inv3={"error":"validation_error","message":"Year has already been taken"}
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path("app/models/invoice_sequence.rb")
+s=p.read_text().replace('  validates :year, presence: true, uniqueness: { scope: :organization_id }\n','  validates :year, presence: true\n')
+p.write_text(s)
+PY
+cat app/models/invoice_sequence.rb
+bundle exec rubocop -f quiet; echo "rubocop=$?"
+class InvoiceSequence < ApplicationRecord
+  belongs_to :organization
+
+  validates :year, presence: true
+  validates :last_number, numericality: { only_integer: true, greater_than_or_equal_to: 0 }
+end
+rubocop=0
+[0m
+[0m$ [0m./verify.sh >/tmp/opencode/verify.log 2>&1; echo "verify=$?"; tail -3 /tmp/opencode/verify.log; docker compose -p nexus_rubyrails8hotwire up -d --build >/tmp/opencode/up.log 2>&1; echo "up=$?"; for i in $(seq 1 90); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done
+/usr/bin/bash: line 1: /tmp/opencode/verify.log: Permission denied
+verify=1
+tail: cannot open '/tmp/opencode/verify.log' for reading: No such file or directory
+/usr/bin/bash: line 1: /tmp/opencode/up.log: Permission denied
+up=1
+health=200 after 1s
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -8; docker compose -p nexus_rubyrails8hotwire up -d --build 2>&1 | tail -12; for i in $(seq 1 90); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image nexus_rubyrails8hotwire-app Built 
+ Container nexus_rubyrails8hotwire-db-1 Running 
+ Container nexus_rubyrails8hotwire-app-1 Recreate 
+ Container nexus_rubyrails8hotwire-app-1 Recreated 
+ Container nexus_rubyrails8hotwire-db-1 Waiting 
+ Container nexus_rubyrails8hotwire-db-1 Healthy 
+ Container nexus_rubyrails8hotwire-app-1 Starting 
+ Container nexus_rubyrails8hotwire-app-1 Started 
+health=200 after 5s
+[0m
+[0m$ [0mB=http://localhost:3000
+EMAIL="prod3$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Prod Org3\"}")
+TOKEN=$(echo "$REG" | jq -r .token); AUTH="Authorization: Bearer $TOKEN"
+CID=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme","country":"FR"}' | jq -r .id)
+PID=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":20}' | jq -r .id)
+for n in 1 2 3; do
+  Q=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}")
+  QID=$(echo "$Q" | jq -r .id)
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+  INV=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")
+  echo "inv$n=$(echo "$INV" | jq -c '{number,status,total_ttc_cents,error}')"
+done
+IID=$(echo "$INV" | jq -r .id)
+echo "pay=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":100,"method":"card"}' | jq -c '{status,paid_cents,payments}')"
+echo "list=$(curl -s $B/api/invoices -H "$AUTH" | jq -c '[.[].number]')"
+inv1={"number":"INV-2026-0001","status":"unpaid","total_ttc_cents":1200,"error":null}
+inv2={"number":"INV-2026-0002","status":"unpaid","total_ttc_cents":1200,"error":null}
+inv3={"number":"INV-2026-0003","status":"unpaid","total_ttc_cents":1200,"error":null}
+pay={"status":"partial","paid_cents":100,"payments":[{"id":"572230f9-f643-4dba-a920-79517f0fc5e8","amount_cents":100,"method":"card","paid_at":"2026-12-17T11:21:49Z"}]}
+list=["INV-2026-0001","INV-2026-0002","INV-2026-0003"]
+[0m
+[0m$ [0mB=http://localhost:3000
+EMAIL="conc$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Conc Org\"}")
+TOKEN=$(echo "$REG" | jq -r .token); AUTH="Authorization: Bearer $TOKEN"
+CID=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme"}' | jq -r .id)
+PID=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"W","unit_price_cents":100,"vat_rate":20}' | jq -r .id)
+IDS=""
+for n in $(seq 1 10); do
+  QID=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"lines\":[{\"product_id\":\"$PID\",\"quantity\":1}]}" | jq -r .id)
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+  curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+  IDS="$IDS $QID"
+done
+export B AUTH
+printf '%s\n' $IDS | xargs -P 10 -I{} sh -c 'curl -s -X POST "$B/api/invoices" -H "$AUTH" -H "Content-Type: application/json" -d "{\"quote_id\":\"{}\"}"' | jq -s -c '[.[].number] | sort'
+echo "count=$(curl -s $B/api/invoices -H "$AUTH" | jq length)"
+["INV-2026-0001","INV-2026-0002","INV-2026-0003","INV-2026-0004","INV-2026-0005","INV-2026-0006","INV-2026-0007","INV-2026-0008","INV-2026-0009","INV-2026-0010"]
+count=10
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p=Path("app/controllers/api/invoices_controller.rb")
+s=p.read_text()
+old='''  def create
+    quote = find_tenant_record(current_user.organization.quotes, params[:quote_id])
+    raise ActiveRecord::RecordNotFound if quote.nil?
+'''
+new='''  def create
+    quote_id = params[:quote_id]
+    unless quote_id.is_a?(String)
+      return render_error(422, "validation_error", "quote_id is required")
+    end
+
+    quote = find_tenant_record(current_user.organization.quotes, quote_id)
+    raise ActiveRecord::RecordNotFound if quote.nil?
+'''
+assert old in s
+s=s.replace(old,new)
+p.write_text(s)
+PY
+bundle exec rubocop -f quiet; echo "rubocop=$?"
+rubocop=0
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -3; docker compose -p nexus_rubyrails8hotwire up -d --build 2>&1 | tail -8; for i in $(seq 1 90); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+ Image nexus_rubyrails8hotwire-app Built 
+ Container nexus_rubyrails8hotwire-db-1 Running 
+ Container nexus_rubyrails8hotwire-app-1 Recreate 
+ Container nexus_rubyrails8hotwire-app-1 Recreated 
+ Container nexus_rubyrails8hotwire-db-1 Waiting 
+ Container nexus_rubyrails8hotwire-db-1 Healthy 
+ Container nexus_rubyrails8hotwire-app-1 Starting 
+ Container nexus_rubyrails8hotwire-app-1 Started 
+health=200 after 5s
+[0m
+[0m$ [0mset -e
+mkdir -p tmp/smoke
+B=http://localhost:3000
+EMAIL="smoke$(date +%s)@example.com"
+REG=$(curl -s -X POST $B/api/auth/register -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\",\"organization_name\":\"Smoke Org\"}")
+TOKEN=$(echo "$REG" | jq -r .token); echo "$TOKEN" > tmp/smoke/token; AUTH="Authorization: Bearer $TOKEN"
+echo "register=$(echo "$REG" | jq -c '{user,organization}')"
+echo "me=$(curl -s $B/api/auth/me -H "$AUTH" | jq -c '{user,organization}')"
+echo "login=$(curl -s -X POST $B/api/auth/login -H 'Content-Type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"password123\"}" | jq -c '{has_token:(.token!=null)}')"
+# clients
+C=$(curl -s -X POST $B/api/clients -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":" Acme ","email":"a@b.com","country":"FR","vat_number":"FR123"}')
+CID=$(echo "$C" | jq -r .id); echo "client=$C"
+echo "client_update=$(curl -s -X PUT $B/api/clients/$CID -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Acme2","country":"DE"}' | jq -c '{name,country}')"
+# products
+P=$(curl -s -X POST $B/api/products -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"Widget","unit_price_cents":1000,"vat_rate":5.5,"sku":"W1"}')
+PID=$(echo "$P" | jq -r .id); echo "product=$P"
+# quote invalid then valid
+echo "quote_bad=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d '{"client_id":"00000000-0000-0000-0000-000000000000","lines":[]}' | jq -c '{error}')"
+Q=$(curl -s -X POST $B/api/quotes -H "$AUTH" -H 'Content-Type: application/json' -d "{\"client_id\":\"$CID\",\"global_discount_pct\":5,\"lines\":[{\"product_id\":\"$PID\",\"quantity\":2,\"discount_pct\":10}]}")
+QID=$(echo "$Q" | jq -r .id); echo "quote=$(echo "$Q" | jq -c '{status,total_ht_cents,total_vat_cents,total_ttc_cents}')"
+# invoice draft -> 409
+echo "inv_draft=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}" | jq -c '{error}')"
+echo "inv_missing=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d '{}' | jq -c '{error}')"
+echo "inv_wrongtype=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d '{"quote_id":123}' | jq -c '{error}')"
+echo "inv_malformed=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d '{"quote_id":"nope"}' | jq -c '{error}')"
+# accept and invoice
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"sent"}' >/dev/null
+curl -s -X POST $B/api/quotes/$QID/transition -H "$AUTH" -H 'Content-Type: application/json' -d '{"to":"accepted"}' >/dev/null
+INV=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}")
+IID=$(echo "$INV" | jq -r .id); echo "$IID" > tmp/smoke/iid
+TTC=$(echo "$INV" | jq -r .total_ttc_cents)
+echo "invoice=$(echo "$INV" | jq -c '{number,status,total_ht_cents,total_vat_cents,total_ttc_cents,paid_cents,lines,payments}')"
+echo "inv_again=$(curl -s -X POST $B/api/invoices -H "$AUTH" -H 'Content-Type: application/json' -d "{\"quote_id\":\"$QID\"}" | jq -c '{error}')"
+echo "pay_partial=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":1000,"method":"transfer"}' | jq -c '{status,paid_cents,payments}')"
+echo "pay_over=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$((TTC))}" | jq -c '{error}')"
+echo "pay_zero=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":0}' | jq -c '{error}')"
+echo "pay_badtype=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount_cents":"10"}' | jq -c '{error}')"
+echo "pay_rest=$(curl -s -X POST $B/api/invoices/$IID/payments -H "$AUTH" -H 'Content-Type: application/json' -d "{\"amount_cents\":$((TTC-1000))}" | jq -c '{status,paid_cents,npayments:(.payments|length)}')"
+echo "put=$(curl -s -X PUT $B/api/invoices/$IID -H "$AUTH" -H 'Content-Type: application/json' -d '{}' | jq -c '{error}')"
+echo "delete=$(curl -s -X DELETE $B/api/invoices/$IID -H "$AUTH" | jq -c '{error}')"
+# pages
+for path in login register clients quotes invoices products; do echo "page $path=$(curl -s -o /dev/null -w '%{http_code}' $B/$path)"; done
+curl -s $B/login | grep -o 'data-testid="[^"]*"' | sort | tr '\n' ' '; echo
+curl -s $B/register | grep -o 'data-testid="[^"]*"' | sort | tr '\n' ' '; echo
+curl -s $B/invoices | grep -o 'data-testid="[^"]*"' | sort | tr '\n' ' '; echo
+register={"user":{"id":"3842d85a-3259-4382-86a2-6ab2de7390e7","email":"smoke1797506538@example.com","role":"owner"},"organization":{"id":"1984b77e-ac18-4121-93be-6a9745bdef1f","name":"Smoke Org"}}
+me={"user":{"id":"3842d85a-3259-4382-86a2-6ab2de7390e7","email":"smoke1797506538@example.com","role":"owner"},"organization":{"id":"1984b77e-ac18-4121-93be-6a9745bdef1f","name":"Smoke Org"}}
+login={"has_token":true}
+client={"id":"30a72e1c-61f4-433b-9a49-ee9b28a6847e","name":"Acme","email":"a@b.com","country":"FR","vat_number":"FR123"}
+client_update={"name":"Acme2","country":"DE"}
+product={"id":"6f268cdb-2ec0-4838-b953-d9ee74b1a5b3","name":"Widget","unit_price_cents":1000,"vat_rate":5.5,"sku":"W1","created_at":"2026-12-17T11:22:19Z"}
+quote_bad={"error":"unknown_client"}
+quote={"status":"draft","total_ht_cents":1710,"total_vat_cents":94,"total_ttc_cents":1804}
+inv_draft={"error":"quote_not_accepted"}
+inv_missing={"error":"validation_error"}
+inv_wrongtype={"error":"validation_error"}
+inv_malformed={"error":"not_found"}
+invoice={"number":"INV-2026-0001","status":"unpaid","total_ht_cents":1710,"total_vat_cents":94,"total_ttc_cents":1804,"paid_cents":0,"lines":[{"product_id":"6f268cdb-2ec0-4838-b953-d9ee74b1a5b3","name":"Widget","quantity":2,"unit_price_cents":1000,"vat_rate":5.5,"discount_pct":10,"total_ht_cents":1710,"vat_cents":94}],"payments":[]}
+inv_again={"error":"quote_already_invoiced"}
+pay_partial={"status":"partial","paid_cents":1000,"payments":[{"id":"89f57a60-75f9-46ea-b617-426d9ccd8854","amount_cents":1000,"method":"transfer","paid_at":"2026-12-17T11:22:20Z"}]}
+pay_over={"error":"overpayment"}
+pay_zero={"error":"validation_error"}
+pay_badtype={"error":"validation_error"}
+pay_rest={"status":"paid","paid_cents":1804,"npayments":2}
+put={"error":"invoice_immutable"}
+delete={"error":"invoice_immutable"}
+page login=200
+page register=200
+page clients=200
+page quotes=200
+page invoices=200
+page products=200
+data-testid="login-email" data-testid="login-form" data-testid="login-password" data-testid="login-submit" 
+data-testid="register-email" data-testid="register-form" data-testid="register-organization-name" data-testid="register-password" data-testid="register-submit" 
+data-testid="invoices-create-button" data-testid="invoices-table"
+[0m
+[0m$ [0mTOKEN=$(cat tmp/smoke/token); IID=$(cat tmp/smoke/iid); B=http://localhost:3000
+docker compose -p nexus_rubyrails8hotwire restart app >/dev/null 2>&1
+for i in $(seq 1 90); do code=$(curl -s -o /dev/null -w '%{http_code}' $B/health || true); if [ "$code" = "200" ]; then echo "health=$code after ${i}s"; break; fi; sleep 1; done
+echo "after_restart=$(curl -s $B/api/invoices/$IID -H "Authorization: Bearer $TOKEN" | jq -c '{number,status,paid_cents,npayments:(.payments|length)}')"
+health=200 after 4s
+after_restart={"number":"INV-2026-0001","status":"paid","paid_cents":1804,"npayments":2}
+[0m
+[0m$ [0mrm -rf tmp/smoke; git status --short; echo "---"; git diff --stat
+M app/models/organization.rb
+ M config/routes.rb
+ M db/schema.rb
+ M tmp/cache/bootsnap/compile-cache-iseq/35/c7ffd9ded53aab
+ M tmp/cache/bootsnap/compile-cache-iseq/de/5e57ffb8850438
+?? app/controllers/api/invoices_controller.rb
+?? app/models/invoice.rb
+?? app/models/invoice_line.rb
+?? app/models/invoice_sequence.rb
+?? app/models/payment.rb
+?? db/migrate/20261217000008_create_invoice_sequences.rb
+?? db/migrate/20261217000009_create_invoices.rb
+?? db/migrate/20261217000010_create_invoice_lines.rb
+?? db/migrate/20261217000011_create_payments.rb
+?? specs/steps/step_03_factures.md
+?? tmp/cache/bootsnap/compile-cache-iseq/20/2a47c87844d4ed
+?? tmp/cache/bootsnap/compile-cache-iseq/26/c05d9b34fb2896
+?? tmp/cache/bootsnap/compile-cache-iseq/28/953a0b05e20293
+?? tmp/cache/bootsnap/compile-cache-iseq/37/291d4c9bff58a8
+?? tmp/cache/bootsnap/compile-cache-iseq/49/f793a17d5dc23e
+?? tmp/cache/bootsnap/compile-cache-iseq/7a/3b96cc96e1bd3b
+?? tmp/cache/bootsnap/compile-cache-iseq/86/48a1ac4bdee1b4
+?? tmp/cache/bootsnap/compile-cache-iseq/96/b4df2ecef96e6f
+?? tmp/cache/bootsnap/compile-cache-iseq/9b/cb0617cbbc9619
+?? tmp/cache/bootsnap/compile-cache-iseq/ba/5a2b46e1e4aac8
+?? tmp/cache/bootsnap/compile-cache-iseq/d4/9f79af86e3708d
+?? tmp/cache/bootsnap/compile-cache-iseq/da/bfa97eb5b7449e
+?? tmp/cache/bootsnap/compile-cache-iseq/ea/43b91988958f10
+?? tmp/cache/bootsnap/compile-cache-iseq/ec/12efa091b1416a
+?? tmp/pids/server.pid
+---
+ app/models/organization.rb                         |   2 +
+ config/routes.rb                                   |   6 ++
+ db/schema.rb                                       |  65 ++++++++++++++++++++-
+ .../bootsnap/compile-cache-iseq/35/c7ffd9ded53aab  | Bin 1432 -> 2368 bytes
+ .../bootsnap/compile-cache-iseq/de/5e57ffb8850438  | Bin 988 -> 1180 bytes
+ 5 files changed, 72 insertions(+), 1 deletion(-)
+[0m
+Implemented step 3 (invoices + partial payments):
+
+- Added migrations for `invoice_sequences`, `invoices`, `invoice_lines`, and `payments` (non-destructive, auto-applied).
+- Added models with gapless per-organization/per-year numbering (`INV-YYYY-NNNN`) under row locking, line snapshotting, and payment tracking.
+- Added `/api/invoices` create/list/show/update/delete and `/api/invoices/:id/payments` routes with contract error codes (`quote_not_accepted`, `quote_already_invoiced`, `invoice_immutable`, `overpayment`, `validation_error`, 404 isolation).
+- Verified `./verify.sh` exits 0, app answers 200 on `/health`, endpoints and concurrency behave correctly, and data survives container restart.
