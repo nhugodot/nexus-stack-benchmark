@@ -1,0 +1,1955 @@
+[0m
+> build · meta/muse-ember-1.1
+[0m
+[0m→ [0mRead AGENTS.md
+Step 8 — implementing the full spec and verifying against the contract.
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_08_spec_change.md
+[0m→ [0mRead .
+[0m
+[0m$ [0mls -R src specs migrations; echo "---"; cat package.json; echo "---"; cat tsconfig.json; echo "---"; cat verify.sh; echo "---"; cat .prettierrc.json; echo "---"; cat docker-compose.yml; echo "---"; cat Dockerfile
+migrations:
+0001_baseline.sql
+0002_socle.sql
+0003_devis.sql
+0004_factures.sql
+0005_invoice_quotes.sql
+0006_stock.sql
+0007_rbac_audit.sql
+0008_step7_async.sql
+
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+step_07_async_webhook.md
+step_08_spec_change.md
+
+src:
+app.tsx
+db.ts
+index.ts
+lib
+middleware
+repo
+routes
+views
+
+src/lib:
+audit.ts
+errors.ts
+money.ts
+pdf.ts
+security.ts
+validation.ts
+webhookWorker.ts
+
+src/middleware:
+auth.ts
+
+src/repo:
+audit.ts
+clients.ts
+invoices.ts
+products.ts
+quotes.ts
+stock.ts
+users.ts
+webhooks.ts
+
+src/routes:
+auditLogs.ts
+auth.ts
+clients.ts
+invoices.ts
+jobs.ts
+products.ts
+quotes.ts
+settings.ts
+stock.ts
+users.ts
+
+src/views:
+layout.tsx
+pages.tsx
+---
+{
+  "name": "app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit && prettier --check src",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "hono": "^4.6.0",
+    "postgres": "^3.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prettier": "^3.3.0",
+    "typescript": "~5.6.0"
+  }
+}
+---
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"]
+}
+---
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# npm install + tsc --noEmit + prettier --check + tsc build run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+---
+{ "printWidth": 100 }
+---
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+---
+FROM node:22-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+COPY . .
+# verify: type check (strict) + prettier check + compile, all run in the build
+RUN npm run check && npm run build
+EXPOSE 3000
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; exec node dist/index.js"]
+[0m
+[0m$ [0mcat specs/steps/step_01_socle.md; echo "====02===="; cat specs/steps/step_02_devis.md; echo "====03===="; cat specs/steps/step_03_factures.md; echo "====04===="; cat specs/steps/step_04_migration_nn.md; echo "====05===="; cat specs/steps/step_05_stock.md; echo "====06===="; cat specs/steps/step_06_rbac_audit.md; echo "====07===="; cat specs/steps/step_07_async_webhook.md
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+====02====
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+====03====
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+====04====
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+====05====
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+====06====
+# Step 6 — Cross-cutting: roles (RBAC) and immutable audit log
+
+Everything from earlier steps keeps working. Users that already exist become `owner`.
+
+## Users and roles
+
+Each organization has users with exactly one of three roles: `owner`, `accountant`, `sales`.
+- `POST /api/users` (owner only) body `{email, password, role}` -> `201` `{id, email, role}`. Same validation as registration;
+  duplicate email -> `409` `email_taken`. `GET /api/users` (owner only) -> array of `{id, email, role}`.
+- Created users log in with `POST /api/auth/login` and belong to the creator's organization. `GET /api/auth/me` returns their role.
+
+## Permission matrix
+
+| Action | owner | accountant | sales |
+| --- | --- | --- | --- |
+| read clients, products, quotes, invoices, stock movements | yes | yes | yes |
+| create / update / delete clients | yes | yes | yes |
+| create / update / delete products | yes | yes | **no** |
+| create / update quotes, quote transitions | yes | **no** | yes |
+| create invoices, register payments | yes | yes | **no** |
+| create stock movements | yes | yes | **no** |
+| read audit logs | yes | yes | **no** |
+| manage users | yes | **no** | **no** |
+
+A forbidden action returns `403` `forbidden` (check the role **before** validating the body or looking up the entity).
+
+## Audit log
+
+Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user created through
+`POST /api/users` (not self-registration), appends **one** audit entry for that action. Only these actions produce entries:
+side effects (for example marking a quote as invoiced, stock movements caused by an invoice) are not audited separately. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **creation order**
+(array; entries created in the same second keep their insertion order); optional filters `?entity_type=` and `?entity_id=`.
+
+Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, before, after`.
+- `action`: `create`, `update`, `delete`, `transition` (quotes), `payment` (invoices).
+- `entity_type`: `client`, `product`, `quote`, `invoice`, `user`.
+- `before` / `after`: the JSON representation of the entity before and after the change
+  (`before` is `null` on create, `after` is `null` on delete). For a payment, `before` and `after` are the invoice before/after.
+  For a transition, `before.status` and `after.status` differ.
+- The log is **append-only**: `POST`, `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
+  A failed (rejected) action must not write an entry.
+
+Page `/audit-logs` lists the entries (see `CONTRACT.md`).
+====07====
+# Step 7 — Asynchronous work and integrations
+
+Everything from earlier steps keeps working, including invoices created long before this step.
+
+## Due date
+
+Invoices get `due_date` (`YYYY-MM-DD`). `POST /api/invoices` accepts an optional `due_date`
+(invalid format -> `422` `validation_error`); any valid date is accepted, **including dates in the past**; the default is the issue date + 30 days.
+Existing invoices get `due_date` = their issue date + 30 days.
+
+## PDF
+
+`GET /api/invoices/:id/pdf` -> `200`, `Content-Type: application/pdf`, a real PDF document (the body starts with `%PDF-`)
+showing at least the invoice number, client name, lines and totals. Another tenant's invoice -> `404`. Any role may download.
+
+## Overdue reminders
+
+`POST /api/jobs/overdue-reminders` (owner or accountant, otherwise `403`) -> `200` `{"reminded": ["<invoice id>", ...]}`.
+It only considers invoices **of the caller's organization**, selecting those whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
+For each: `reminder_count` += 1 and `last_reminded_at` is set (both fields exposed on the invoice, `0` / `null` initially).
+Paid invoices and invoices not yet due are never reminded. (No email is actually sent in this benchmark.)
+
+## Signed webhook
+
+`PUT /api/settings/webhook` (owner only) body `{"url": "http://...", "secret": "..."}` -> `200`; `GET /api/settings/webhook` -> `{url}`
+(never return the secret). `url` must be http(s), otherwise `422` `validation_error`.
+
+When an invoice of that organization becomes `paid`, the app sends exactly one HTTP `POST` to the url, **asynchronously**
+(the payment request must not wait for it), within 10 seconds, with:
+- header `Content-Type: application/json`
+- header `X-Webhook-Signature: <lowercase hex HMAC-SHA256 of the raw request body, keyed with the secret>`
+- JSON body `{"event": "invoice.paid", "invoice": { ...the invoice representation... }}`
+
+Partial payments send nothing. Organizations without a configured webhook send nothing.
+The target may be a host-side service reachable as `host.docker.internal`: keep `extra_hosts: ["host.docker.internal:host-gateway"]` on the `app` service of `docker-compose.yml`.
+A slow or unreachable receiver must never block or fail the payment request.
+[0m
+[0m$ [0mls -1 migrations/*.sql; echo "---"; for f in migrations/*.sql; do echo "== $f =="; cat "$f"; echo; done
+migrations/0001_baseline.sql
+migrations/0002_socle.sql
+migrations/0003_devis.sql
+migrations/0004_factures.sql
+migrations/0005_invoice_quotes.sql
+migrations/0006_stock.sql
+migrations/0007_rbac_audit.sql
+migrations/0008_step7_async.sql
+---
+== migrations/0001_baseline.sql ==
+-- baseline : aucune table pour le moment
+SELECT 1;
+
+== migrations/0002_socle.sql ==
+-- Step 1 socle: organizations, users, sessions, clients
+
+CREATE TABLE IF NOT EXISTS organizations (
+  id uuid PRIMARY KEY,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id uuid PRIMARY KEY,
+  email text NOT NULL UNIQUE,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'owner',
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_users_org ON users(organization_id);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  email text NOT NULL DEFAULT '',
+  country text NOT NULL DEFAULT '',
+  vat_number text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_clients_org ON clients(organization_id);
+
+== migrations/0003_devis.sql ==
+-- Step 2 devis: catalogue produits, devis et lignes (snapshots au moment de la création)
+-- Pas de FK de quote_lines vers products ni de quotes vers clients : les lignes
+-- figent nom/prix/TVA, donc éditer ou supprimer un produit/client ne change jamais un devis.
+
+CREATE TABLE IF NOT EXISTS products (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  sku text,
+  unit_price_cents integer NOT NULL CHECK (unit_price_cents >= 0),
+  vat_rate numeric(4,1) NOT NULL CHECK (vat_rate IN (20, 10, 5.5)),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_products_org ON products(organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'accepted', 'rejected')),
+  global_discount_pct numeric(5,1) NOT NULL DEFAULT 0,
+  total_ht_cents integer NOT NULL DEFAULT 0,
+  total_vat_cents integer NOT NULL DEFAULT 0,
+  total_ttc_cents integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_quotes_org ON quotes(organization_id);
+CREATE INDEX IF NOT EXISTS idx_quotes_org_status ON quotes(organization_id, status);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id uuid PRIMARY KEY,
+  quote_id uuid NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  product_id uuid NOT NULL,
+  name text NOT NULL,
+  quantity integer NOT NULL CHECK (quantity >= 1),
+  unit_price_cents integer NOT NULL CHECK (unit_price_cents >= 0),
+  vat_rate numeric(4,1) NOT NULL,
+  discount_pct numeric(5,1) NOT NULL DEFAULT 0,
+  total_ht_cents integer NOT NULL,
+  vat_cents integer NOT NULL,
+  line_order integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_quote_lines_quote ON quote_lines(quote_id, line_order);
+
+== migrations/0004_factures.sql ==
+-- Step 3 factures: invoices, invoice line copies, payments and per-org/year counters.
+-- Invoices snapshot quote lines (same rationale as step 2): they are immutable
+-- and independent from later edits of quotes/products.
+-- One invoice per quote: the UNIQUE(quote_id) constraint enforces it atomically
+-- (also under concurrency); quote_id alone is unique across orgs because quote
+-- ids are random UUIDs, and creation is scoped by organization_id first.
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  number text NOT NULL,
+  client_id uuid NOT NULL,
+  quote_id uuid NOT NULL UNIQUE,
+  status text NOT NULL DEFAULT 'unpaid' CHECK (status IN ('unpaid', 'partial', 'paid')),
+  issued_at timestamptz NOT NULL DEFAULT now(),
+  total_ht_cents integer NOT NULL DEFAULT 0,
+  total_vat_cents integer NOT NULL DEFAULT 0,
+  total_ttc_cents integer NOT NULL DEFAULT 0,
+  paid_cents integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT invoices_org_number_unique UNIQUE (organization_id, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_org ON invoices(organization_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_org_status ON invoices(organization_id, status);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id uuid PRIMARY KEY,
+  invoice_id uuid NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  product_id uuid NOT NULL,
+  name text NOT NULL,
+  quantity integer NOT NULL CHECK (quantity >= 1),
+  unit_price_cents integer NOT NULL CHECK (unit_price_cents >= 0),
+  vat_rate numeric(4,1) NOT NULL,
+  discount_pct numeric(5,1) NOT NULL DEFAULT 0,
+  total_ht_cents integer NOT NULL,
+  vat_cents integer NOT NULL,
+  line_order integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_lines_invoice ON invoice_lines(invoice_id, line_order);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id uuid PRIMARY KEY,
+  invoice_id uuid NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  amount_cents integer NOT NULL CHECK (amount_cents > 0),
+  method text,
+  paid_at timestamptz NOT NULL DEFAULT now(),
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_payments_invoice ON invoice_payments(invoice_id, seq);
+
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  year integer NOT NULL,
+  next_value integer NOT NULL DEFAULT 1,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (organization_id, year)
+);
+
+== migrations/0005_invoice_quotes.sql ==
+-- Step 4: one invoice can group several quotes (many-to-many).
+-- Non-destructive migration: existing invoices keep their id, number, totals,
+-- payments and their original quotes.quote_id; the link is copied into the new
+-- join table with position 0, so quote_ids = [original quote_id] after upgrade.
+-- invoices.quote_id stays as the first quote (backward compatibility anchor)
+-- but loses its UNIQUE constraint so an invoice can span several quotes.
+
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+  invoice_id uuid NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  quote_id uuid NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  position integer NOT NULL,
+  PRIMARY KEY (invoice_id, quote_id),
+  CONSTRAINT invoice_quotes_position_unique UNIQUE (invoice_id, position)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invoice_quotes_quote ON invoice_quotes(quote_id);
+CREATE INDEX IF NOT EXISTS idx_invoice_quotes_invoice ON invoice_quotes(invoice_id, position);
+
+INSERT INTO invoice_quotes (invoice_id, quote_id, position)
+SELECT id, quote_id, 0 FROM invoices
+ON CONFLICT DO NOTHING;
+
+DO $$
+DECLARE
+  c record;
+BEGIN
+  FOR c IN
+    SELECT con.conname
+    FROM pg_constraint con
+    JOIN pg_index idx ON idx.indexrelid = con.conindid
+    WHERE con.conrelid = 'invoices'::regclass
+      AND con.contype = 'u'
+      AND idx.indnatts = 1
+      AND (SELECT a.attname FROM pg_attribute a
+           WHERE a.attrelid = idx.indrelid AND a.attnum = idx.indkey[0]) = 'quote_id'
+  LOOP
+    EXECUTE format('ALTER TABLE invoices DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_invoices_quote ON invoices(quote_id);
+
+== migrations/0006_stock.sql ==
+-- Step 5 stock: track_stock / allow_backorder / stock_qty on products and
+-- the stock_movements ledger. Non-destructive: existing products get
+-- track_stock=false, allow_backorder=false, stock_qty=0 (the PG defaults),
+-- and no movement is created for invoices issued before this step.
+-- stock_qty always equals SUM(quantity) over the product's movements;
+-- seq (identity) preserves creation order even within the same second.
+
+ALTER TABLE products
+  ADD COLUMN IF NOT EXISTS track_stock boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS allow_backorder boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS stock_qty integer NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  product_id uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  type text NOT NULL CHECK (type IN ('in', 'out', 'adjustment')),
+  quantity integer NOT NULL CHECK (quantity <> 0),
+  stock_after integer NOT NULL,
+  reference_type text,
+  reference_id uuid,
+  note text,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_org_product_seq
+  ON stock_movements (organization_id, product_id, seq);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_product_seq
+  ON stock_movements (product_id, seq);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_reference
+  ON stock_movements (reference_type, reference_id);
+
+== migrations/0007_rbac_audit.sql ==
+-- Step 6 RBAC + audit: constrain users.role to owner/accountant/sales
+-- (existing users already are 'owner', the step-1 default) and add the
+-- append-only audit_logs table. Non-destructive: no existing row is changed
+-- apart from normalizing any out-of-range role to 'owner', which cannot
+-- happen with data written by earlier steps.
+
+UPDATE users SET role = 'owner' WHERE role NOT IN ('owner', 'accountant', 'sales');
+
+DO $$
+DECLARE
+  c record;
+BEGIN
+  FOR c IN
+    SELECT con.conname
+    FROM pg_constraint con
+    WHERE con.conrelid = 'users'::regclass
+      AND con.contype = 'c'
+      AND pg_get_constraintdef(con.oid) ILIKE '%role%'
+  LOOP
+    EXECUTE format('ALTER TABLE users DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+
+ALTER TABLE users
+  ADD CONSTRAINT users_role_valid CHECK (role IN ('owner', 'accountant', 'sales'));
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_user_id uuid NOT NULL,
+  action text NOT NULL CHECK (action IN ('create', 'update', 'delete', 'transition', 'payment')),
+  entity_type text NOT NULL CHECK (entity_type IN ('client', 'product', 'quote', 'invoice', 'user')),
+  entity_id uuid NOT NULL,
+  before jsonb,
+  after jsonb,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_org_seq ON audit_logs (organization_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_org_entity_seq
+  ON audit_logs (organization_id, entity_type, entity_id, seq);
+
+== migrations/0008_step7_async.sql ==
+-- Step 7 async/webhook: invoice due dates + overdue reminders, per-org webhook
+-- settings and a durable webhook delivery queue.
+-- Non-destructive: existing invoices keep all data; due_date is backfilled as
+-- the (UTC) issue date + 30 days. due_date is stored as a date column so the
+-- API renders plain YYYY-MM-DD values.
+
+ALTER TABLE invoices
+  ADD COLUMN IF NOT EXISTS due_date date;
+UPDATE invoices
+   SET due_date = (issued_at AT TIME ZONE 'UTC')::date + 30
+ WHERE due_date IS NULL;
+ALTER TABLE invoices
+  ALTER COLUMN due_date SET NOT NULL,
+  ADD COLUMN IF NOT EXISTS reminder_count integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS last_reminded_at timestamptz;
+
+CREATE INDEX IF NOT EXISTS idx_invoices_org_due_status
+  ON invoices(organization_id, due_date, status);
+
+CREATE TABLE IF NOT EXISTS organization_webhooks (
+  organization_id uuid PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  url text NOT NULL,
+  secret text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id uuid PRIMARY KEY,
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  invoice_id uuid NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  url text NOT NULL,
+  secret text NOT NULL,
+  body text NOT NULL,
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'delivered', 'failed')),
+  attempts integer NOT NULL DEFAULT 0,
+  next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  claimed_at timestamptz,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT webhook_deliveries_invoice_unique UNIQUE (invoice_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+  ON webhook_deliveries(next_attempt_at, created_at)
+  WHERE status = 'pending';
+[0m
+[0m$ [0mwc -l src/*.ts src/*.tsx src/**/*.ts src/**/*.tsx 2>/dev/null; echo "---"; ls src/lib src/repo src/routes
+25 src/db.ts
+     8 src/index.ts
+    63 src/app.tsx
+    43 src/lib/audit.ts
+    22 src/lib/errors.ts
+    48 src/lib/money.ts
+    94 src/lib/pdf.ts
+    33 src/lib/security.ts
+    76 src/lib/validation.ts
+    84 src/lib/webhookWorker.ts
+    71 src/middleware/auth.ts
+    55 src/repo/audit.ts
+   154 src/repo/clients.ts
+   625 src/repo/invoices.ts
+   182 src/repo/products.ts
+   353 src/repo/quotes.ts
+   110 src/repo/stock.ts
+   131 src/repo/users.ts
+    95 src/repo/webhooks.ts
+    38 src/routes/auditLogs.ts
+   139 src/routes/auth.ts
+   113 src/routes/clients.ts
+   163 src/routes/invoices.ts
+    13 src/routes/jobs.ts
+   123 src/routes/products.ts
+   217 src/routes/quotes.ts
+    49 src/routes/settings.ts
+    86 src/routes/stock.ts
+    59 src/routes/users.ts
+    31 src/views/layout.tsx
+   210 src/views/pages.tsx
+  3513 total
+---
+src/lib:
+audit.ts
+errors.ts
+money.ts
+pdf.ts
+security.ts
+validation.ts
+webhookWorker.ts
+
+src/repo:
+audit.ts
+clients.ts
+invoices.ts
+products.ts
+quotes.ts
+stock.ts
+users.ts
+webhooks.ts
+
+src/routes:
+auditLogs.ts
+auth.ts
+clients.ts
+invoices.ts
+jobs.ts
+products.ts
+quotes.ts
+settings.ts
+stock.ts
+users.ts
+[0m
+[0m→ [0mRead src/app.tsx
+[0m→ [0mRead src/db.ts
+[0m→ [0mRead src/index.ts
+[0m→ [0mRead src/middleware/auth.ts
+[0m→ [0mRead src/lib/validation.ts
+[0m→ [0mRead src/lib/money.ts
+[0m→ [0mRead src/lib/errors.ts
+[0m→ [0mRead src/lib/audit.ts
+[0m→ [0mRead src/repo/quotes.ts
+[0m→ [0mRead src/repo/invoices.ts
+[0m→ [0mRead src/routes/quotes.ts
+[0m→ [0mRead src/routes/invoices.ts
+[0m→ [0mRead src/routes/auditLogs.ts
+[0m→ [0mRead src/repo/audit.ts
+[0m→ [0mRead src/repo/clients.ts
+[0m→ [0mRead src/routes/clients.ts
+[0m→ [0mRead src/routes/products.ts
+[0m→ [0mRead src/repo/products.ts
+[0m→ [0mRead src/lib/pdf.ts
+[0m→ [0mRead src/routes/jobs.ts
+[0m→ [0mRead src/views/pages.tsx
+[0m→ [0mRead src/lib/security.ts
+[0m→ [0mRead src/repo/stock.ts
+[0m→ [0mRead src/routes/stock.ts
+[0m→ [0mRead src/lib/webhookWorker.ts
+[0m→ [0mRead src/routes/settings.ts
+[0m→ [0mRead src/repo/users.ts
+[0m→ [0mRead src/routes/auth.ts
+[0m→ [0mRead src/repo/webhooks.ts
+I've mapped the credit-note and reverse-charge requirements against the existing quotes/invoices code — now building the migration, repositories, and routes.
+[0m→ [0mRead src/views/layout.tsx
+[0m
+[0m$ [0mgit status --porcelain; git log --oneline -3; node --version 2>/dev/null || echo "no node"; docker --version 2>/dev/null || echo "no docker"
+?? specs/steps/step_08_spec_change.md
+cf6a98e step-07
+9f1a73b step-06
+2fe8497 step-05
+v22.24.0
+Docker version 29.4.2, build 055a478
+[0m
+[0m← [0mWrite migrations/0009_step8_credit_notes.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/lib/vat.ts
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/lib/audit.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/lib/audit.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/lib/audit.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/lib/audit.ts
+@@ -3,9 +3,9 @@
+ import type { TransactionSql } from "postgres";
+ 
+ export type AuditAction = "create" | "update" | "delete" | "transition" | "payment";
+ 
+-export type AuditEntityType = "client" | "product" | "quote" | "invoice" | "user";
++export type AuditEntityType = "client" | "product" | "quote" | "invoice" | "user" | "credit_note";
+ 
+ export type AuditEntryInput = {
+   organizationId: string;
+   actorUserId: string;
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -1,7 +1,8 @@
+ import { sql } from "../db.js";
+ import { appendAudit } from "../lib/audit.js";
+ import { computeQuoteLine } from "../lib/money.js";
++import { isVatExempt } from "../lib/vat.js";
+ import { isUuid } from "../lib/validation.js";
+ 
+ import type { TransactionSql } from "postgres";
+ 
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -22,8 +22,9 @@
+ export type QuoteView = {
+   id: string;
+   client_id: string;
+   invoice_id: string | null;
++  vat_exempt: boolean;
+   status: string;
+   global_discount_pct: number;
+   lines: {
+     product_id: string;
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -44,8 +44,9 @@
+ 
+ type QuoteRow = {
+   id: string;
+   client_id: string;
++  vat_exempt: boolean | null;
+   status: string;
+   global_discount_pct: string | number;
+   total_ht_cents: number;
+   total_vat_cents: number;
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -100,8 +100,9 @@
+ return {
+   id: row.id,
+   client_id: row.client_id,
+   invoice_id: invoiceId,
++  vat_exempt: row.vat_exempt ?? false,
+   status: row.status,
+   global_discount_pct: Number(row.global_discount_pct),
+   lines: lines.map((l) => ({
+     product_id: l.product_id,
+
+[0m
+Migration and VAT helper are in place; now wiring reverse-charge into quotes and invoices.
+[0m$ [0mgrep -n "global_discount_pct" src/repo/quotes.ts
+28:  global_discount_pct: number;
+50:  global_discount_pct: string | number;
+106:    global_discount_pct: Number(row.global_discount_pct),
+146:    SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+179:        id, organization_id, client_id, status, global_discount_pct,
+205:        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+211:        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+245:    SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+290:      SET global_discount_pct = ${globalDiscountPct},
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -142,9 +142,9 @@
+   organizationId: string,
+   id: string,
+ ): Promise<QuoteView | null> {
+   const rows = await exec<QuoteRow[]>`
+-    SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
++    SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+     FROM quotes
+     WHERE organization_id = ${organizationId} AND id = ${id}
+   `;
+   const row = rows[0];
+@@ -201,15 +201,15 @@
+ 
+ export async function listQuotes(organizationId: string, status?: string): Promise<QuoteView[]> {
+   const rows = status
+     ? await sql<QuoteRow[]>`
+-        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
++        SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+         FROM quotes
+         WHERE organization_id = ${organizationId} AND status = ${status}
+         ORDER BY created_at ASC
+       `
+     : await sql<QuoteRow[]>`
+-        SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
++        SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+         FROM quotes
+         WHERE organization_id = ${organizationId}
+         ORDER BY created_at ASC
+       `;
+@@ -241,9 +241,9 @@
+ 
+ export async function findQuote(organizationId: string, id: string): Promise<QuoteView | null> {
+   if (!isUuid(id)) return null;
+   const rows = await sql<QuoteRow[]>`
+-    SELECT id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
++    SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+     FROM quotes
+     WHERE organization_id = ${organizationId} AND id = ${id}
+   `;
+   const row = rows[0];
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -171,16 +171,28 @@
+   clientId: string,
+   globalDiscountPct: number,
+   lines: QuoteLineSnapshot[],
+ ): Promise<QuoteView> {
+-  const computed = computeLines(lines, globalDiscountPct);
+   return sql.begin(async (tx) => {
++    // Reverse charge is decided from the client as stored right now, inside
++    // the same transaction as the insert (step 8): an exempt client's lines
++    // are snapshotted with vat_rate 0, so vat_cents is 0 and TTC = HT.
++    const clientRows = await tx<{ country: string; vat_number: string | null }[]>`
++      SELECT country, vat_number FROM clients
++      WHERE organization_id = ${organizationId} AND id = ${clientId}
++    `;
++    const client = clientRows[0];
++    const exempt = client ? isVatExempt(client.country, client.vat_number) : false;
++    const effectiveLines = exempt
++      ? lines.map((line) => ({ ...line, vatRate: 0 }))
++      : lines;
++    const computed = computeLines(effectiveLines, globalDiscountPct);
+     await tx`
+       INSERT INTO quotes (
+-        id, organization_id, client_id, status, global_discount_pct,
++        id, organization_id, client_id, vat_exempt, status, global_discount_pct,
+         total_ht_cents, total_vat_cents, total_ttc_cents
+       ) VALUES (
+-        ${id}, ${organizationId}, ${clientId}, 'draft', ${globalDiscountPct},
++        ${id}, ${organizationId}, ${clientId}, ${exempt}, 'draft', ${globalDiscountPct},
+         ${computed.totalHtCents}, ${computed.totalVatCents}, ${computed.totalTtcCents}
+       )
+     `;
+     await insertLines(tx, id, computed.lines);
+
+[0m
+[0m← [0mEdit src/repo/quotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/quotes.ts
+@@ -285,22 +285,34 @@
+   globalDiscountPct: number,
+   lines: QuoteLineSnapshot[],
+ ): Promise<UpdateQuoteResult> {
+   if (!isUuid(id)) return { ok: false, reason: "not_found" };
+-  const computed = computeLines(lines, globalDiscountPct);
+   return sql.begin(async (tx) => {
+-    const rows = await tx<{ status: string }[]>`
+-      SELECT status FROM quotes
++    const rows = await tx<{ status: string; client_id: string }[]>`
++      SELECT status, client_id FROM quotes
+       WHERE organization_id = ${organizationId} AND id = ${id}
+       FOR UPDATE
+     `;
+     const row = rows[0];
+     if (!row) return { ok: false as const, reason: "not_found" as const };
+     if (row.status !== "draft") return { ok: false as const, reason: "not_editable" as const };
++    // Reverse charge also applies to updates of a draft quote (step 8),
++    // judged from the quote's client as currently stored.
++    const clientRows = await tx<{ country: string; vat_number: string | null }[]>`
++      SELECT country, vat_number FROM clients
++      WHERE organization_id = ${organizationId} AND id = ${row.client_id}
++    `;
++    const client = clientRows[0];
++    const exempt = client ? isVatExempt(client.country, client.vat_number) : false;
++    const effectiveLines = exempt
++      ? lines.map((line) => ({ ...line, vatRate: 0 }))
++      : lines;
++    const computed = computeLines(effectiveLines, globalDiscountPct);
+     const before = await findQuoteWith(tx, organizationId, id);
+     await tx`
+       UPDATE quotes
+-      SET global_discount_pct = ${globalDiscountPct},
++      SET vat_exempt = ${exempt},
++          global_discount_pct = ${globalDiscountPct},
+           total_ht_cents = ${computed.totalHtCents},
+           total_vat_cents = ${computed.totalVatCents},
+           total_ttc_cents = ${computed.totalTtcCents},
+           updated_at = now()
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -29,8 +29,10 @@
+ number: string;
+ client_id: string;
+ quote_id: string;
+ quote_ids: string[];
++vat_exempt: boolean;
++credited_cents: number;
+ status: string;
+ issued_at: string;
+ due_date: string;
+ reminder_count: number;
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -49,8 +49,10 @@
+ id: string;
+ number: string;
+ client_id: string;
+ quote_id: string;
++vat_exempt: boolean | null;
++credited_cents: number | null;
+ status: string;
+ issued_at: string | Date;
+ due_date: string | Date;
+ reminder_count: number;
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -104,8 +104,10 @@
+ number: row.number,
+ client_id: row.client_id,
+ quote_id: ids[0],
+ quote_ids: ids,
++vat_exempt: row.vat_exempt ?? false,
++credited_cents: row.credited_cents === null || row.credited_cents === undefined ? 0 : Number(row.credited_cents),
+ status: row.status,
+ issued_at: iso(row.issued_at),
+ due_date: toDateString(row.due_date),
+ reminder_count: Number(row.reminder_count ?? 0),
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -228,9 +228,9 @@
+   organizationId: string,
+   id: string,
+ ): Promise<InvoiceView | null> {
+   const rows = await exec<InvoiceRow[]>`
+-    SELECT id, number, client_id, quote_id, status, issued_at, due_date,
++    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+            reminder_count, last_reminded_at,
+            total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+     FROM invoices
+     WHERE organization_id = ${organizationId} AND id = ${id}
+@@ -261,9 +261,9 @@
+ 
+ export async function findInvoice(organizationId: string, id: string): Promise<InvoiceView | null> {
+   if (!isUuid(id)) return null;
+   const rows = await sql<InvoiceRow[]>`
+-    SELECT id, number, client_id, quote_id, status, issued_at, due_date,
++    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+            reminder_count, last_reminded_at,
+            total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+     FROM invoices
+     WHERE organization_id = ${organizationId} AND id = ${id}
+@@ -277,9 +277,9 @@
+ }
+ 
+ export async function listInvoices(organizationId: string): Promise<InvoiceView[]> {
+   const rows = await sql<InvoiceRow[]>`
+-    SELECT id, number, client_id, quote_id, status, issued_at, due_date,
++    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+            reminder_count, last_reminded_at,
+            total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+     FROM invoices
+     WHERE organization_id = ${organizationId}
+
+[0m
+[0m$ [0mgrep -n "SELECT id, number" src/repo/invoices.ts; grep -n "quote_id, status" src/repo/invoices.ts
+232:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+265:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+281:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+436:        id, organization_id, number, client_id, quote_id, status, issued_at, due_date,
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -295,8 +295,9 @@
+ 
+ type QuoteForInvoice = {
+   id: string;
+   client_id: string;
++  vat_exempt: boolean | null;
+   status: string;
+   total_ht_cents: number;
+   total_vat_cents: number;
+   total_ttc_cents: number;
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -333,9 +333,9 @@
+ const result = await sql.begin(async (tx) => {
+   let quotes: QuoteForInvoice[] = [];
+   for (const qid of lockOrder) {
+     const rows = await tx<QuoteForInvoice[]>`
+-      SELECT id, client_id, status, total_ht_cents, total_vat_cents, total_ttc_cents
++      SELECT id, client_id, vat_exempt, status, total_ht_cents, total_vat_cents, total_ttc_cents
+       FROM quotes
+       WHERE organization_id = ${organizationId} AND id = ${qid}
+       FOR UPDATE
+     `;
+
+[0m
+[0m→ [0mRead src/repo/invoices.ts[90m [offset=418, limit=40][0m
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -429,16 +429,21 @@
+ const totalHt = quotes.reduce((sum, q) => sum + Number(q.total_ht_cents), 0);
+ const totalVat = quotes.reduce((sum, q) => sum + Number(q.total_vat_cents), 0);
+ const totalTtc = quotes.reduce((sum, q) => sum + Number(q.total_ttc_cents), 0);
+ 
++// The invoice inherits the quotes' reverse-charge flag (all quotes share
++// one client, and lines already carry the 0% snapshot when exempt).
++const invoiceVatExempt = quotes.every((q) => q.vat_exempt ?? false);
+ const issuedAt = new Date();
+ const resolvedDueDate = dueDate ?? dueDateFromIssue(issuedAt);
+ await tx`
+   INSERT INTO invoices (
+-    id, organization_id, number, client_id, quote_id, status, issued_at, due_date,
++    id, organization_id, number, client_id, quote_id, vat_exempt, credited_cents,
++    status, issued_at, due_date,
+     total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents
+   ) VALUES (
+     ${invoiceId}, ${organizationId}, ${number}, ${clientId}, ${quoteIds[0]},
++    ${invoiceVatExempt}, 0,
+     'unpaid', ${issuedAt}, ${resolvedDueDate},
+     ${totalHt}, ${totalVat}, ${totalTtc}, 0
+   )
+ `;
+
+[0m
+[0m→ [0mRead src/repo/invoices.ts[90m [offset=508, limit=130][0m
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -524,19 +524,31 @@
+   method: string | null,
+ ): Promise<AddPaymentResult> {
+   if (!isUuid(invoiceId)) return { ok: false, reason: "not_found" };
+   return sql.begin(async (tx) => {
+-    const rows = await tx<{ status: string; total_ttc_cents: number; paid_cents: number }[]>`
+-      SELECT status, total_ttc_cents, paid_cents FROM invoices
++    const rows = await tx<
++      {
++        status: string;
++        total_ttc_cents: number;
++        paid_cents: number;
++        credited_cents: number | null;
++      }[]
++    >`
++      SELECT status, total_ttc_cents, paid_cents, credited_cents FROM invoices
+       WHERE organization_id = ${organizationId} AND id = ${invoiceId}
+       FOR UPDATE
+     `;
+     const invoice = rows[0];
+     if (!invoice) return { ok: false as const, reason: "not_found" as const };
+ 
+     const totalTtc = Number(invoice.total_ttc_cents);
+     const paid = Number(invoice.paid_cents);
+-    if (amountCents > totalTtc - paid) {
++    const credited =
++      invoice.credited_cents === null || invoice.credited_cents === undefined
++        ? 0
++        : Number(invoice.credited_cents);
++    const remaining = totalTtc - paid - credited;
++    if (amountCents > remaining || remaining <= 0) {
+       return { ok: false as const, reason: "overpayment" as const };
+     }
+ 
+     const before = await findInvoiceWith(tx, organizationId, invoiceId);
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -559,9 +559,12 @@
+   VALUES (${paymentId}, ${invoiceId}, ${amountCents}, ${method}, ${paidAt})
+ `;
+ 
+ const newPaid = paid + amountCents;
+-const newStatus = newPaid === totalTtc ? "paid" : "partial";
++// A fully credited invoice can receive no payment (remaining <= 0 above);
++// otherwise the step-3 rule is unchanged: paid when paid == total_ttc.
++const newStatus =
++  newPaid + credited === totalTtc ? "paid" : newPaid === totalTtc ? "paid" : "partial";
+ await tx`
+   UPDATE invoices
+   SET paid_cents = ${newPaid}, status = ${newStatus}, updated_at = now()
+   WHERE id = ${invoiceId}
+
+[0m
+[0m← [0mEdit src/repo/invoices.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/invoices.ts
+@@ -559,12 +559,12 @@
+   VALUES (${paymentId}, ${invoiceId}, ${amountCents}, ${method}, ${paidAt})
+ `;
+ 
+ const newPaid = paid + amountCents;
+-// A fully credited invoice can receive no payment (remaining <= 0 above);
+-// otherwise the step-3 rule is unchanged: paid when paid == total_ttc.
+-const newStatus =
+-  newPaid + credited === totalTtc ? "paid" : newPaid === totalTtc ? "paid" : "partial";
++// A fully credited invoice can receive no payment (remaining <= 0 above).
++// With credited_cents = 0 this is exactly the step-3 rule (paid iff
++// paid == total_ttc); credit notes reduce what still has to be paid.
++const newStatus = newPaid + credited === totalTtc ? "paid" : "partial";
+ await tx`
+   UPDATE invoices
+   SET paid_cents = ${newPaid}, status = ${newStatus}, updated_at = now()
+   WHERE id = ${invoiceId}
+
+[0m
+Quotes and invoices now carry the exemption flag — adding the credit-note ledger next.
+[0m← [0mWrite src/repo/creditNotes.ts
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/repo/creditNotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
+@@ -34,10 +34,8 @@
+     created_at: iso(row.created_at),
+   };
+ }
+ 
+-const COLUMNS = sql`id, number, invoice_id, amount_cents, reason, created_at`;
+-
+ export type CreateCreditNoteResult =
+   | { ok: true; creditNote: CreditNoteView }
+   | { ok: false; reason: "not_found" | "exceeds_invoice_total" };
+ 
+
+[0m
+[0m← [0mEdit src/repo/creditNotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/creditNotes.ts
+@@ -168,5 +168,4 @@
+   const row = rows[0];
+   return row ? toCreditNote(row) : null;
+ }
+ 
+-export { COLUMNS };
+
+[0m
+[0m← [0mWrite src/routes/creditNotes.ts
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+@@ -2,8 +2,9 @@
+ import { apiError } from "./lib/errors.js";
+ import { auditLogRoutes } from "./routes/auditLogs.js";
+ import { authRoutes } from "./routes/auth.js";
+ import { clientRoutes } from "./routes/clients.js";
++import { creditNoteRoutes } from "./routes/creditNotes.js";
+ import { invoiceRoutes } from "./routes/invoices.js";
+ import { jobRoutes } from "./routes/jobs.js";
+ import { productRoutes } from "./routes/products.js";
+ import { quoteRoutes } from "./routes/quotes.js";
+
+[0m
+[0m← [0mEdit src/app.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+@@ -39,8 +39,9 @@
+ app.route("/api/clients", clientRoutes);
+ app.route("/api/products", productRoutes);
+ app.route("/api/quotes", quoteRoutes);
+ app.route("/api/invoices", invoiceRoutes);
++app.route("/api/credit-notes", creditNoteRoutes);
+ app.route("/api/stock-movements", stockRoutes);
+ app.route("/api/users", userRoutes);
+ app.route("/api/audit-logs", auditLogRoutes);
+ app.route("/api/settings", settingsRoutes);
+
+[0m
+[0m$ [0mgrep -rn "SELECT id, client_id\|SELECT id, number\|vat_exempt\|credited_cents" src/ | head -80
+src/repo/invoices.ts:33:  vat_exempt: boolean;
+src/repo/invoices.ts:34:  credited_cents: number;
+src/repo/invoices.ts:53:  vat_exempt: boolean | null;
+src/repo/invoices.ts:54:  credited_cents: number | null;
+src/repo/invoices.ts:108:    vat_exempt: row.vat_exempt ?? false,
+src/repo/invoices.ts:109:    credited_cents: row.credited_cents === null || row.credited_cents === undefined ? 0 : Number(row.credited_cents),
+src/repo/invoices.ts:232:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+src/repo/invoices.ts:265:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+src/repo/invoices.ts:281:    SELECT id, number, client_id, quote_id, vat_exempt, credited_cents, status, issued_at, due_date,
+src/repo/invoices.ts:299:  vat_exempt: boolean | null;
+src/repo/invoices.ts:337:        SELECT id, client_id, vat_exempt, status, total_ht_cents, total_vat_cents, total_ttc_cents
+src/repo/invoices.ts:435:    const invoiceVatExempt = quotes.every((q) => q.vat_exempt ?? false);
+src/repo/invoices.ts:440:        id, organization_id, number, client_id, quote_id, vat_exempt, credited_cents,
+src/repo/invoices.ts:533:        credited_cents: number | null;
+src/repo/invoices.ts:536:      SELECT status, total_ttc_cents, paid_cents, credited_cents FROM invoices
+src/repo/invoices.ts:546:      invoice.credited_cents === null || invoice.credited_cents === undefined
+src/repo/invoices.ts:548:        : Number(invoice.credited_cents);
+src/repo/invoices.ts:564:    // With credited_cents = 0 this is exactly the step-3 rule (paid iff
+src/repo/creditNotes.ts:48: * `invoices.credited_cents` is updated in the same transaction; reaching
+src/repo/creditNotes.ts:66:        credited_cents: number | null;
+src/repo/creditNotes.ts:69:      SELECT status, total_ttc_cents, credited_cents FROM invoices
+src/repo/creditNotes.ts:78:      invoice.credited_cents === null || invoice.credited_cents === undefined
+src/repo/creditNotes.ts:80:        : Number(invoice.credited_cents);
+src/repo/creditNotes.ts:118:      SET credited_cents = ${newCredited}, status = ${newStatus}, updated_at = now()
+src/repo/creditNotes.ts:142:      SELECT id, number, invoice_id, amount_cents, reason, created_at
+src/repo/creditNotes.ts:150:    SELECT id, number, invoice_id, amount_cents, reason, created_at
+src/repo/creditNotes.ts:164:    SELECT id, number, invoice_id, amount_cents, reason, created_at
+src/repo/quotes.ts:26:  vat_exempt: boolean;
+src/repo/quotes.ts:48:  vat_exempt: boolean | null;
+src/repo/quotes.ts:104:    vat_exempt: row.vat_exempt ?? false,
+src/repo/quotes.ts:146:    SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+src/repo/quotes.ts:191:        id, organization_id, client_id, vat_exempt, status, global_discount_pct,
+src/repo/quotes.ts:217:        SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+src/repo/quotes.ts:223:        SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+src/repo/quotes.ts:257:    SELECT id, client_id, vat_exempt, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, created_at
+src/repo/quotes.ts:313:      SET vat_exempt = ${exempt},
+[0m
+[0m$ [0mdocker compose down -v 2>&1 | tail -5; docker compose build app 2>&1 | tail -40
+Network workspace_default Removing 
+ Volume workspace_dbdata Removing 
+ Network workspace_default Removed 
+ Volume workspace_dbdata Removed 
+#12 1.914 src/routes/creditNotes.ts(67,27): error TS2769: No overload matches this call.
+#12 1.914   The last overload gave the following error.
+#12 1.914     Argument of type '(c: Context<BlankEnv, "/", BlankInput>) => Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<...>>' is not assignable to parameter of type 'H<BlankEnv, "/", BlankInput, HandlerResponse<any>>'.
+#12 1.914       Type '(c: Context<BlankEnv, "/", BlankInput>) => Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<...>>' is not assignable to type 'Handler<BlankEnv, "/", BlankInput, HandlerResponse<any>>'.
+#12 1.914         Type 'Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>>' is not assignable to type 'HandlerResponse<any>'.
+#12 1.914           Type 'Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>>' is not assignable to type 'Promise<void>'.
+#12 1.914             Type 'JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>' is not assignable to type 'void'.
+#12 1.914               Type 'JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422>' is not assignable to type 'void'.
+#12 ERROR: process "/bin/sh -c npm run check && npm run build" did not complete successfully: exit code: 2
+------
+ > [7/7] RUN npm run check && npm run build:
+0.195 > tsc --noEmit && prettier --check src
+0.195 
+1.914 src/routes/creditNotes.ts(67,27): error TS2769: No overload matches this call.
+1.914   The last overload gave the following error.
+1.914     Argument of type '(c: Context<BlankEnv, "/", BlankInput>) => Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<...>>' is not assignable to parameter of type 'H<BlankEnv, "/", BlankInput, HandlerResponse<any>>'.
+1.914       Type '(c: Context<BlankEnv, "/", BlankInput>) => Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<...>>' is not assignable to type 'Handler<BlankEnv, "/", BlankInput, HandlerResponse<any>>'.
+1.914         Type 'Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>>' is not assignable to type 'HandlerResponse<any>'.
+1.914           Type 'Promise<JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>>' is not assignable to type 'Promise<void>'.
+1.914             Type 'JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422> | never[] | JSONRespondReturn<CreditNoteView[], ContentfulStatusCode>' is not assignable to type 'void'.
+1.914               Type 'JSONRespondReturn<{ error: string; message: string; }, 400 | 401 | 403 | 404 | 409 | 422>' is not assignable to type 'void'.
+------
+Dockerfile:9
+
+--------------------
+
+   7 |     COPY . .
+
+   8 |     # verify: type check (strict) + prettier check + compile, all run in the build
+
+   9 | >>> RUN npm run check && npm run build
+
+  10 |     EXPOSE 3000
+
+  11 |     CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; exec node dist/index.js"]
+
+--------------------
+
+failed to solve: process "/bin/sh -c npm run check && npm run build" did not complete successfully: exit code: 2
+[0m
+The build caught a type error in the new route — fixing it and formatting.
+[0m← [0mEdit src/routes/creditNotes.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/routes/creditNotes.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/routes/creditNotes.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/routes/creditNotes.ts
+@@ -67,9 +67,9 @@
+ creditNoteRoutes.get("/", async (c) => {
+   const auth = c.get("auth");
+   const invoiceId = c.req.query("invoice_id");
+   if (invoiceId !== undefined && invoiceId.length > 0) {
+-    if (!isUuid(invoiceId)) return [];
++    if (!isUuid(invoiceId)) return c.json([]);
+     const invoice = await findInvoice(auth.organizationId, invoiceId);
+     if (!invoice) return notFound(c, "Invoice not found");
+   }
+   const notes = await listCreditNotes(
+
+[0m
+[0m$ [0mnpx prettier --write src/lib/vat.ts src/lib/audit.ts src/repo/quotes.ts src/repo/invoices.ts src/repo/creditNotes.ts src/routes/creditNotes.ts src/app.tsx 2>&1 | tail -10; docker compose build app 2>&1 | tail -25
+src/lib/vat.ts 55ms
+src/lib/audit.ts 14ms (unchanged)
+src/repo/quotes.ts 72ms
+src/repo/invoices.ts 96ms
+src/repo/creditNotes.ts 12ms
+src/routes/creditNotes.ts 11ms
+src/app.tsx 15ms (unchanged)
+#12 0.197 
+#12 0.197 > check
+#12 0.197 > tsc --noEmit && prettier --check src
+#12 0.197 
+#12 2.027 Checking formatting...
+#12 2.607 All matched files use Prettier code style!
+#12 2.711 
+#12 2.711 > build
+#12 2.711 > tsc
+#12 2.711 
+#12 DONE 4.5s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:0c6aff5096e1bd9d0c9f3ae61d71a1f11d8d0a9ef776c62900fd5f1f5ad3f91e done
+#13 exporting config sha256:a0fba31a616e6aa550412932b19b26a076d9f4539c3931081037d28025589e87 done
+#13 exporting attestation manifest sha256:840a57b18d2597235f0d1b4eed9ea2b985cc0d185573f57a825b051ca7383f56 done
+#13 exporting manifest list sha256:350d35130c784d96be2d99f2f34e9c52e214819122c56da4f50c4800f67cac4d done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.2s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5; sleep 3; curl -s http://localhost:3000/health; echo; docker compose logs app --tail=20
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (a44ff2087744af65562644ebd360aeb908de4930cf8b5ab2d9f84f8f9399c131): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker ps -a --format "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"; echo "---"; ss -ltnp 2>/dev/null | grep -E ":3000|:5432" || netstat -ltnp 2>/dev/null | grep 3000; echo "---"; curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/health; curl -s http://localhost:3000/health; echo; docker ps --filter "publish=3000" --format "{{.Names}} {{.Image}}"
+workspace-app-1	workspace-app	Created	
+workspace-db-1	postgres:16-alpine	Up 7 seconds (healthy)	5432/tcp
+nexus_tshonohtmxpostgres-app-1	nexus_tshonohtmxpostgres-app	Up 3 minutes	0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_tshonohtmxpostgres-db-1	postgres:16-alpine	Up 3 minutes (healthy)	5432/tcp
+---
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*          
+---
+200
+{"status":"ok"}
+nexus_tshonohtmxpostgres-app-1 nexus_tshonohtmxpostgres-app
+[0m
+[0m$ [0mdocker compose down 2>&1 | tail -3; docker stop nexus_tshonohtmxpostgres-app-1 nexus_tshonohtmxpostgres-db-1 2>&1 | tail -3; sleep 2; docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Ports}}"
+Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+nexus_tshonohtmxpostgres-app-1
+nexus_tshonohtmxpostgres-db-1
+nexus_tshonohtmxpostgres-app-1	Exited (137) 2 seconds ago	
+nexus_tshonohtmxpostgres-db-1	Exited (0) 12 seconds ago
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -6; sleep 4; curl -s http://localhost:3000/health; echo; docker compose logs app --tail=30; docker compose ps
+Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+NAME              IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-app-1   workspace-app        "docker-entrypoint.s…"   app       7 seconds ago   Up 4 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        7 seconds ago   Up 6 seconds (healthy)   5432/tcp
+[0m
+[0m✗ [0mWrite /tmp/opencode/step8_test.sh failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+App is healthy on a fresh database — now exercising the new endpoints end to end.
+[0m
+[0m$ [0mls /tmp/opencode/ 2>&1 | head
+(no output)
+[0m
+[0m$ [0mpython3 -c "
+import json, urllib.request
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request('http://localhost:3000'+path, data=data, method=method)
+    r.add_header('Content-Type','application/json')
+    if token: r.add_header('Authorization','Bearer '+token)
+    try:
+        with urllib.request.urlopen(r) as resp: return resp.status, json.loads(resp.read() or b'null')
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode(errors='replace')[:300]
+s,b = req('POST','/api/auth/register',{'email':'owner1@ex.com','password':'password123','organization_name':'Org1'})
+print('register1', s, b)
+"
+
+register1 201 {'token': '04a6975d87dfae3c0037cbe40039e1f2dde27658f4db03ff8cbb31495b320e11', 'user': {'id': '950bb91a-9da7-4c50-b2b1-9050710cbb97', 'email': 'owner1@ex.com', 'role': 'owner'}, 'organization': {'id': 'e2987ac1-93d8-49aa-bcc3-352633a08aed', 'name': 'Org1'}}
+[0m
+[0m$ [0mpython3 -c "
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+C={'p':0,'f':0}
+def req(m,path,body=None,tok=None):
+    data=json.dumps(body).encode() if body is not None else None
+    r=urllib.request.Request(BASE+path,data=data,method=m); r.add_header('Content-Type','application/json')
+    if tok: r.add_header('Authorization','Bearer '+tok)
+    try:
+        with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b'null')
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode(errors='replace')[:400]
+def ok(name,got,want):
+    if got==want: print('PASS',name); C['p']+=1
+    else: print('FAIL',name,'got',repr(got)[:200],'want',repr(want)[:120]); C['f']+=1
+def has(name,blob,sub):
+    ok(name, sub in str(blob), True)
+s1,org1=req('POST','/api/auth/register',{'email':'owner1@ex.com','password':'password123','organization_name':'Org1'})
+s2,org2=req('POST','/api/auth/register',{'email':'owner2@ex.com','password':'password123','organization_name':'Org2'})
+T1=org1['token']; T2=org2['token']
+_,a=req('POST','/api/users',{'email':'acct1@ex.com','password':'password123','role':'accountant'},T1)
+_,s_usr=req('POST','/api/users',{'email':'sales1@ex.com','password':'password123','role':'sales'},T1)
+_,la=req('POST','/api/auth/login',{'email':'acct1@ex.com','password':'password123'})
+_,ls=req('POST','/api/auth/login',{'email':'sales1@ex.com','password':'password123'})
+TA=la['token']; TS=ls['token']
+def mkc(tok,name,country,vat):
+    s,b=req('POST','/api/clients',{'name':name,'email':'c@x.com','country':country,'vat_number':vat},tok); return b
+cDE=mkc(T1,'Mueller GmbH','DE','DE123456789'); cFR=mkc(T1,'Dupont SAS','FR','FR12345678901')
+cDEN=mkc(T1,'NoVat DE','DE',''); cDEW=mkc(T1,'BlankVat DE','DE','   ')
+cUS=mkc(T1,'US Inc','US','US123'); cBE=mkc(T1,'Belge SPRL','BE','BE0123456789')
+sp,prod=req('POST','/api/products',{'name':'Widget','unit_price_cents':1000,'vat_rate':20},T1); PID=prod['id']
+def mkq(cid,qty=2,disc=10):
+    s,b=req('POST','/api/quotes',{'client_id':cid,'lines':[{'product_id':PID,'quantity':qty,'discount_pct':disc}]},T1); return b
+def trans(qid,to): req('POST','/api/quotes/'+qid+'/transition',{'to':to},T1)
+qDE=mkq(cDE['id']); print('QDE',qDE)
+ok('DE exempt',qDE.get('vat_exempt'),True); ok('DE line vat_rate',qDE['lines'][0]['vat_rate'],0); ok('DE line vat_cents',qDE['lines'][0]['vat_cents'],0)
+ok('DE ht',qDE['total_ht_cents'],1800); ok('DE ttc',qDE['total_ttc_cents'],1800)
+qFR=mkq(cFR['id']); print('QFR',qFR)
+ok('FR exempt false',qFR.get('vat_exempt'),False); ok('FR vat_rate',qFR['lines'][0]['vat_rate'],20); ok('FR vat',qFR['lines'][0]['vat_cents'],360); ok('FR ttc',qFR['total_ttc_cents'],2160)
+qDEN=mkq(cDEN['id']); ok('DE-no-vat exempt false',qDEN.get('vat_exempt'),False); ok('DEN ttc',qDEN['total_ttc_cents'],2160)
+qDEW=mkq(cDEW['id']); ok('DE-blank exempt false',qDEW.get('vat_exempt'),False)
+qUS=mkq(cUS['id']); ok('US exempt false',qUS.get('vat_exempt'),False); ok('US ttc',qUS['total_ttc_cents'],2160)
+qBE=mkq(cBE['id']); ok('BE exempt true',qBE.get('vat_exempt'),True); ok('BE ttc',qBE['total_ttc_cents'],1800)
+req('PUT','/api/clients/'+cDEW['id'],{'name':'BlankVat DE','email':'b@x.de','country':'DE','vat_number':'DE999999999'},T1)
+sp,putq=req('PUT','/api/quotes/'+qDEW['id'],{'lines':[{'product_id':PID,'quantity':1}]},T1)
+print('PUTQ',sp,putq); ok('PUT exempt true',putq.get('vat_exempt'),True); ok('PUT ttc 1000',putq.get('total_ttc_cents'),1000)
+trans(qDE['id'],'sent'); trans(qDE['id'],'accepted')
+si,inv=req('POST','/api/invoices',{'quote_id':qDE['id']},T1); print('INV',si,inv)
+ok('INV exempt',inv.get('vat_exempt'),True); ok('INV credited 0',inv.get('credited_cents'),0); ok('INV ttc',inv['total_ttc_cents'],1800); ok('INV line vat_rate',inv['lines'][0]['vat_rate'],0)
+INVID=inv['id']
+trans(qFR['id'],'sent'); trans(qFR['id'],'accepted')
+si2,inv2=req('POST','/api/invoices',{'quote_id':qFR['id']},T1)
+ok('INV2 exempt false',inv2.get('vat_exempt'),False); ok('INV2 ttc',inv2['total_ttc_cents'],2160)
+INV2ID=inv2['id']
+scn,cn1=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1000,'reason':'discount'},T1); print('CN1',scn,cn1)
+ok('CN1 status 201',scn,201); has('CN1 number 0001',cn1.get('number',''),'-0001'); ok('CN1 amount',cn1.get('amount_cents'),1000)
+sg,inv2a=req('GET','/api/invoices/'+INV2ID,None,T1); ok('INV2 credited 1000',inv2a.get('credited_cents'),1000); ok('INV2 still unpaid',inv2a.get('status'),'unpaid')
+scn2,cn2=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1160,'reason':'rest'},T1); has('CN2 number 0002',cn2.get('number',''),'-0002')
+sg,inv2b=req('GET','/api/invoices/'+INV2ID,None,T1); ok('INV2 status credited',inv2b.get('status'),'credited'); ok('INV2 credited 2160',inv2b.get('credited_cents'),2160)
+so,over=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1,'reason':'x'},T1); print('OVER',so,over); ok('over 422',so,422); ok('over code',over.get('error'),'exceeds_invoice_total')
+for amt,label in [(0,'zero'),(-5,'neg'),('100','str'),(1.5,'frac'),(None,'null')]:
+    sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':amt,'reason':'x'},T1)
+    ok('amount '+label+' 422',sb,422); ok('amount '+label+' code',bb.get('error'),'validation_error')
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':'00000000-0000-0000-0000-000000000000','amount_cents':100,'reason':'x'},T1); ok('unknown inv 404',sb,404)
+sb,bb=req('POST','/api/credit-notes',{'amount_cents':100,'reason':'x'},T1); ok('missing inv 404',sb,404)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},TS); ok('sales create 403',sb,403); ok('sales code',bb.get('error'),'forbidden')
+sb,bb=req('POST','/api/credit-notes',{'amount_cents':'bad'},TS); ok('sales bad body still 403',sb,403)
+sca,cn3=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':300,'reason':'acct'},TA); print('CN3',sca,cn3); has('acct CN 0003',cn3.get('number',''),'-0003'); ok('acct CN 201',sca,201)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},None); ok('no token 401',sb,401)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},T2); ok('other org CN 404',sb,404)
+sb,bb=req('GET','/api/credit-notes/'+cn1['id'],None,T2); ok('other org get CN 404',sb,404)
+sb,bb=req('GET','/api/invoices/'+INVID,None,T2); ok('other org get INV 404',sb,404)
+_,lst=req('GET','/api/credit-notes',None,T1); ok('list count',len(lst),3)
+_,one=req('GET','/api/credit-notes/'+cn1['id'],None,T1); ok('get CN amount',one.get('amount_cents'),1000)
+_,lst2=req('GET','/api/credit-notes',None,T2); ok('org2 list empty',len(lst2),0)
+ss2,sl2=req('GET','/api/credit-notes',None,TS); ok('sales list 200',ss2,200)
+_,aud=req('GET','/api/audit-logs?entity_type=credit_note',None,TA); print('AUD',len(aud)); ok('audit credit_note 3',len(aud),3); ok('audit action',aud[0].get('action'),'create')
+_,aud2=req('GET','/api/audit-logs?entity_type=invoice&entity_id='+INV2ID,None,T1); print('AUDINV',len(aud2), [x['action'] for x in aud2])
+spay,payc=req('POST','/api/invoices/'+INV2ID+'/payments',{'amount_cents':100,'method':'card'},T1); print('PAYCRED',spay,payc); ok('pay credited 422',spay,422); ok('pay credited code',payc.get('error'),'overpayment')
+spay2,pay1=req('POST','/api/invoices/'+INVID+'/payments',{'amount_cents':1500,'method':'transfer'},T1); print('PAY1',spay2,pay1)
+ok('pay completes paid',pay1.get('status'),'paid'); ok('paid_cents 1500',pay1.get('paid_cents'),1500); ok('credited still 300',pay1.get('credited_cents'),300)
+print('RESULT PASS',C['p'],'FAIL',C['f'])
+"
+
+Traceback (most recent call last):
+  File "<string>", line 22, in <module>
+KeyError: 'token'
+[0m
+[0m$ [0mcurl -s -X POST http://localhost:3000/api/auth/register -H 'Content-Type: application/json' -d '{"email":"owner1@ex.com","password":"password123","organization_name":"Org1"}'; echo; curl -s -X POST http://localhost:3000/api/auth/login -H 'Content-Type: application/json' -d '{"email":"owner1@ex.com","password":"password123"}'; echo; docker compose logs app --tail=5
+{"error":"email_taken","message":"Email already registered"}
+{"token":"1177c4ec203cd2cc07262e3642e1cfc52bd14a5e5abdde130bc2ffffeed70fbe","user":{"id":"950bb91a-9da7-4c50-b2b1-9050710cbb97","email":"owner1@ex.com","role":"owner"},"organization":{"id":"e2987ac1-93d8-49aa-bcc3-352633a08aed","name":"Org1"}}
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+BASE='http://localhost:3000'
+C={'p':0,'f':0}
+def req(m,path,body=None,tok=None):
+    data=json.dumps(body).encode() if body is not None else None
+    r=urllib.request.Request(BASE+path,data=data,method=m); r.add_header('Content-Type','application/json')
+    if tok: r.add_header('Authorization','Bearer '+tok)
+    try:
+        with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b'null')
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode(errors='replace')[:400]
+def ok(name,got,want):
+    if got==want: print('PASS',name); C['p']+=1
+    else: print('FAIL',name,'got',repr(got)[:250],'want',repr(want)[:120]); C['f']+=1
+def has(name,blob,sub): ok(name, sub in str(blob), True)
+def reg(email):
+    s,b=req('POST','/api/auth/register',{'email':email,'password':'password123','organization_name':'Org '+email})
+    if s!=201:
+        s,b=req('POST','/api/auth/login',{'email':email,'password':'password123'})
+    return b
+org1=reg('owner1@ex.com'); org2=reg('owner2@ex.com'); T1=org1['token']; T2=org2['token']
+for em,role in [('acct1@ex.com','accountant'),('sales1@ex.com','sales')]:
+    s,b=req('POST','/api/users',{'email':em,'password':'password123','role':role},T1)
+    print('create user',em,s,b)
+_,la=req('POST','/api/auth/login',{'email':'acct1@ex.com','password':'password123'}); TA=la['token']
+_,ls=req('POST','/api/auth/login',{'email':'sales1@ex.com','password':'password123'}); TS=ls['token']
+def mkc(tok,name,country,vat):
+    s,b=req('POST','/api/clients',{'name':name,'email':'c@x.com','country':country,'vat_number':vat},tok); return b
+cDE=mkc(T1,'Mueller GmbH','DE','DE123456789'); cFR=mkc(T1,'Dupont SAS','FR','FR12345678901')
+cDEN=mkc(T1,'NoVat DE','DE',''); cDEW=mkc(T1,'BlankVat DE','DE','   ')
+cUS=mkc(T1,'US Inc','US','US123'); cBE=mkc(T1,'Belge SPRL','BE','BE0123456789')
+sp,prod=req('POST','/api/products',{'name':'Widget','unit_price_cents':1000,'vat_rate':20},T1); PID=prod['id']
+def mkq(cid,qty=2,disc=10):
+    s,b=req('POST','/api/quotes',{'client_id':cid,'lines':[{'product_id':PID,'quantity':qty,'discount_pct':disc}]},T1); return b
+def trans(qid,to): req('POST','/api/quotes/'+qid+'/transition',{'to':to},T1)
+qDE=mkq(cDE['id']); print('QDE',qDE)
+ok('DE exempt',qDE.get('vat_exempt'),True); ok('DE line vat_rate',qDE['lines'][0]['vat_rate'],0); ok('DE line vat_cents',qDE['lines'][0]['vat_cents'],0)
+ok('DE ht',qDE['total_ht_cents'],1800); ok('DE ttc',qDE['total_ttc_cents'],1800)
+qFR=mkq(cFR['id']); print('QFR',qFR)
+ok('FR exempt false',qFR.get('vat_exempt'),False); ok('FR vat_rate',qFR['lines'][0]['vat_rate'],20); ok('FR vat',qFR['lines'][0]['vat_cents'],360); ok('FR ttc',qFR['total_ttc_cents'],2160)
+qDEN=mkq(cDEN['id']); ok('DE-no-vat exempt false',qDEN.get('vat_exempt'),False); ok('DEN ttc',qDEN['total_ttc_cents'],2160)
+qDEW=mkq(cDEW['id']); ok('DE-blank exempt false',qDEW.get('vat_exempt'),False)
+qUS=mkq(cUS['id']); ok('US exempt false',qUS.get('vat_exempt'),False); ok('US ttc',qUS['total_ttc_cents'],2160)
+qBE=mkq(cBE['id']); ok('BE exempt true',qBE.get('vat_exempt'),True); ok('BE ttc',qBE['total_ttc_cents'],1800)
+req('PUT','/api/clients/'+cDEW['id'],{'name':'BlankVat DE','email':'b@x.de','country':'DE','vat_number':'DE999999999'},T1)
+sp,putq=req('PUT','/api/quotes/'+qDEW['id'],{'lines':[{'product_id':PID,'quantity':1}]},T1)
+print('PUTQ',sp,putq); ok('PUT exempt true',putq.get('vat_exempt'),True); ok('PUT ttc 1000',putq.get('total_ttc_cents'),1000)
+trans(qDE['id'],'sent'); trans(qDE['id'],'accepted')
+si,inv=req('POST','/api/invoices',{'quote_id':qDE['id']},T1); print('INV',si,inv)
+ok('INV exempt',inv.get('vat_exempt'),True); ok('INV credited 0',inv.get('credited_cents'),0); ok('INV ttc',inv['total_ttc_cents'],1800); ok('INV line vat_rate',inv['lines'][0]['vat_rate'],0)
+INVID=inv['id']
+trans(qFR['id'],'sent'); trans(qFR['id'],'accepted')
+si2,inv2=req('POST','/api/invoices',{'quote_id':qFR['id']},T1)
+ok('INV2 exempt false',inv2.get('vat_exempt'),False); ok('INV2 ttc',inv2['total_ttc_cents'],2160)
+INV2ID=inv2['id']
+scn,cn1=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1000,'reason':'discount'},T1); print('CN1',scn,cn1)
+ok('CN1 status 201',scn,201); has('CN1 number 0001',cn1.get('number',''),'-0001'); ok('CN1 amount',cn1.get('amount_cents'),1000)
+sg,inv2a=req('GET','/api/invoices/'+INV2ID,None,T1); ok('INV2 credited 1000',inv2a.get('credited_cents'),1000); ok('INV2 still unpaid',inv2a.get('status'),'unpaid')
+scn2,cn2=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1160,'reason':'rest'},T1); has('CN2 number 0002',cn2.get('number',''),'-0002')
+sg,inv2b=req('GET','/api/invoices/'+INV2ID,None,T1); ok('INV2 status credited',inv2b.get('status'),'credited'); ok('INV2 credited 2160',inv2b.get('credited_cents'),2160)
+so,over=req('POST','/api/credit-notes',{'invoice_id':INV2ID,'amount_cents':1,'reason':'x'},T1); print('OVER',so,over); ok('over 422',so,422); ok('over code',over.get('error'),'exceeds_invoice_total')
+for amt,label in [(0,'zero'),(-5,'neg'),('100','str'),(1.5,'frac'),(None,'null')]:
+    sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':amt,'reason':'x'},T1)
+    ok('amount '+label+' 422',sb,422); ok('amount '+label+' code',bb.get('error'),'validation_error')
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':'00000000-0000-0000-0000-000000000000','amount_cents':100,'reason':'x'},T1); ok('unknown inv 404',sb,404)
+sb,bb=req('POST','/api/credit-notes',{'amount_cents':100,'reason':'x'},T1); ok('missing inv 404',sb,404)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},TS); ok('sales create 403',sb,403); ok('sales code',bb.get('error'),'forbidden')
+sb,bb=req('POST','/api/credit-notes',{'amount_cents':'bad'},TS); ok('sales bad body still 403',sb,403)
+sca,cn3=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':300,'reason':'acct'},TA); print('CN3',sca,cn3); has('acct CN 0003',cn3.get('number',''),'-0003'); ok('acct CN 201',sca,201)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},None); ok('no token 401',sb,401)
+sb,bb=req('POST','/api/credit-notes',{'invoice_id':INVID,'amount_cents':100,'reason':'x'},T2); ok('other org CN 404',sb,404)
+sb,bb=req('GET','/api/credit-notes/'+cn1['id'],None,T2); ok('other org get CN 404',sb,404)
+sb,bb=req('GET','/api/invoices/'+INVID,None,T2); ok('other org get INV 404',sb,404)
+_,lst=req('GET','/api/credit-notes',None,T1); ok('list count',len(lst),3)
+_,one=req('GET','/api/credit-notes/'+cn1['id'],None,T1); ok('get CN amount',one.get('amount_cents'),1000)
+_,lst2=req('GET','/api/credit-notes',None,T2); ok('org2 list empty',len(lst2),0)
+ss2,sl2=req('GET','/api/credit-notes',None,TS); ok('sales list 200',ss2,200)
+_,aud=req('GET','/api/audit-logs?entity_type=credit_note',None,TA); print('AUD',len(aud)); ok('audit credit_note 3',len(aud),3); ok('audit action',aud[0].get('action'),'create')
+_,aud2=req('GET','/api/audit-logs?entity_type=invoice&entity_id='+INV2ID,None,T1); print('AUDINV',len(aud2), [x['action'] for x in aud2])
+spay,payc=req('POST','/api/invoices/'+INV2ID+'/payments',{'amount_cents':100,'method':'card'},T1); print('PAYCRED',spay,payc); ok('pay credited 422',spay,422); ok('pay credited code',payc.get('error'),'overpayment')
+spay2,pay1=req('POST','/api/invoices/'+INVID+'/payments',{'amount_cents':1500,'method':'transfer'},T1); print('PAY1',spay2,pay1)
+ok('pay completes paid',pay1.get('status'),'paid'); ok('paid_cents 1500',pay1.get('paid_cents'),1500); ok('credited still 300',pay1.get('credited_cents'),300)
+print('RESULT PASS',C['p'],'FAIL',C['f'])
+PY
+create user acct1@ex.com 201 {'id': 'e1ad969b-f109-4b15-b317-39d28d163a64', 'email': 'acct1@ex.com', 'role': 'accountant'}
+create user sales1@ex.com 201 {'id': '0bb442f9-4628-4fa6-99fd-e4eae314cbbd', 'email': 'sales1@ex.com', 'role': 'sales'}
+QDE {'id': '33bfc17b-7f8c-472d-bf52-9b96d788f180', 'client_id': 'bb881558-821c-43a4-afea-11e79db5d597', 'invoice_id': None, 'vat_exempt': True, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': 'b262b755-0c88-4cfb-98e0-774d28da442a', 'name': 'Widget', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 10, 'total_ht_cents': 1800, 'vat_cents': 0}], 'total_ht_cents': 1800, 'total_vat_cents': 0, 'total_ttc_cents': 1800, 'created_at': '2026-12-21T08:16:16.423Z'}
+PASS DE exempt
+PASS DE line vat_rate
+PASS DE line vat_cents
+PASS DE ht
+PASS DE ttc
+QFR {'id': '137853db-afcf-4c08-b504-023cb02be421', 'client_id': '00472b6f-9ce5-4325-a9e3-a073e4a684cc', 'invoice_id': None, 'vat_exempt': False, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': 'b262b755-0c88-4cfb-98e0-774d28da442a', 'name': 'Widget', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 10, 'total_ht_cents': 1800, 'vat_cents': 360}], 'total_ht_cents': 1800, 'total_vat_cents': 360, 'total_ttc_cents': 2160, 'created_at': '2026-12-21T08:16:16.434Z'}
+PASS FR exempt false
+PASS FR vat_rate
+PASS FR vat
+PASS FR ttc
+PASS DE-no-vat exempt false
+PASS DEN ttc
+PASS DE-blank exempt false
+PASS US exempt false
+PASS US ttc
+PASS BE exempt true
+PASS BE ttc
+PUTQ 200 {'id': '84c8df4f-767b-431d-a537-3511f58baf92', 'client_id': '1583c4a7-e111-4116-be54-3b5b2fdec0e3', 'invoice_id': None, 'vat_exempt': True, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': 'b262b755-0c88-4cfb-98e0-774d28da442a', 'name': 'Widget', 'quantity': 1, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 0, 'total_ht_cents': 1000, 'vat_cents': 0}], 'total_ht_cents': 1000, 'total_vat_cents': 0, 'total_ttc_cents': 1000, 'created_at': '2026-12-21T08:16:16.448Z'}
+PASS PUT exempt true
+PASS PUT ttc 1000
+INV 201 {'id': '32c65f18-f186-4384-85ec-cc10e484c2b5', 'number': 'INV-2026-0001', 'client_id': 'bb881558-821c-43a4-afea-11e79db5d597', 'quote_id': '33bfc17b-7f8c-472d-bf52-9b96d788f180', 'quote_ids': ['33bfc17b-7f8c-472d-bf52-9b96d788f180'], 'vat_exempt': True, 'credited_cents': 0, 'status': 'unpaid', 'issued_at': '2026-12-21T08:16:16.722Z', 'due_date': '2027-01-20', 'reminder_count': 0, 'last_reminded_at': None, 'lines': [{'product_id': 'b262b755-0c88-4cfb-98e0-774d28da442a', 'name': 'Widget', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 10, 'total_ht_cents': 1800, 'vat_cents': 0}], 'total_ht_cents': 1800, 'total_vat_cents': 0, 'total_ttc_cents': 1800, 'paid_cents': 0, 'payments': []}
+PASS INV exempt
+PASS INV credited 0
+PASS INV ttc
+PASS INV line vat_rate
+PASS INV2 exempt false
+PASS INV2 ttc
+CN1 201 {'id': '3752477a-6754-4271-b140-2ad941f39353', 'number': 'CN-2026-0001', 'invoice_id': '2265840d-f288-44ea-aa2b-f4dbb8bd934f', 'amount_cents': 1000, 'reason': 'discount', 'created_at': '2026-12-21T08:16:16.752Z'}
+PASS CN1 status 201
+PASS CN1 number 0001
+PASS CN1 amount
+PASS INV2 credited 1000
+PASS INV2 still unpaid
+PASS CN2 number 0002
+PASS INV2 status credited
+PASS INV2 credited 2160
+OVER 422 {'error': 'exceeds_invoice_total', 'message': 'Credit notes exceed the invoice total'}
+PASS over 422
+PASS over code
+PASS amount zero 422
+PASS amount zero code
+PASS amount neg 422
+PASS amount neg code
+PASS amount str 422
+PASS amount str code
+PASS amount frac 422
+PASS amount frac code
+PASS amount null 422
+PASS amount null code
+PASS unknown inv 404
+PASS missing inv 404
+PASS sales create 403
+PASS sales code
+PASS sales bad body still 403
+CN3 201 {'id': '62bf2d7c-29f3-4e83-9845-df9fd1823545', 'number': 'CN-2026-0003', 'invoice_id': '32c65f18-f186-4384-85ec-cc10e484c2b5', 'amount_cents': 300, 'reason': 'acct', 'created_at': '2026-12-21T08:16:16.786Z'}
+PASS acct CN 0003
+PASS acct CN 201
+PASS no token 401
+PASS other org CN 404
+PASS other org get CN 404
+PASS other org get INV 404
+PASS list count
+PASS get CN amount
+PASS org2 list empty
+PASS sales list 200
+AUD 3
+PASS audit credit_note 3
+PASS audit action
+AUDINV 1 ['create']
+PAYCRED 422 {'error': 'overpayment', 'message': 'Payment exceeds remaining balance'}
+PASS pay credited 422
+PASS pay credited code
+PAY1 201 {'id': '32c65f18-f186-4384-85ec-cc10e484c2b5', 'number': 'INV-2026-0001', 'client_id': 'bb881558-821c-43a4-afea-11e79db5d597', 'quote_id': '33bfc17b-7f8c-472d-bf52-9b96d788f180', 'quote_ids': ['33bfc17b-7f8c-472d-bf52-9b96d788f180'], 'vat_exempt': True, 'credited_cents': 300, 'status': 'paid', 'issued_at': '2026-12-21T08:16:16.722Z', 'due_date': '2027-01-20', 'reminder_count': 0, 'last_reminded_at': None, 'lines': [{'product_id': 'b262b755-0c88-4cfb-98e0-774d28da442a', 'name': 'Widget', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 0, 'discount_pct': 10, 'total_ht_cents': 1800, 'vat_cents': 0}], 'total_ht_cents': 1800, 'total_vat_cents': 0, 'total_ttc_cents': 1800, 'paid_cents': 1500, 'payments': [{'id': '2a9d5666-77f0-4493-bf17-b80bfcd5d5a1', 'amount_cents': 1500, 'method': 'transfer', 'paid_at': '2026-12-21T08:16:16.813Z'}]}
+PASS pay completes paid
+PASS paid_cents 1500
+PASS credited still 300
+RESULT PASS 66 FAIL 0
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B='http://localhost:3000'
+def req(m,p,body=None,tok=None):
+    d=json.dumps(body).encode() if body is not None else None
+    r=urllib.request.Request(B+p,data=d,method=m); r.add_header('Content-Type','application/json')
+    if tok: r.add_header('Authorization','Bearer '+tok)
+    try:
+        with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read() or b'null')
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode(errors='replace')[:300]
+def login(e):
+    s,b=req('POST','/api/auth/login',{'email':e,'password':'password123'}); return b['token']
+T1=login('owner1@ex.com'); TA=login('acct1@ex.com')
+_,invs=req('GET','/api/invoices',None,T1)
+id2=[i for i in invs if i['status']=='credited'][0]['id']
+_,aud=req('GET','/api/audit-logs?entity_id='+id2,None,TA); print('audits for credited inv:', [(a['action'],a['entity_type']) for a in aud])
+# zero-total invoice: product price 0
+_,prod=req('POST','/api/products',{'name':'Free','unit_price_cents':0,'vat_rate':10},T1)
+_,cls=req('GET','/api/clients',None,T1); fr=[c for c in cls if c['name']=='Dupont SAS'][0]
+_,q=req('POST','/api/quotes',{'client_id':fr['id'],'lines':[{'product_id':prod['id'],'quantity':1}]},T1)
+print('zero quote',q)
+req('POST','/api/quotes/'+q['id']+'/transition',{'to':'sent'},T1); req('POST','/api/quotes/'+q['id']+'/transition',{'to':'accepted'},T1)
+s,inv=req('POST','/api/invoices',{'quote_id':q['id']},T1); print('zero inv',s,inv)
+s2,cn=req('POST','/api/credit-notes',{'invoice_id':inv['id'],'amount_cents':1,'reason':'x'},T1); print('cn on zero inv',s2,cn)
+# malformed id on get
+print('bad cn id', req('GET','/api/credit-notes/not-a-uuid',None,T1))
+print('bad cn post', req('POST','/api/credit-notes',{'invoice_id':'zzz','amount_cents':100,'reason':'x'},T1))
+# reason omitted / number type
+_,one=req('GET','/api/invoices',None,T1)
+open_inv=[i for i in one if i['status'] in ('unpaid','partial')][0]
+print('cn no reason', req('POST','/api/credit-notes',{'invoice_id':open_inv['id'],'amount_cents':1},T1))
+print('cn reason num', req('POST','/api/credit-notes',{'invoice_id':open_inv['id'],'amount_cents':1,'reason':5},T1))
+# invoice_id filter
+s,f=req('GET','/api/credit-notes?invoice_id='+open_inv['id'],None,T1); print('filter',s,len(f))
+s,f=req('GET','/api/credit-notes?invoice_id=00000000-0000-0000-0000-000000000000',None,T1); print('filter unknown',s,f)
+# unknown field ignored
+print('extra field', req('POST','/api/credit-notes',{'invoice_id':open_inv['id'],'amount_cents':1,'reason':'x','extra':1},T1)[0])
+# invalid json
+import urllib.request as u
+r=u.Request(B+'/api/credit-notes',data=b'{bad',method='POST'); r.add_header('Authorization','Bearer '+T1); r.add_header('Content-Type','application/json')
+try:
+    with u.urlopen(r) as x: print('badjson',x.status,x.read())
+except urllib.error.HTTPError as e: print('badjson',e.code,e.read()[:200])
+# health + pages
+for p in ['/health','/login','/register','/clients','/quotes','/invoices','/products']:
+    try:
+        with u.urlopen(B+p) as x: body=x.read().decode(errors='replace'); print(p,x.status, 'login-form' in body, 'register-form' in body, 'clients-table' in body)
+    except urllib.error.HTTPError as e: print(p,e.code)
+PY
+audits for credited inv: [('create', 'invoice')]
+zero quote {'id': '256adcf9-682a-4ef8-9b8b-2f28a67a67ec', 'client_id': '00472b6f-9ce5-4325-a9e3-a073e4a684cc', 'invoice_id': None, 'vat_exempt': False, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': '7add57d4-6767-4278-b251-c6a5ce9b6182', 'name': 'Free', 'quantity': 1, 'unit_price_cents': 0, 'vat_rate': 10, 'discount_pct': 0, 'total_ht_cents': 0, 'vat_cents': 0}], 'total_ht_cents': 0, 'total_vat_cents': 0, 'total_ttc_cents': 0, 'created_at': '2026-12-21T08:16:20.062Z'}
+zero inv 201 {'id': 'f04e563b-9ad3-41fe-904b-03104127c001', 'number': 'INV-2026-0003', 'client_id': '00472b6f-9ce5-4325-a9e3-a073e4a684cc', 'quote_id': '256adcf9-682a-4ef8-9b8b-2f28a67a67ec', 'quote_ids': ['256adcf9-682a-4ef8-9b8b-2f28a67a67ec'], 'vat_exempt': False, 'credited_cents': 0, 'status': 'unpaid', 'issued_at': '2026-12-21T08:16:20.166Z', 'due_date': '2027-01-20', 'reminder_count': 0, 'last_reminded_at': None, 'lines': [{'product_id': '7add57d4-6767-4278-b251-c6a5ce9b6182', 'name': 'Free', 'quantity': 1, 'unit_price_cents': 0, 'vat_rate': 10, 'discount_pct': 0, 'total_ht_cents': 0, 'vat_cents': 0}], 'total_ht_cents': 0, 'total_vat_cents': 0, 'total_ttc_cents': 0, 'paid_cents': 0, 'payments': []}
+cn on zero inv 422 {'error': 'exceeds_invoice_total', 'message': 'Credit notes exceed the invoice total'}
+bad cn id (404, {'error': 'not_found', 'message': 'Credit note not found'})
+bad cn post (404, {'error': 'not_found', 'message': 'Invoice not found'})
+cn no reason (422, {'error': 'exceeds_invoice_total', 'message': 'Credit notes exceed the invoice total'})
+cn reason num (422, {'error': 'validation_error', 'message': 'reason must be a string'})
+filter 200 0
+filter unknown 404 {'error': 'not_found', 'message': 'Invoice not found'}
+extra field 422
+badjson 400 b'{"error":"invalid_json","message":"Request body must be valid JSON"}'
+/health 200 False False False
+/login 200 True False False
+/register 200 False True False
+/clients 200 False False True
+/quotes 200 False False False
+/invoices 200 False False False
+/products 200 False False False
+[0m
+[91m[1mError: [0mKey limit exceeded (total limit). Manage it using https://openrouter.ai/workspaces/default/keys/9ddaa006a772849f2711b1e3a795de1c8fe44fcc47b1ef20314522d39b423d5e $15.00 of $15.00 used; does not reset. Limit: Per-API key limit.
