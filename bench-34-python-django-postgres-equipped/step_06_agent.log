@@ -1,0 +1,1796 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Implementing step 6 — RBAC and audit trail. Reading the spec and existing code first.
+[0m→ [0mRead .
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m→ [0mRead specs/steps
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m→ [0mRead requirements.txt
+[0m✱ [0mGlob "core/**/*.py"[90m 11 matches[0m
+[0m→ [0mRead app/settings.py
+[0m→ [0mRead app/urls.py
+[0m→ [0mRead core/models.py
+[0m→ [0mRead core/views.py
+[0m→ [0mRead core/handlers.py
+[0m→ [0mRead core/views.py[90m [offset=1386][0m
+[0m→ [0mRead templates
+[0m→ [0mRead core/migrations/0005_stock.py
+[0m→ [0mRead core/migrations/0001_initial.py
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead Dockerfile
+[0m→ [0mRead templates/clients.html
+[0m→ [0mRead templates/products.html
+Existing roles field is present but unenforced, and there's no audit log yet. Planning the RBAC matrix and audit capture for every write path.
+[0m→ [0mRead verify.sh
+[0m→ [0mRead core/migrations/0004_invoicequote_m2m.py
+[0m→ [0mRead docker-compose.override.yml
+[0m→ [0mRead ruff.toml
+[0m
+[0m# [0mTodos
+[•] Add AuditLog model + migration 0006 (existing users stay owner)
+[ ] Enforce RBAC matrix in all views (403 before body/entity validation)
+[ ] Add POST/GET /api/users and GET /api/audit-logs (+405), /audit-logs page
+[ ] Audit every create/update/delete/transition/payment/user-create in views
+[ ] Run ./verify.sh, build, curl-test matrix + audit behavior
+[0m
+Design is clear. Adding the `AuditLog` model and migration 0006 (existing users are already `owner` by default; the migration enforces that explicitly).
+[0m← [0mEdit core/models.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/models.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+@@ -284,8 +284,32 @@
+     class Meta:
+         ordering = ["paid_at", "created_at", "id"]
+ 
+ 
++class AuditLog(models.Model):
++    """Append-only audit trail: one entry per audited action (step 6)."""
++
++    # Monotonic insertion sequence: primary key guarantees creation order
++    # even when several entries share the same created_at second.
++    id = models.BigAutoField(primary_key=True)
++    ref_id = models.UUIDField(default=uuid.uuid4, editable=False)
++    organization = models.ForeignKey(
++        Organization,
++        on_delete=models.CASCADE,
++        related_name="audit_logs",
++    )
++    actor_user_id = models.UUIDField(db_index=True)
++    action = models.CharField(max_length=16)
++    entity_type = models.CharField(max_length=16)
++    entity_id = models.CharField(max_length=64, db_index=True)
++    before = models.JSONField(null=True, blank=True)
++    after = models.JSONField(null=True, blank=True)
++    created_at = models.DateTimeField(auto_now_add=True)
++
++    class Meta:
++        ordering = ["id"]
++
++
+ class QuoteLine(models.Model):
+     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+     quote = models.ForeignKey(
+         Quote,
+
+[0m
+[0m← [0mWrite core/migrations/0006_rbac_audit.py
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add AuditLog model + migration 0006 (existing users stay owner)
+[•] Enforce RBAC matrix in all views (403 before body/entity validation)
+[ ] Add POST/GET /api/users and GET /api/audit-logs (+405), /audit-logs page
+[ ] Audit every create/update/delete/transition/payment/user-create in views
+[ ] Run ./verify.sh, build, curl-test matrix + audit behavior
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -14,8 +14,9 @@
+ from django.views.decorators.csrf import csrf_exempt
+ 
+ from core.models import (
+     ApiToken,
++    AuditLog,
+     Client,
+     Invoice,
+     InvoiceLine,
+     InvoiceNumberCounter,
+
+[0m
+Now editing `core/views.py`: imports, role helpers, and the audit recorder.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -93,8 +93,33 @@
+         return None, None, None, error_response(401, "unauthorized", "Missing or invalid token.")
+     return user, organization, token_obj, None
+ 
+ 
++VALID_ROLES = ("owner", "accountant", "sales")
++
++
++def _forbidden():
++    return error_response(403, "forbidden", "This action is not allowed for your role.")
++
++
++def _role_allows(user, *roles):
++    return getattr(user, "role", "owner") in roles
++
++
++def _record_audit(organization, actor, action, entity_type, entity_id, before, after):
++    """Append one audit entry; called inside the action's transaction so a
++    rejected/rolled-back action never leaves an entry behind."""
++    AuditLog.objects.create(
++        organization=organization,
++        actor_user_id=actor.id,
++        action=action,
++        entity_type=entity_type,
++        entity_id=str(entity_id),
++        before=before,
++        after=after,
++    )
++
++
+ def user_payload(user):
+     return {"id": str(user.id), "email": user.email, "role": user.role}
+ 
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -294,9 +294,14 @@
+         return err_body
+     cleaned, err_val = _validate_client_fields(data)
+     if err_val:
+         return err_val
+-    client = Client.objects.create(organization=organization, **cleaned)
++    # All three roles may manage clients (matrix), so no role gate here.
++    with transaction.atomic():
++        client = Client.objects.create(organization=organization, **cleaned)
++        _record_audit(
++            organization, user, "create", "client", client.id, None, client_payload(client)
++        )
+     return JsonResponse(client_payload(client), status=201)
+ 
+ return error_response(404, "not_found", "Not found.")
+ 
+
+[0m
+Clients: all roles may CRUD (matrix says yes/yes/yes), so only the audit entries go in — create/update/delete, each inside a transaction.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -329,17 +329,25 @@
+         return err_body
+     cleaned, err_val = _validate_client_fields(data)
+     if err_val:
+         return err_val
+-    client.name = cleaned["name"]
+-    client.email = cleaned["email"]
+-    client.country = cleaned["country"]
+-    client.vat_number = cleaned["vat_number"]
+-    client.save()
++    with transaction.atomic():
++        before = client_payload(client)
++        client.name = cleaned["name"]
++        client.email = cleaned["email"]
++        client.country = cleaned["country"]
++        client.vat_number = cleaned["vat_number"]
++        client.save()
++        _record_audit(
++            organization, user, "update", "client", client.id, before, client_payload(client)
++        )
+     return JsonResponse(client_payload(client))
+ 
+ if request.method == "DELETE":
+-    client.delete()
++    with transaction.atomic():
++        before = client_payload(client)
++        client.delete()
++        _record_audit(organization, user, "delete", "client", client.id, before, None)
+     return HttpResponse(status=204)
+ 
+ return error_response(404, "not_found", "Not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -632,16 +632,23 @@
+     )
+     return JsonResponse([product_payload(p) for p in products], safe=False)
+ 
+ if request.method == "POST":
++    if not _role_allows(user, "owner", "accountant"):
++        return _forbidden()
+     data, err_body = parse_json_body(request)
+     if err_body:
+         return err_body
+     cleaned, err_val = _validate_product_fields(data)
+     if err_val:
+         return err_val
+     try:
+-        product = Product.objects.create(organization=organization, **cleaned)
++        with transaction.atomic():
++            product = Product.objects.create(organization=organization, **cleaned)
++            _record_audit(
++                organization, user, "create", "product", product.id, None,
++                product_payload(product),
++            )
+     except IntegrityError:
+         return error_response(422, "validation_error", "Invalid product.")
+     return JsonResponse(product_payload(product), status=201)
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -660,8 +660,13 @@
+ user, organization, _token, err = require_auth(request)
+ if err:
+     return err
+ 
++# Writes are forbidden for sales: check the role before looking up the
++# entity (or parsing any body).
++if request.method in ("PUT", "DELETE") and not _role_allows(user, "owner", "accountant"):
++    return _forbidden()
++
+ product = _get_product_or_none(product_id, organization)
+ if product is None:
+     return error_response(404, "not_found", "Product not found.")
+ 
+
+[0m
+Products: sales is read-only, so POST/PUT/DELETE get a role gate **before** body parsing and entity lookup.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -679,29 +679,38 @@
+         return err_body
+     cleaned, err_val = _validate_product_fields(data)
+     if err_val:
+         return err_val
+-    product.name = cleaned["name"]
+-    product.unit_price_cents = cleaned["unit_price_cents"]
+-    product.vat_rate = cleaned["vat_rate"]
+-    product.sku = cleaned["sku"]
+-    product.track_stock = cleaned["track_stock"]
+-    product.allow_backorder = cleaned["allow_backorder"]
+-    product.save(
+-        update_fields=[
+-            "name",
+-            "unit_price_cents",
+-            "vat_rate",
+-            "sku",
+-            "track_stock",
+-            "allow_backorder",
+-            "updated_at",
+-        ]
+-    )
++    with transaction.atomic():
++        before = product_payload(product)
++        product.name = cleaned["name"]
++        product.unit_price_cents = cleaned["unit_price_cents"]
++        product.vat_rate = cleaned["vat_rate"]
++        product.sku = cleaned["sku"]
++        product.track_stock = cleaned["track_stock"]
++        product.allow_backorder = cleaned["allow_backorder"]
++        product.save(
++            update_fields=[
++                "name",
++                "unit_price_cents",
++                "vat_rate",
++                "sku",
++                "track_stock",
++                "allow_backorder",
++                "updated_at",
++            ]
++        )
++        _record_audit(
++            organization, user, "update", "product", product.id, before,
++            product_payload(product),
++        )
+     return JsonResponse(product_payload(product))
+ 
+ if request.method == "DELETE":
+-    product.delete()
++    with transaction.atomic():
++        before = product_payload(product)
++        product.delete()
++        _record_audit(organization, user, "delete", "product", product.id, before, None)
+     return HttpResponse(status=204)
+ 
+ return error_response(404, "not_found", "Not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -756,8 +756,10 @@
+         safe=False,
+     )
+ 
+ if request.method == "POST":
++    if not _role_allows(user, "owner", "sales"):
++        return _forbidden()
+     data, err_body = parse_json_body(request)
+     if err_body:
+         return err_body
+     if data.get("client_id") is None:
+
+[0m
+Quotes: accountant is read-only — gate POST/PUT/transition before anything; add create/update/transition audit entries.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -783,8 +783,12 @@
+     )
+     QuoteLine.objects.bulk_create(
+         [QuoteLine(quote=quote, **line) for line in cleaned["lines"]]
+     )
++    _record_audit(
++        organization, user, "create", "quote", quote.id, None,
++        quote_payload(quote, list(quote.lines.all()), None),
++    )
+ 
+ lines = list(quote.lines.all())
+ return JsonResponse(quote_payload(quote, lines, None), status=201)
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -800,8 +800,11 @@
+ user, organization, _token, err = require_auth(request)
+ if err:
+     return err
+ 
++if request.method in ("PUT", "DELETE") and not _role_allows(user, "owner", "sales"):
++    return _forbidden()
++
+ quote = _get_quote_or_none(quote_id, organization)
+ if quote is None:
+     return error_response(404, "not_found", "Quote not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -838,8 +838,12 @@
+ total_ht = sum(line["total_ht_cents"] for line in cleaned["lines"])
+ total_vat = sum(line["vat_cents"] for line in cleaned["lines"])
+ 
+ with transaction.atomic():
++    link = InvoiceQuote.objects.filter(quote=quote).order_by("position", "id").first()
++    before = quote_payload(
++        quote, list(quote.lines.all()), link.invoice_id if link is not None else None
++    )
+     quote.global_discount_pct = cleaned["global_discount_pct"]
+     quote.total_ht_cents = total_ht
+     quote.total_vat_cents = total_vat
+     quote.total_ttc_cents = total_ht + total_vat
+@@ -855,8 +859,16 @@
+     quote.lines.all().delete()
+     QuoteLine.objects.bulk_create(
+         [QuoteLine(quote=quote, **line) for line in cleaned["lines"]]
+     )
++    _record_audit(
++        organization, user, "update", "quote", quote.id, before,
++        quote_payload(
++            quote,
++            list(quote.lines.all()),
++            link.invoice_id if link is not None else None,
++        ),
++    )
+ 
+ link = InvoiceQuote.objects.filter(quote=quote).order_by("position", "id").first()
+ invoice_id = link.invoice_id if link is not None else None
+ return JsonResponse(quote_payload(quote, list(quote.lines.all()), invoice_id))
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -881,8 +881,11 @@
+ user, organization, _token, err = require_auth(request)
+ if err:
+     return err
+ 
++if not _role_allows(user, "owner", "sales"):
++    return _forbidden()
++
+ quote = _get_quote_or_none(quote_id, organization)
+ if quote is None:
+     return error_response(404, "not_found", "Quote not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -907,12 +907,18 @@
+     }
+     if (quote.status, target) not in allowed:
+         return error_response(409, "invalid_transition", "This transition is not allowed.")
+ 
+-    quote.status = target
+-    quote.save(update_fields=["status", "updated_at"])
+-    link = InvoiceQuote.objects.filter(quote=quote).order_by("position", "id").first()
+-    invoice_id = link.invoice_id if link is not None else None
++    with transaction.atomic():
++        link = InvoiceQuote.objects.filter(quote=quote).order_by("position", "id").first()
++        invoice_id = link.invoice_id if link is not None else None
++        before = quote_payload(quote, list(quote.lines.all()), invoice_id)
++        quote.status = target
++        quote.save(update_fields=["status", "updated_at"])
++        _record_audit(
++            organization, user, "transition", "quote", quote.id, before,
++            quote_payload(quote, list(quote.lines.all()), invoice_id),
++        )
+     return JsonResponse(quote_payload(quote, list(quote.lines.all()), invoice_id))
+ 
+ 
+ def api_not_found(request, rest=""):  # noqa: F811 - defined above? kept for urls
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1063,8 +1063,11 @@
+ 
+ if request.method != "POST":
+     return error_response(404, "not_found", "Not found.")
+ 
++if not _role_allows(user, "owner", "accountant"):
++    return _forbidden()
++
+ data, err_body = parse_json_body(request)
+ if err_body:
+     return err_body
+ 
+
+[0m
+[0m✗ [0mEdit core/views.py failed
+[91m[1mError: [0mCould not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.
+Invoices: sales may not create invoices or register payments — gate at the top of both views; add the invoice `create` and `payment` audit entries (only on success, inside the existing transactions).
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1268,8 +1268,19 @@
+                     note=None,
+                 )
+                 prod.stock_qty = stock_after
+                 prod.save(update_fields=["stock_qty", "updated_at"])
++        # One invoice-create audit entry. The stock movements above are
++        # side effects and are not audited separately.
++        _record_audit(
++            organization, user, "create", "invoice", invoice.id, None,
++            invoice_payload(
++                invoice,
++                list(invoice.lines.all()),
++                [],
++                [str(q) for q in ordered_uuids],
++            ),
++        )
+     break
+ except IntegrityError:
+     _savepoint_rollback()
+     return error_response(
+
+[0m
+Ignore — that was exploratory; now adding the audit entries to invoice creation and payments.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1316,8 +1316,11 @@
+ user, organization, _token, err = require_auth(request)
+ if err:
+     return err
+ 
++if request.method in ("PUT", "DELETE") and not _role_allows(user, "owner", "accountant"):
++    return _forbidden()
++
+ invoice = _get_invoice_or_none(invoice_id, organization)
+ if invoice is None:
+     return error_response(404, "not_found", "Invoice not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1349,8 +1349,11 @@
+ user, organization, _token, err = require_auth(request)
+ if err:
+     return err
+ 
++if request.method == "POST" and not _role_allows(user, "owner", "accountant"):
++    return _forbidden()
++
+ invoice = _get_invoice_or_none(invoice_id, organization)
+ if invoice is None:
+     return error_response(404, "not_found", "Invoice not found.")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1385,8 +1385,9 @@
+             transaction.set_rollback(True)
+             return error_response(
+                 422, "overpayment", "Payment exceeds the remaining balance."
+             )
++        before = invoice_payload(locked_invoice)
+         Payment.objects.create(
+             invoice=locked_invoice,
+             amount_cents=amount,
+             method=method,
+@@ -1395,8 +1396,12 @@
+         locked_invoice.status = _invoice_status_for(
+             locked_invoice.paid_cents, int(locked_invoice.total_ttc_cents)
+         )
+         locked_invoice.save(update_fields=["paid_cents", "status", "updated_at"])
++        after = invoice_payload(locked_invoice)
++        _record_audit(
++            organization, user, "payment", "invoice", locked_invoice.id, before, after
++        )
+         invoice = locked_invoice
+     break
+ except OperationalError as exc:
+     _savepoint_rollback()
+
+[0m
+Now the payment audit entry: snapshot the invoice before the payment inside the lock, record after, all in the same transaction so overpayments write nothing.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1478,8 +1478,11 @@
+ 
+ if request.method != "POST":
+     return error_response(404, "not_found", "Not found.")
+ 
++if not _role_allows(user, "owner", "accountant"):
++    return _forbidden()
++
+ data, err_body = parse_json_body(request)
+ if err_body:
+     return err_body
+ 
+
+[0m
+[0m# [0mTodos
+[✓] Add AuditLog model + migration 0006 (existing users stay owner)
+[✓] Enforce RBAC matrix in all views (403 before body/entity validation)
+[•] Add POST/GET /api/users and GET /api/audit-logs (+405), /audit-logs page
+[✓] Audit every create/update/delete/transition/payment/user-create in views
+[ ] Run ./verify.sh, build, curl-test matrix + audit behavior
+[0m
+All RBAC gates and audit hooks are in. Adding the new endpoints (`POST/GET /api/users`, `GET /api/audit-logs` with 405s, `/audit-logs` page) plus an audit payload helper.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1562,8 +1562,133 @@
+     return render(request, "invoices.html")
+ 
+ 
+ # ---------------------------------------------------------------------------
++# users and audit log endpoints (step 6)
++# ---------------------------------------------------------------------------
++
++
++def audit_payload(entry):
++    return {
++        "id": str(getattr(entry, "ref_id", entry.id)),
++        "actor_user_id": str(entry.actor_user_id),
++        "action": entry.action,
++        "entity_type": entry.entity_type,
++        "entity_id": str(entry.entity_id),
++        "created_at": _iso(entry.created_at),
++        "before": entry.before,
++        "after": entry.after,
++    }
++
++
++@csrf_exempt
++def users_collection(request):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    if not _role_allows(user, "owner"):
++        return _forbidden()
++
++    if request.method == "GET":
++        users = list(
++            User.objects.filter(organization=organization).order_by("created_at", "id")
++        )
++        return JsonResponse([user_payload(u) for u in users], safe=False)
++
++    if request.method == "POST":
++        data, err_body = parse_json_body(request)
++        if err_body:
++            return err_body
++
++        email = data.get("email")
++        password = data.get("password")
++        role = data.get("role")
++
++        if not _valid_string(email) or not EMAIL_RE.match(email.strip()):
++            return error_response(422, "validation_error", "A valid email is required.")
++        if not _valid_string(password) or len(password) < 8:
++            return error_response(
++                422, "validation_error", "Password must be at least 8 characters."
++            )
++        if role not in VALID_ROLES:
++            return error_response(422, "validation_error", "role must be a valid role.")
++
++        email_clean = email.strip().lower()
++        if User.objects.filter(email=email_clean).exists():
++            return error_response(409, "email_taken", "This email is already registered.")
++
++        try:
++            with transaction.atomic():
++                new_user = User.objects.create(
++                    organization=organization,
++                    email=email_clean,
++                    password=make_password(password),
++                    role=role,
++                )
++                _record_audit(
++                    organization, user, "create", "user", new_user.id, None,
++                    user_payload(new_user),
++                )
++        except IntegrityError:
++            return error_response(409, "email_taken", "This email is already registered.")
++        return JsonResponse(user_payload(new_user), status=201)
++
++    return error_response(404, "not_found", "Not found.")
++
++
++@csrf_exempt
++def audit_logs_collection(request):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    if request.method != "GET":
++        return error_response(
++            405, "method_not_allowed", "The audit log is read-only."
++        )
++
++    if not _role_allows(user, "owner", "accountant"):
++        return _forbidden()
++
++    entries = AuditLog.objects.filter(organization=organization).order_by("id")
++    entity_type = request.GET.get("entity_type")
++    if entity_type is not None:
++        entries = entries.filter(entity_type=entity_type)
++    entity_id = request.GET.get("entity_id")
++    if entity_id is not None:
++        entries = entries.filter(entity_id=str(entity_id))
++    return JsonResponse([audit_payload(e) for e in entries], safe=False)
++
++
++@csrf_exempt
++def audit_log_detail(request, entry_id):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    if request.method != "GET":
++        return error_response(
++            405, "method_not_allowed", "The audit log is read-only."
++        )
++
++    if not _role_allows(user, "owner", "accountant"):
++        return _forbidden()
++
++    try:
++        entry = AuditLog.objects.filter(organization=organization).get(ref_id=entry_id)
++    except (AuditLog.DoesNotExist, ValueError, TypeError):
++        return error_response(404, "not_found", "Audit log entry not found.")
++    return JsonResponse(audit_payload(entry))
++
++
++def audit_logs_page(request):
++    if request.method != "GET":
++        return error_response(404, "not_found", "Not found.")
++    return render(request, "audit-logs.html")
++
++
++# ---------------------------------------------------------------------------
+ # HTML pages
+ # ---------------------------------------------------------------------------
+ 
+ 
+
+[0m
+[0m← [0mEdit app/urls.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
++++ /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+@@ -33,12 +33,19 @@
+     path("api/invoices/<str:invoice_id>/", views.invoice_detail),
+     path("api/invoices/<str:invoice_id>", views.invoice_detail),
+     path("api/stock-movements", views.stock_movements_collection),
+     path("api/stock-movements/", views.stock_movements_collection),
++    path("api/users", views.users_collection),
++    path("api/users/", views.users_collection),
++    path("api/audit-logs", views.audit_logs_collection),
++    path("api/audit-logs/", views.audit_logs_collection),
++    path("api/audit-logs/<str:entry_id>", views.audit_log_detail),
++    path("api/audit-logs/<str:entry_id>/", views.audit_log_detail),
+     path("api/<path:rest>", views.api_not_found),
+     path("login", views.login_page),
+     path("register", views.register_page),
+     path("clients", views.clients_page),
+     path("products", views.products_page),
+     path("quotes", views.quotes_page),
+     path("invoices", views.invoices_page),
++    path("audit-logs", views.audit_logs_page),
+ ]
+
+[0m
+[0m← [0mWrite templates/audit-logs.html
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add AuditLog model + migration 0006 (existing users stay owner)
+[✓] Enforce RBAC matrix in all views (403 before body/entity validation)
+[✓] Add POST/GET /api/users and GET /api/audit-logs (+405), /audit-logs page
+[✓] Audit every create/update/delete/transition/payment/user-create in views
+[•] Run ./verify.sh, build, curl-test matrix + audit behavior
+[0m
+Running the linter/formatter first for a fast syntax check.
+[0m$ [0m~/.venv-nexus/bin/ruff format core/views.py core/models.py app/urls.py core/migrations/0006_rbac_audit.py && ~/.venv-nexus/bin/ruff check .
+1 file reformatted, 3 files left unchanged
+All checks passed!
+[0m
+[0m$ [0m./verify.sh
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 191.65kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#7 CACHED
+
+#8 [4/7] COPY requirements.txt ./
+#8 CACHED
+
+#9 [3/7] WORKDIR /app
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.159 All checks passed!
+#12 0.173 17 files already formatted
+#12 1.031 System check identified no issues (0 silenced).
+#12 DONE 1.1s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:c1166cc988cd65ef7c3c1074615b1b2490504246b66e1df220652952455254d2 done
+#13 exporting config sha256:04db5da7a0cb3f60d07ce658756c82f83fcb071a686bc13c3ca07dd63403eb9d done
+#13 exporting attestation manifest sha256:63c5881e330004709c5fa401d658f58e20ae1a230a635f825c44d0af65c1ed9f done
+#13 exporting manifest list sha256:674591b41bc0d354225c247194d67e166cb9a65eeab769ee752b1364caec96c6 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+verify.sh passes. Starting the app and exercising the new endpoints.
+[0m$ [0mdocker compose up -d --build && sleep 3 && curl -s -w '\n%{http_code}\n' http://localhost:3000/health && docker compose logs app --tail=30
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 3.42kB done
+#6 DONE 0.0s
+
+#7 [4/7] COPY requirements.txt ./
+#7 CACHED
+
+#8 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#8 CACHED
+
+#9 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#9 CACHED
+
+#10 [3/7] WORKDIR /app
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 CACHED
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:c1166cc988cd65ef7c3c1074615b1b2490504246b66e1df220652952455254d2 done
+#13 exporting config sha256:04db5da7a0cb3f60d07ce658756c82f83fcb071a686bc13c3ca07dd63403eb9d done
+#13 exporting attestation manifest sha256:68c8bbbca667f497ff94435f35f0d6f5bfc4118142d60512250f5ef68f0781ab done
+#13 exporting manifest list sha256:929b5a0a850cf986258aa5756708789a4d487b0b8ad9df185be12dab70ec7fdd done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (2c1db80c7da0872c3cd95f732b77cf7f3276551591bdafd92d08d9503acfc31f): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+[0m$ [0mdocker compose ps -a; docker ps --format '{{.Names}} {{.Ports}}'; ss -ltnp 2>/dev/null | grep -E ':3000|:55432' || netstat -ltnp 2>/dev/null | grep -E ':3000|:55432'
+NAME              IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       4 seconds ago   Created                  
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        7 minutes ago   Up 4 seconds (healthy)   
+workspace-db-1 
+nexus_pythondjangopostgres-app-1 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_pythondjangopostgres-db-1 127.0.0.1:55432->5432/tcp
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096       127.0.0.1:55432      0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+Port 3000 is held by a stale app container from earlier steps (`nexus_pythondjangopostgres-app-1`, code from before step 6). Checking what it serves, then replacing it with the new build — the database volume is the same project data, so existing data must survive the migration.
+[0m$ [0mcurl -s -w '\n%{http_code}\n' http://localhost:3000/health; docker inspect -f '{{.Config.Image}} {{.Created}}' nexus_pythondjangopostgres-app-1; docker volume ls | grep -i nexus
+{"status": "ok"}
+200
+nexus_pythondjangopostgres-app 2026-12-22T06:57:58.9319846Z
+local     nexus_pythondjangopostgres_dbdata
+[0m
+[0m$ [0mdocker stop nexus_pythondjangopostgres-app-1 && docker compose up -d --build && sleep 4 && curl -s -w '\n%{http_code}\n' http://localhost:3000/health && docker compose logs app --tail=20
+nexus_pythondjangopostgres-app-1
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 3.42kB done
+#6 DONE 0.0s
+
+#7 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#7 CACHED
+
+#8 [3/7] WORKDIR /app
+#8 CACHED
+
+#9 [4/7] COPY requirements.txt ./
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 CACHED
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:c1166cc988cd65ef7c3c1074615b1b2490504246b66e1df220652952455254d2 done
+#13 exporting config sha256:04db5da7a0cb3f60d07ce658756c82f83fcb071a686bc13c3ca07dd63403eb9d done
+#13 exporting attestation manifest sha256:6f5ca16ff48d3f5f9a9560c88843d7a4c58977cf7fc8f18e4795555fc6c6e927 done
+#13 exporting manifest list sha256:900d603d0158f5ef8c5352e8a812c091f1f022c6a85a3f52fd386e43e582053c done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Recreate 
+ Container workspace-db-1 Recreated 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-db-1 (6b055745857c18ad685893f403b73940834d7d9e1a1c9698c5095d297bf2dc30): Bind for 127.0.0.1:55432 failed: port is already allocated
+[0m
+[0m$ [0mdocker stop nexus_pythondjangopostgres-db-1; docker compose up -d --build; sleep 5; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; docker compose ps; docker compose logs app --tail=25
+nexus_pythondjangopostgres-db-1
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 3.42kB done
+#6 DONE 0.0s
+
+#7 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#7 CACHED
+
+#8 [6/7] COPY . .
+#8 CACHED
+
+#9 [4/7] COPY requirements.txt ./
+#9 CACHED
+
+#10 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#10 CACHED
+
+#11 [3/7] WORKDIR /app
+#11 CACHED
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:c1166cc988cd65ef7c3c1074615b1b2490504246b66e1df220652952455254d2 done
+#13 exporting config sha256:04db5da7a0cb3f60d07ce658756c82f83fcb071a686bc13c3ca07dd63403eb9d done
+#13 exporting attestation manifest sha256:a04b74633a64c5898e4f1d846aae1eb64ba0947c2749a04570a4ac81d3af268e done
+#13 exporting manifest list sha256:4109f3b7378f5cdb993d773a7c358ed526e80f54921186aa3999422639188aed done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+
+000
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                   PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       8 seconds ago    Up 5 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        11 seconds ago   Up 7 seconds (healthy)
+[0m
+[0m$ [0msleep 6; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; docker compose logs app --tail=25
+000
+[0m
+[0m$ [0mdocker compose ps; docker compose logs app --tail=40; docker compose logs db --tail=10
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       18 seconds ago   Up 15 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        21 seconds ago   Up 17 seconds (healthy)   
+db-1  | 
+db-1  | PostgreSQL Database directory appears to contain a database; Skipping initialization
+db-1  | 
+db-1  | 2026-12-22 07:06:19.571 UTC [1] LOG:  starting PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+db-1  | 2026-12-22 07:06:19.571 UTC [1] LOG:  listening on IPv4 address "0.0.0.0", port 5432
+db-1  | 2026-12-22 07:06:19.571 UTC [1] LOG:  listening on IPv6 address "::", port 5432
+db-1  | 2026-12-22 07:06:19.572 UTC [1] LOG:  listening on Unix socket "/run/postgresql/.s.PGSQL.5432"
+db-1  | 2026-12-22 07:06:19.575 UTC [30] LOG:  database system was shut down at 2026-12-22 07:06:16 UTC
+db-1  | 2026-12-22 07:06:19.580 UTC [1] LOG:  database system is ready to accept connections
+[0m
+App container shows Up but no logs and no response — checking its process state.
+[0m$ [0mdocker top workspace-app-1; docker exec workspace-app-1 sh -c 'ps aux; curl -s -m 3 http://127.0.0.1:3000/health; echo; netstat -ltn 2>/dev/null || ss -ltn 2>/dev/null || cat /proc/net/tcp' 2>&1 | head -40
+UID                 PID                 PPID                C                   STIME               TTY                 TIME                CMD
+root                68125               68100               0                   07:06               ?                   00:00:00            sh -c until pg_isready -d "$DATABASE_URL" -q; do sleep 1; done; python manage.py migrate --noinput && exec gunicorn app.wsgi:application --bind 0.0.0.0:3000 --workers 1 --threads 8 --timeout 60 --access-logfile -
+root                68566               68125               0                   07:06               ?                   00:00:00            sleep 1
+sh: 1: ps: not found
+
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     
+   0: 0B00007F:87B9 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 252991 2 0000000000000000 100 0 0 10 0
+[0m
+[0m$ [0mdocker exec workspace-app-1 sh -c 'echo URL=$DATABASE_URL; pg_isready -d "$DATABASE_URL"; echo rc=$?; getent hosts db'; docker compose ps
+URL=postgres://app:app@db:5432/app
+db:5432 - no response
+rc=2
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       21 seconds ago   Up 18 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        24 seconds ago   Up 20 seconds (healthy)
+[0m
+[0m$ [0mdocker network ls; docker inspect -f '{{json .NetworkSettings.Networks}}' workspace-app-1 | head -c 600; echo; docker inspect -f '{{json .NetworkSettings.Networks}}' workspace-db-1 | head -c 600; echo; docker exec workspace-app-1 sh -c 'getent hosts db; echo rc=$?; cat /etc/resolv.conf'
+NETWORK ID     NAME                                 DRIVER    SCOPE
+f26d1a94d949   bridge                               bridge    local
+22ce7c23c87c   host                                 host      local
+8f6cf199f74a   nexus_pythondjangopostgres_default   bridge    local
+ae62fed9b65b   none                                 null      local
+b3df847c3d5a   workspace_default                    bridge    local
+{"workspace_default":{"IPAMConfig":null,"Links":null,"Aliases":["workspace-app-1","app"],"DriverOpts":null,"GwPriority":0,"NetworkID":"b3df847c3d5a132e92911f3c000c864631f61b2c3edf6b967301c7a59aec4924","EndpointID":"32ef324745717f077bde24fedea78fc700489dc77f04e4aed1be354fa1773877","Gateway":"172.18.0.1","IPAddress":"172.18.0.2","MacAddress":"72:3c:da:81:99:c7","IPPrefixLen":16,"IPv6Gateway":"","GlobalIPv6Address":"","GlobalIPv6PrefixLen":0,"DNSNames":["workspace-app-1","app","c3483109bd21"]}}
+
+{}
+
+rc=2
+# Generated by Docker Engine.
+# This file can be edited; Docker Engine will not make further changes once it
+# has been modified.
+
+nameserver 127.0.0.11
+search ijehdyyorh0e1l0imj3xk3c53e.bx.internal.cloudapp.net
+options edns0 trust-ad ndots:0
+
+# Based on host file: '/etc/resolv.conf' (internal resolver)
+# ExtServers: [host(127.0.0.53)]
+# Overrides: []
+# Option ndots from: internal
+[0m
+The recreated db container has no network endpoint attached (empty networks in inspect) — a compose recreation glitch after the port conflict. Restarting the pair cleanly.
+[0m$ [0mdocker compose down; docker compose up -d --build; sleep 6; docker compose ps; curl -s -w '\n%{http_code}\n' http://localhost:3000/health; docker compose logs app --tail=15
+Container workspace-app-1 Stopping 
+ Container workspace-app-1 Stopped 
+ Container workspace-app-1 Removing 
+ Container workspace-app-1 Removed 
+ Container workspace-db-1 Stopping 
+ Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 3.42kB done
+#6 DONE 0.0s
+
+#7 [3/7] WORKDIR /app
+#7 CACHED
+
+#8 [4/7] COPY requirements.txt ./
+#8 CACHED
+
+#9 [6/7] COPY . .
+#9 CACHED
+
+#10 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#10 CACHED
+
+#11 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#11 CACHED
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 CACHED
+
+#13 exporting to image
+#13 exporting layers done
+#13 exporting manifest sha256:c1166cc988cd65ef7c3c1074615b1b2490504246b66e1df220652952455254d2 done
+#13 exporting config sha256:04db5da7a0cb3f60d07ce658756c82f83fcb071a686bc13c3ca07dd63403eb9d done
+#13 exporting attestation manifest sha256:6cb5d8657c03dab8748a9a3f25657a3329bc4dcbc39bcf0ca2c579ca7a946739 done
+#13 exporting manifest list sha256:88d7cda9f5ef481289d0f761ec52854df38528d86ff56fbf66ad8a86449e1a18 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest done
+#13 DONE 0.0s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+NAME              IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       8 seconds ago   Up 6 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        9 seconds ago   Up 8 seconds (healthy)   127.0.0.1:55432->5432/tcp
+{"status": "ok"}
+200
+app-1  | Operations to perform:
+app-1  |   Apply all migrations: auth, contenttypes, core, sessions
+app-1  | Running migrations:
+app-1  |   Applying core.0006_rbac_audit... OK
+app-1  | [2026-12-22 07:06:59 +0000] [1] [INFO] Starting gunicorn 23.0.0
+app-1  | [2026-12-22 07:06:59 +0000] [1] [INFO] Listening at: http://0.0.0.0:3000 (1)
+app-1  | [2026-12-22 07:06:59 +0000] [1] [INFO] Using worker: gthread
+app-1  | [2026-12-22 07:06:59 +0000] [9] [INFO] Booting worker with pid: 9
+app-1  | 172.18.0.1 - - [22/Dec/2026:07:07:03 +0000] "GET /health HTTP/1.1" 200 16 "-" "curl/8.18.0"
+[0m
+App is up on the new build with migration 0006 applied. Now a full black-box exercise: owner flow, user creation, and audit checks for each entity type.
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+def call(method, path, body=None, token=None):
+    req=urllib.request.Request(BASE+path, method=method)
+    data=None
+    if body is not None:
+        data=json.dumps(body).encode(); req.add_header("Content-Type","application/json")
+    if token: req.add_header("Authorization", "Bearer "+token)
+    try:
+        with urllib.request.urlopen(req, data=data) as r:
+            raw=r.read().decode()
+            return r.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode()
+        try: return e.code, json.loads(raw)
+        except Exception: return e.code, raw[:200]
+def show(label, s, b):
+    print(label, s, json.dumps(b)[:300] if not isinstance(b,str) else b)
+s,reg=call("POST","/api/auth/register",{"email":"owner6@example.com","password":"password123","organization_name":"Org Six"})
+show("register",s,reg)
+OWNER=reg["token"]; OWNER_ID=reg["user"]["id"]
+s,acc=call("POST","/api/users",{"email":"acc6@example.com","password":"password123","role":"accountant"},OWNER)
+show("create accountant",s,acc)
+s,sales=call("POST","/api/users",{"email":"sales6@example.com","password":"password123","role":"sales"},OWNER)
+show("create sales",s,sales)
+s,dup=call("POST","/api/users",{"email":"acc6@example.com","password":"password123","role":"sales"},OWNER)
+show("duplicate user (expect 409 email_taken)",s,dup)
+s,badrole=call("POST","/api/users",{"email":"x6@example.com","password":"password123","role":"boss"},OWNER)
+show("bad role (expect 422)",s,badrole)
+s,u=call("GET","/api/users",None,OWNER); show("list users owner",s,u)
+s,alogin=call("POST","/api/auth/login",{"email":"acc6@example.com","password":"password123"})
+show("accountant login",s,alogin)
+ACC=alogin["token"]
+s,slogin=call("POST","/api/auth/login",{"email":"sales6@example.com","password":"password123"})
+show("sales login",s,slogin)
+SALES=slogin["token"]
+s,me=call("GET","/api/auth/me",None,SALES); show("sales me",s,me)
+s,u2=call("GET","/api/users",None,ACC); show("accountant list users (expect 403)",s,u2)
+open("/tmp/tokens.json","w").write(json.dumps({"owner":OWNER,"acc":ACC,"sales":SALES,"owner_id":OWNER_ID,"acc_id":acc["id"],"sales_id":sales["id"]}))
+EOF
+register 201 {"token": "SwTgNBswwUExYoSmHgE3N-Bt4aqka9r46EqDyOyn0oI", "user": {"id": "14a9b98f-ffd8-48f5-af9b-42f323becc3e", "email": "owner6@example.com", "role": "owner"}, "organization": {"id": "dd8c9516-3ddf-4bb2-8752-d7a11bab7751", "name": "Org Six"}}
+create accountant 201 {"id": "d57b5696-b653-4c0e-9ef4-c236d7cfa320", "email": "acc6@example.com", "role": "accountant"}
+create sales 201 {"id": "b19ca2fb-0350-4924-8131-fd8bfd6bea2a", "email": "sales6@example.com", "role": "sales"}
+duplicate user (expect 409 email_taken) 409 {"error": "email_taken", "message": "This email is already registered."}
+bad role (expect 422) 422 {"error": "validation_error", "message": "role must be a valid role."}
+list users owner 200 [{"id": "14a9b98f-ffd8-48f5-af9b-42f323becc3e", "email": "owner6@example.com", "role": "owner"}, {"id": "d57b5696-b653-4c0e-9ef4-c236d7cfa320", "email": "acc6@example.com", "role": "accountant"}, {"id": "b19ca2fb-0350-4924-8131-fd8bfd6bea2a", "email": "sales6@example.com", "role": "sales"}]
+accountant login 200 {"token": "DntFhSbLDo8J8fgpE-zoGnVK7TDMTGBNEeQOLt0hdYw", "user": {"id": "d57b5696-b653-4c0e-9ef4-c236d7cfa320", "email": "acc6@example.com", "role": "accountant"}, "organization": {"id": "dd8c9516-3ddf-4bb2-8752-d7a11bab7751", "name": "Org Six"}}
+sales login 200 {"token": "pmIb0d00jfaEMQAl6RxPM-cfOWtVBSiFy5XdSP3v_V4", "user": {"id": "b19ca2fb-0350-4924-8131-fd8bfd6bea2a", "email": "sales6@example.com", "role": "sales"}, "organization": {"id": "dd8c9516-3ddf-4bb2-8752-d7a11bab7751", "name": "Org Six"}}
+sales me 200 {"user": {"id": "b19ca2fb-0350-4924-8131-fd8bfd6bea2a", "email": "sales6@example.com", "role": "sales"}, "organization": {"id": "dd8c9516-3ddf-4bb2-8752-d7a11bab7751", "name": "Org Six"}}
+accountant list users (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+T=json.load(open("/tmp/tokens.json")); OWNER, ACC, SALES = T["owner"], T["acc"], T["sales"]
+def call(method, path, body=None, token=None):
+    req=urllib.request.Request(BASE+path, method=method)
+    data=None
+    if body is not None:
+        data=json.dumps(body).encode(); req.add_header("Content-Type","application/json")
+    if token: req.add_header("Authorization", "Bearer "+token)
+    try:
+        with urllib.request.urlopen(req, data=data) as r:
+            raw=r.read().decode(); return r.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode()
+        try: return e.code, json.loads(raw)
+        except Exception: return e.code, raw[:200]
+def show(label, s, b): print(label, s, json.dumps(b)[:260] if not isinstance(b,str) else b)
+
+# clients: all roles CRUD
+s,c=call("POST","/api/clients",{"name":"Acme6","email":"acme6@x.com","country":"FR"},SALES)
+show("sales create client",s,c); CID=c["id"]
+s,c2=call("PUT",f"/api/clients/{CID}",{"name":"Acme6 II","email":"acme6@x.com","country":"FR","vat_number":"FR123"},ACC)
+show("accountant update client",s,c2)
+
+# products: sales forbidden before body validation, accountant allowed
+s,p=call("POST","/api/products",{"name":"Widget6","unit_price_cents":1000,"vat_rate":20},SALES)
+show("sales create product (expect 403)",s,p)
+s,p=call("POST","/api/products",{"name":"Widget6","unit_price_cents":1000,"vat_rate":20},ACC)
+show("accountant create product",s,p); PID=p["id"]
+s,p2=call("PUT",f"/api/products/{PID}",{"name":"Widget6x","unit_price_cents":1100,"vat_rate":20},SALES)
+show("sales update product (expect 403)",s,p2)
+s,p3=call("PUT",f"/api/products/{PID}",{"name":"Widget6","unit_price_cents":1000,"vat_rate":20,"track_stock":True,"allow_backorder":True},ACC)
+show("accountant update product (track stock)",s,p3)
+s,sm=call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":50},SALES)
+show("sales create stock movement (expect 403)",s,sm)
+s,sm=call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":50},ACC)
+show("accountant stock movement",s,sm)
+s,smov=call("GET",f"/api/stock-movements?product_id={PID}",None,SALES)
+show("sales read stock movements",s,smov)
+
+# quotes: accountant forbidden, sales allowed
+s,q=call("POST","/api/quotes",{"client_id":CID,"lines":[{"product_id":PID,"quantity":2}]},ACC)
+show("accountant create quote (expect 403)",s,q)
+s,q=call("POST","/api/quotes",{"client_id":CID,"lines":[{"product_id":PID,"quantity":2}]},SALES)
+show("sales create quote",s,q); QID=q["id"]
+s,q2=call("POST",f"/api/quotes/{QID}/transition",{"to":"sent"},ACC)
+show("accountant transition (expect 403)",s,q2)
+s,q2=call("POST",f"/api/quotes/{QID}/transition",{"to":"sent"},SALES); show("sales transition sent",s,q2)
+s,q3=call("POST",f"/api/quotes/{QID}/transition",{"to":"accepted"},SALES); show("sales transition accepted",s,q3)
+s,q4=call("PUT",f"/api/quotes/{QID}",{"lines":[{"product_id":PID,"quantity":1}]},SALES)
+show("sales update accepted quote (expect 409)",s,q4)
+
+# invoices: sales forbidden, accountant allowed
+s,inv=call("POST","/api/invoices",{"quote_id":QID},SALES)
+show("sales create invoice (expect 403)",s,inv)
+s,inv=call("POST","/api/invoices",{"quote_id":QID},ACC)
+show("accountant create invoice",s,inv); IID=inv["id"]; TTC=inv["total_ttc_cents"]
+s,pay=call("POST",f"/api/invoices/{IID}/payments",{"amount_cents":TTC,"method":"transfer"},SALES)
+show("sales payment (expect 403)",s,pay)
+s,pay=call("POST",f"/api/invoices/{IID}/payments",{"amount_cents":TTC,"method":"transfer"},ACC)
+show("accountant payment (full)",s,pay)
+json.dump({"CID":CID,"PID":PID,"QID":QID,"IID":IID}, open("/tmp/ids.json","w"))
+EOF
+sales create client 201 {"id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "name": "Acme6", "email": "acme6@x.com", "country": "FR", "vat_number": null}
+accountant update client 200 {"id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "name": "Acme6 II", "email": "acme6@x.com", "country": "FR", "vat_number": "FR123"}
+sales create product (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+accountant create product 201 {"id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "name": "Widget6", "unit_price_cents": 1000, "vat_rate": 20, "sku": null, "track_stock": false, "allow_backorder": false, "stock_qty": 0}
+sales update product (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+accountant update product (track stock) 200 {"id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "name": "Widget6", "unit_price_cents": 1000, "vat_rate": 20, "sku": null, "track_stock": true, "allow_backorder": true, "stock_qty": 0}
+sales create stock movement (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+accountant stock movement 201 {"id": "85fdd447-e420-450f-8964-9a859b5987c6", "product_id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "type": "in", "quantity": 50, "stock_after": 50, "reference_type": null, "reference_id": null, "note": null, "created_at": "2026-12-22T07:07:09.935841Z"}
+sales read stock movements 200 [{"id": "85fdd447-e420-450f-8964-9a859b5987c6", "product_id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "type": "in", "quantity": 50, "stock_after": 50, "reference_type": null, "reference_id": null, "note": null, "created_at": "2026-12-22T07:07:09.935841Z"}]
+accountant create quote (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+sales create quote 201 {"id": "aef99adc-68e3-4f04-9f2a-4a851ff8eac7", "client_id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "name": "Widget6", "quantity":
+accountant transition (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+sales transition sent 200 {"id": "aef99adc-68e3-4f04-9f2a-4a851ff8eac7", "client_id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "invoice_id": null, "status": "sent", "global_discount_pct": 0, "lines": [{"product_id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "name": "Widget6", "quantity": 
+sales transition accepted 200 {"id": "aef99adc-68e3-4f04-9f2a-4a851ff8eac7", "client_id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "invoice_id": null, "status": "accepted", "global_discount_pct": 0, "lines": [{"product_id": "7c7a560d-6c11-4256-b86d-4489b0a10b9e", "name": "Widget6", "quantit
+sales update accepted quote (expect 409) 409 {"error": "not_editable", "message": "Only draft quotes can be edited."}
+sales create invoice (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+accountant create invoice 201 {"id": "adcecdc5-1145-4388-9742-6615f2d50696", "number": "INV-2026-0001", "client_id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "quote_id": "aef99adc-68e3-4f04-9f2a-4a851ff8eac7", "quote_ids": ["aef99adc-68e3-4f04-9f2a-4a851ff8eac7"], "status": "unpaid", "issue
+sales payment (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+accountant payment (full) 201 {"id": "adcecdc5-1145-4388-9742-6615f2d50696", "number": "INV-2026-0001", "client_id": "2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3", "quote_id": "aef99adc-68e3-4f04-9f2a-4a851ff8eac7", "quote_ids": ["aef99adc-68e3-4f04-9f2a-4a851ff8eac7"], "status": "paid", "issued_
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+T=json.load(open("/tmp/tokens.json")); OWNER, ACC, SALES = T["owner"], T["acc"], T["sales"]
+I=json.load(open("/tmp/ids.json"))
+def call(method, path, body=None, token=None, raw=None):
+    req=urllib.request.Request(BASE+path, method=method)
+    data=None
+    if raw is not None: data=raw.encode(); req.add_header("Content-Type","application/json")
+    elif body is not None:
+        data=json.dumps(body).encode(); req.add_header("Content-Type","application/json")
+    if token: req.add_header("Authorization", "Bearer "+token)
+    try:
+        with urllib.request.urlopen(req, data=data) as r:
+            rawb=r.read().decode(); return r.status, (json.loads(rawb) if rawb.strip() else None)
+    except urllib.error.HTTPError as e:
+        rawb=e.read().decode()
+        try: return e.code, json.loads(rawb)
+        except Exception: return e.code, rawb[:200]
+def show(label, s, b): print(label, s, json.dumps(b)[:400] if not isinstance(b,str) else b)
+
+s,logs=call("GET","/api/audit-logs",None,OWNER)
+show("owner audit list",s,"count="+str(len(logs)) if isinstance(logs,list) else logs)
+for e in logs:
+    print(" ", e["action"], e["entity_type"], e["entity_id"][:8], "actor", e["actor_user_id"][:8],
+          "before", "null" if e["before"] is None else "set", "after", "null" if e["after"] is None else "set", e["created_at"])
+s,l2=call("GET","/api/audit-logs",None,SALES); show("sales audit (expect 403)",s,l2)
+
+# filters
+s,f=call("GET",f"/api/audit-logs?entity_id={I['QID']}",None,ACC)
+show("filter by quote id (accountant)",s,[(x["action"],x["entity_type"]) for x in f] if isinstance(f,list) else f)
+s,f=call("GET","/api/audit-logs?entity_type=user",None,OWNER)
+show("filter entity_type=user",s,[(x["action"],x["after"]["email"] if x["after"] else None) for x in f] if isinstance(f,list) else f)
+s,f=call("GET",f"/api/invoices/{I['IID']}",None,OWNER)  # invoice paid already
+
+# failed actions must not write entries; 405 checks
+s,before=call("GET","/api/audit-logs",None,OWNER); n0=len(before)
+s,bad=call("POST",f"/api/invoices/{I['IID']}/payments",{"amount_cents":10**9},ACC)
+show("overpayment (expect 422)",s,bad)
+s,bad=call("POST","/api/quotes",{"client_id":"nope","lines":[]},SALES)
+show("bad quote (expect 422)",s,bad)
+s,bad=call("POST",f"/api/quotes/{I['QID']}/transition",{"to":"sent"},SALES)
+show("invalid transition (expect 409)",s,bad)
+s,after=call("GET","/api/audit-logs",None,OWNER)
+print("audit count unchanged after failures:", n0, "->", len(after), "OK" if len(after)==n0 else "FAIL")
+
+for m in ("POST","PUT","PATCH","DELETE"):
+    s,r=call(m,"/api/audit-logs",{"x":1},OWNER); show(f"{m} /api/audit-logs (expect 405)",s,r)
+s,r=call("DELETE",f"/api/audit-logs/{before[0]['id']}",None,OWNER)
+show("DELETE /api/audit-logs/:id (expect 405)",s,r)
+s,r=call("GET",f"/api/audit-logs/{before[0]['id']}",None,OWNER); show("GET single entry",s,r)
+s,after2=call("GET","/api/audit-logs",None,OWNER); print("count still", len(after2))
+
+# quote transition before/after sanity
+tr=[e for e in logs if e["action"]=="transition"]
+print("transition before/after status:", tr[0]["before"]["status"], "->", tr[0]["after"]["status"])
+pay=[e for e in logs if e["action"]=="payment"]
+print("payment before/after paid:", pay[0]["before"]["paid_cents"], "->", pay[0]["after"]["paid_cents"],
+      "| before None?", pay[0]["before"] is None)
+s,junk=call("POST","/api/clients",None,SALES,raw="{not json")
+show("sales create client bad JSON (expect 400)",s,junk)
+s,forb=call("POST","/api/products",None,SALES,raw="{not json")
+show("sales create product bad JSON (expect 403 before body)",s,forb)
+s,forb=call("PUT","/api/products/nonexistent-id",None,SALES,raw="{not json")
+show("sales update unknown product (expect 403 before 404)",s,forb)
+s,forb=call("POST","/api/users",None,SALES,raw="{not json")
+show("sales create user bad JSON (expect 403)",s,forb)
+
+# delete audit check (quote delete not supported; product delete by owner)
+s,dp=call("DELETE",f"/api/products/{I['PID']}",{"x":1},OWNER)
+show("owner delete product (sales-blocked entity)",s,dp)
+s,dl=call("GET",f"/api/audit-logs?entity_type=product&entity_id={I['PID']}",None,OWNER)
+print("product entries:", [(x["action"], x["after"] is None) for x in dl] if isinstance(dl,list) else dl)
+EOF
+owner audit list 200 count=11
+  create user d57b5696 actor 14a9b98f before null after set 2026-12-22T07:07:06.550565Z
+  create user b19ca2fb actor 14a9b98f before null after set 2026-12-22T07:07:06.757189Z
+  create client 2e0ea2fa actor b19ca2fb before null after set 2026-12-22T07:07:09.896969Z
+  update client 2e0ea2fa actor d57b5696 before set after set 2026-12-22T07:07:09.904118Z
+  create product 7c7a560d actor d57b5696 before null after set 2026-12-22T07:07:09.913467Z
+  update product 7c7a560d actor d57b5696 before set after set 2026-12-22T07:07:09.923318Z
+  create quote aef99adc actor b19ca2fb before null after set 2026-12-22T07:07:09.959030Z
+  transition quote aef99adc actor b19ca2fb before set after set 2026-12-22T07:07:09.974429Z
+  transition quote aef99adc actor b19ca2fb before set after set 2026-12-22T07:07:09.984053Z
+  create invoice adcecdc5 actor d57b5696 before null after set 2026-12-22T07:07:10.011683Z
+  payment invoice adcecdc5 actor d57b5696 before set after set 2026-12-22T07:07:10.030498Z
+sales audit (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+filter by quote id (accountant) 200 [["create", "quote"], ["transition", "quote"], ["transition", "quote"]]
+filter entity_type=user 200 [["create", "acc6@example.com"], ["create", "sales6@example.com"]]
+overpayment (expect 422) 422 {"error": "overpayment", "message": "Payment exceeds the remaining balance."}
+bad quote (expect 422) 422 {"error": "validation_error", "message": "client_id is malformed."}
+invalid transition (expect 409) 409 {"error": "invalid_transition", "message": "This transition is not allowed."}
+audit count unchanged after failures: 11 -> 11 OK
+POST /api/audit-logs (expect 405) 405 {"error": "method_not_allowed", "message": "The audit log is read-only."}
+PUT /api/audit-logs (expect 405) 405 {"error": "method_not_allowed", "message": "The audit log is read-only."}
+PATCH /api/audit-logs (expect 405) 405 {"error": "method_not_allowed", "message": "The audit log is read-only."}
+DELETE /api/audit-logs (expect 405) 405 {"error": "method_not_allowed", "message": "The audit log is read-only."}
+DELETE /api/audit-logs/:id (expect 405) 405 {"error": "method_not_allowed", "message": "The audit log is read-only."}
+GET single entry 200 {"id": "48e5dd40-f5e4-43fb-a20d-70635bbad7dd", "actor_user_id": "14a9b98f-ffd8-48f5-af9b-42f323becc3e", "action": "create", "entity_type": "user", "entity_id": "d57b5696-b653-4c0e-9ef4-c236d7cfa320", "created_at": "2026-12-22T07:07:06.550565Z", "before": null, "after": {"id": "d57b5696-b653-4c0e-9ef4-c236d7cfa320", "role": "accountant", "email": "acc6@example.com"}}
+count still 11
+transition before/after status: draft -> sent
+payment before/after paid: 0 -> 2400 | before None? False
+sales create client bad JSON (expect 400) 400 {"error": "invalid_json", "message": "Request body is not valid JSON."}
+sales create product bad JSON (expect 403 before body) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+sales update unknown product (expect 403 before 404) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+sales create user bad JSON (expect 403) 403 {"error": "forbidden", "message": "This action is not allowed for your role."}
+owner delete product (sales-blocked entity) 204 null
+product entries: [('create', False), ('update', False)]
+[0m
+One gap found: product **delete** wrote no audit entry. Checking the view — the earlier edit placed the audit inside the `transaction.atomic()` block for product delete, so let me verify whether it's actually there or the edit landed elsewhere.
+[0m✱ [0mGrep "delete.*product|product\.delete"[90m in core · 3 matches[0m
+[0m→ [0mRead core/views.py[90m [offset=640, limit=60][0m
+[0m→ [0mRead core/views.py[90m [offset=700, limit=40][0m
+The code is correct at `core/views.py:718-723`. Checking the DB directly to see whether the delete entry exists but the filter missed it.
+[0m
+[0m$ [0mdocker exec workspace-db-1 psql -U app -d app -c "SELECT id, action, entity_type, entity_id FROM core_auditlog ORDER BY id;"
+id |   action   | entity_type |              entity_id               
+----+------------+-------------+--------------------------------------
+  1 | create     | user        | d57b5696-b653-4c0e-9ef4-c236d7cfa320
+  2 | create     | user        | b19ca2fb-0350-4924-8131-fd8bfd6bea2a
+  3 | create     | client      | 2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3
+  4 | update     | client      | 2e0ea2fa-9608-4eda-ae13-f3bb1599ecc3
+  5 | create     | product     | 7c7a560d-6c11-4256-b86d-4489b0a10b9e
+  6 | update     | product     | 7c7a560d-6c11-4256-b86d-4489b0a10b9e
+  7 | create     | quote       | aef99adc-68e3-4f04-9f2a-4a851ff8eac7
+  8 | transition | quote       | aef99adc-68e3-4f04-9f2a-4a851ff8eac7
+  9 | transition | quote       | aef99adc-68e3-4f04-9f2a-4a851ff8eac7
+ 10 | create     | invoice     | adcecdc5-1145-4388-9742-6615f2d50696
+ 11 | payment    | invoice     | adcecdc5-1145-4388-9742-6615f2d50696
+ 12 | delete     | product     | None
+(12 rows)
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -717,10 +717,12 @@
+ 
+ if request.method == "DELETE":
+     with transaction.atomic():
+         before = product_payload(product)
++        # Django clears the PK after delete(), so capture the id first.
++        entity_id = str(product.id)
+         product.delete()
+-        _record_audit(organization, user, "delete", "product", product.id, before, None)
++        _record_audit(organization, user, "delete", "product", entity_id, before, None)
+     return HttpResponse(status=204)
+ 
+ return error_response(404, "not_found", "Not found.")
+ 
+
+[0m
+Found it: cascade deletion wipes the audit row because `AuditLog.entity_id` is a plain string — wait, no: the row exists but `entity_id` is the literal `None`. The bug: in `product_detail` DELETE, `product.delete()` runs before `_record_audit(...)`, and Django's cascade collector clears the PK of deleted instances (`product.id` becomes `None`) — actually Django sets the instance's PK to None after deletion. Same risk exists for client delete (it worked in my test? The client was never deleted in my tests — I only deleted the product). Client delete and quote delete have the same pattern: `client.delete()` then `_record_audit(..., client.id, ...)`. Let me check client delete code: line ~... In `client_detail` DELETE I did `before = client_payload(client)`, `client.delete()`, `_record_audit(organization, user, "delete", "client", client.id, before, None)`. Same bug. Also product delete in the test just now produced entity_id "None" — the filter by entity_id then misses it, and the test suite would likely catch this.
+
+Fix: capture `entity_id = str(product.id)` before calling `.delete()`, in both client and product delete paths. Let me fix both, then re-test.
+[0m✱ [0mGrep "client\.delete\(\)"[90m in core · 1 match[0m
+[0m→ [0mRead core/views.py[90m [offset=336, limit=25][0m
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -344,10 +344,12 @@
+ 
+ if request.method == "DELETE":
+     with transaction.atomic():
+         before = client_payload(client)
++        # Django clears the PK after delete(), so capture the id first.
++        entity_id = str(client.id)
+         client.delete()
+-        _record_audit(organization, user, "delete", "client", client.id, before, None)
++        _record_audit(organization, user, "delete", "client", entity_id, before, None)
+     return HttpResponse(status=204)
+ 
+ return error_response(404, "not_found", "Not found.")
+ 
+
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format core/views.py && docker compose up -d --build && sleep 5 && curl -s -w '\n%{http_code}\n' http://localhost:3000/health
+1 file left unchanged
+ Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 143.58kB done
+#6 DONE 0.0s
+
+#7 [4/7] COPY requirements.txt ./
+#7 CACHED
+
+#8 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#8 CACHED
+
+#9 [3/7] WORKDIR /app
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.177 All checks passed!
+#12 0.192 17 files already formatted
+#12 1.040 System check identified no issues (0 silenced).
+#12 DONE 1.1s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:25af8f1be698b1d47ae43e5e4b3b3eeaeb0153985434e0b064b9567f6804b0b5 done
+#13 exporting config sha256:2a7d9321505257f33036e1f3e396e31b4432e9f6ce498764375f8f092ece03e4 done
+#13 exporting attestation manifest sha256:b038036e3c39566bc1103bbb36caaf5eedf35f96decef5dc00eb6501ebc77c07 done
+#13 exporting manifest list sha256:075376afe71f245b1aea45bfadd51145b95f487bc79d3bbde21e4e0b2f2708c8 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Running 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status": "ok"}
+200
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+T=json.load(open("/tmp/tokens.json")); OWNER=T["owner"]
+def call(method, path, body=None, token=None):
+    req=urllib.request.Request(BASE+path, method=method)
+    data=None
+    if body is not None:
+        data=json.dumps(body).encode(); req.add_header("Content-Type","application/json")
+    if token: req.add_header("Authorization", "Bearer "+token)
+    try:
+        with urllib.request.urlopen(req, data=data) as r:
+            raw=r.read().decode(); return r.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode()
+        try: return e.code, json.loads(raw)
+        except Exception: return e.code, raw[:200]
+s,p=call("POST","/api/products",{"name":"DelMe6","unit_price_cents":500,"vat_rate":10},OWNER)
+print("create product", s, p["id"])
+s,d=call("DELETE",f"/api/products/{p['id']}",{"x":1},OWNER)
+print("delete product", s)
+s,logs=call("GET",f"/api/audit-logs?entity_type=product&entity_id={p['id']}",None,OWNER)
+print("product entries", [(x["action"], "after=None" if x["after"] is None else "set", "before set" if x["before"] else "before None") for x in logs])
+
+s,c=call("POST","/api/clients",{"name":"DelClient6","email":"","country":"FR"},OWNER)
+print("create client", s, c["id"])
+s,d=call("DELETE",f"/api/clients/{c['id']}",{"x":1},OWNER)
+print("delete client", s)
+s,logs=call("GET",f"/api/audit-logs?entity_type=client&entity_id={c['id']}",None,OWNER)
+print("client entries", [(x["action"], x["after"] is None) for x in logs])
+
+# page check
+import urllib.request as u
+for path in ("/audit-logs",):
+    try:
+        with u.urlopen(BASE+path) as r:
+            html=r.read().decode(); print(path, r.status, "audit-logs-table" in html)
+    except urllib.error.HTTPError as e:
+        print(path, e.code, e.read().decode()[:200])
+
+# stock qty after invoice in earlier test: product deleted; recreate flow quickly
+s,prod=call("POST","/api/products",{"name":"Stock6","unit_price_cents":100,"vat_rate":20,"track_stock":True,"allow_backorder":False},OWNER)
+print("stock product", s, prod)
+s,cl=call("POST","/api/clients",{"name":"StockClient6","email":"","country":"FR"},OWNER)
+s,mv=call("POST","/api/stock-movements",{"product_id":prod["id"],"type":"in","quantity":10},OWNER)
+print("movement", s, mv)
+s,q=call("POST","/api/quotes",{"client_id":cl["id"],"lines":[{"product_id":prod["id"],"quantity":3}]},OWNER)
+print("quote", s)
+s,t=call("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},OWNER)
+s,t=call("POST",f"/api/quotes/{q['id']}/transition",{"to":"accepted"},OWNER)
+s,inv=call("POST","/api/invoices",{"quote_id":q["id"]},OWNER)
+print("invoice", s, inv["number"] if isinstance(inv,dict) else inv)
+s,pp=call("GET",f"/api/products/{prod['id']}",None,OWNER)
+print("product after invoice stock_qty", pp["stock_qty"], "(expect 7)")
+s,logs=call("GET",f"/api/audit-logs?entity_type=invoice&entity_id={inv['id']}",None,OWNER)
+print("invoice entries", [(x["action"],) for x in logs], "(expect only create; stock movement not audited)")
+EOF
+create product 201 834c13c5-b1a3-43c6-8946-3f615d24fb74
+delete product 204
+product entries [('create', 'set', 'before None'), ('delete', 'after=None', 'before set')]
+create client 201 342dc56a-be94-4d07-a5ca-44423e2e3f2a
+delete client 204
+client entries [('create', False), ('delete', True)]
+/audit-logs 200 True
+stock product 201 {'id': 'e18d764c-438f-4fbd-81ea-0800eeb7c72f', 'name': 'Stock6', 'unit_price_cents': 100, 'vat_rate': 20, 'sku': None, 'track_stock': True, 'allow_backorder': False, 'stock_qty': 0}
+movement 201 {'id': 'e4bf36dd-9dbb-4a54-b60d-768cbb68ec6d', 'product_id': 'e18d764c-438f-4fbd-81ea-0800eeb7c72f', 'type': 'in', 'quantity': 10, 'stock_after': 10, 'reference_type': None, 'reference_id': None, 'note': None, 'created_at': '2026-12-22T07:07:40.996739Z'}
+quote 201
+invoice 201 INV-2026-0002
+product after invoice stock_qty 7 (expect 7)
+invoice entries [('create',)] (expect only create; stock movement not audited)
+[0m
+Delete audit entries are correct now, invoice numbering continues (INV-2026-0002), and stock movements from invoicing aren't audited separately. Final checks: restart persistence, cross-tenant isolation, and a clean `./verify.sh`.
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+def call(method, path, body=None, token=None):
+    req=urllib.request.Request(BASE+path, method=method)
+    data=None
+    if body is not None:
+        data=json.dumps(body).encode(); req.add_header("Content-Type","application/json")
+    if token: req.add_header("Authorization", "Bearer "+token)
+    try:
+        with urllib.request.urlopen(req, data=data) as r:
+            raw=r.read().decode(); return r.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode()
+        try: return e.code, json.loads(raw)
+        except Exception: return e.code, raw[:200]
+# second org isolation
+s,reg2=call("POST","/api/auth/register",{"email":"other6@example.com","password":"password123","organization_name":"Other Six"})
+O2=reg2["token"]
+s,logs=call("GET","/api/audit-logs",None,O2)
+print("other org audit logs (expect [])", s, logs)
+s,users=call("GET","/api/users",None,O2)
+print("other org users (expect only itself)", s, [(u["email"],u["role"]) for u in users])
+# unauthenticated
+s,r=call("GET","/api/audit-logs",None,None)
+print("no token audit (expect 401)", s, r)
+s,r=call("GET","/api/users",None,None)
+print("no token users (expect 401)", s, r)
+EOF
+docker compose restart app >/dev/null 2>&1; sleep 5; curl -s -w '\n%{http_code}\n' http://localhost:3000/health
+other org audit logs (expect []) 200 []
+other org users (expect only itself) 200 [('other6@example.com', 'owner')]
+no token audit (expect 401) 401 {'error': 'unauthorized', 'message': 'Missing or invalid token.'}
+no token users (expect 401) 401 {'error': 'unauthorized', 'message': 'Missing or invalid token.'}
+{"status": "ok"}
+200
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+BASE="http://localhost:3000"
+T=json.load(open("/tmp/tokens.json"))
+req=urllib.request.Request(BASE+"/api/audit-logs", method="GET")
+req.add_header("Authorization","Bearer "+T["owner"])
+try:
+    with urllib.request.urlopen(req) as r:
+        logs=json.loads(r.read().decode()); print("after restart, audit entries:", len(logs), "(data survived restart)")
+except urllib.error.HTTPError as e:
+    print("ERR", e.code, e.read().decode()[:200])
+EOF
+./verify.sh 2>&1 | tail -5
+after restart, audit entries: 22 (data survived restart)
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+Everything checks out. One last sanity pass: confirm the dev server on browser-facing pages still works and `git status` shows only the step-6 changes.
+[0m$ [0mgit status --short; curl -s http://localhost:3000/audit-logs | head -3
+M app/__pycache__/urls.cpython-313.pyc
+ M app/urls.py
+ M core/__pycache__/models.cpython-313.pyc
+ M core/__pycache__/views.cpython-313.pyc
+ M core/models.py
+ M core/views.py
+?? core/migrations/0006_rbac_audit.py
+?? core/migrations/__pycache__/0006_rbac_audit.cpython-313.pyc
+?? specs/steps/step_06_rbac_audit.md
+?? templates/audit-logs.html
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Audit logs — Invoicing SaaS</title></head>
+[0m
+[0m# [0mTodos
+[✓] Add AuditLog model + migration 0006 (existing users stay owner)
+[✓] Enforce RBAC matrix in all views (403 before body/entity validation)
+[✓] Add POST/GET /api/users and GET /api/audit-logs (+405), /audit-logs page
+[✓] Audit every create/update/delete/transition/payment/user-create in views
+[✓] Run ./verify.sh, build, curl-test matrix + audit behavior
+[0m
+Step 6 is implemented and verified.
+
+## What was done
+
+- **Roles & users** (`core/models.py`, `core/migrations/0006_rbac_audit.py`): the `role` field already existed (default `owner`); migration 0006 enforces that invariant and creates the `core_auditlog` table. `POST /api/users` (owner only, same validation as registration, duplicate → `409 email_taken`, invalid role → `422`) and `GET /api/users` (owner only) added; created users log in via the existing login and report their role in `/api/auth/me`.
+- **RBAC matrix** (`core/views.py`): role checks run **before** body parsing and entity lookup on every gated route, returning `403 forbidden` — sales can't write products/invoices/payments/stock/users/audit; accountant can't write quotes/transitions/users. Clients remain writable by all roles; all reads stay open (except audit logs and user management).
+- **Audit log**: one entry per successful create/update/delete on clients & products, create/update/transition on quotes, create/payment on invoices (invoice before/after snapshots), and user creation via `POST /api/users` (self-registration excluded). Entries are written inside each action's transaction, so rejected actions (overpayment, invalid transition, bad body) leave nothing; side effects (stock movements from invoicing, quote-invoiced marking) are not audited separately. `GET /api/audit-logs` (owner/accountant, creation order, `entity_type`/`entity_id` filters); `POST/PUT/PATCH/DELETE` on the collection and `DELETE` on an entry return `405` and change nothing.
+- **Page** `/audit-logs` added with `data-testid="audit-logs-table"`.
+
+Bug found and fixed during testing: Django clears the PK after `.delete()`, which initially wrote `entity_id="None"` for delete entries — ids are now captured before deletion.
+
+## Verification
+
+- `./verify.sh` → exit 0 (ruff + format + `manage.py check` clean).
+- `docker compose up -d --build` → `/health` 200, migration 0006 applied automatically.
+- Full curl exercise: owner creates accountant + sales users (duplicate/invalid role handled), each role's allowed/forbidden actions across clients, products, quotes, transitions, invoices, payments, stock movements, and audit reads; audit contents (actions, actors, before/after, filters, ordering), 405s, no entries from failed actions, cross-tenant isolation, and persistence across `docker compose restart app` — all correct, with earlier-step behavior (numbering, stock, multi-quote invoices) intact.

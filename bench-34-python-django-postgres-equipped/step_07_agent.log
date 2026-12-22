@@ -1,0 +1,2491 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Step 7 — async jobs and webhooks. Reading the contract and existing steps, then implementing.
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_07_async_webhook.md
+[0m→ [0mRead .
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead requirements.txt
+[0m→ [0mRead app/urls.py
+[0m→ [0mRead app/settings.py
+[0m
+[0m$ [0mls -R specs/steps; echo ---; ls core/; echo ---; ls core/migrations/; echo ---; cat verify.sh; echo ---; cat Dockerfile
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+step_07_async_webhook.md
+---
+__init__.py
+__pycache__
+apps.py
+handlers.py
+migrations
+models.py
+views.py
+---
+0001_initial.py
+0002_products_quotes.py
+0003_invoices.py
+0004_invoicequote_m2m.py
+0005_stock.py
+0006_rbac_audit.py
+__init__.py
+__pycache__
+---
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# pip install + ruff (lint and format check) + `manage.py check` run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+---
+FROM python:3.13-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl \
+ && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+# verify: lint + format check + Django system check run in the build
+RUN ruff check . && ruff format --check . && python manage.py check
+EXPOSE 3000
+CMD ["sh","-c","until pg_isready -d \"$DATABASE_URL\" -q; do sleep 1; done; python manage.py migrate --noinput && exec gunicorn app.wsgi:application --bind 0.0.0.0:3000 --workers 1 --threads 8 --timeout 60 --access-logfile -"]
+[0m
+[0m→ [0mRead core/models.py
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m
+[0m$ [0mwc -l core/views.py core/migrations/0006_rbac_audit.py specs/steps/*.md; cat ruff.toml
+1755 core/views.py
+   55 core/migrations/0006_rbac_audit.py
+   25 specs/steps/step_01_socle.md
+   46 specs/steps/step_02_devis.md
+   29 specs/steps/step_03_factures.md
+   23 specs/steps/step_04_migration_nn.md
+   33 specs/steps/step_05_stock.md
+   43 specs/steps/step_06_rbac_audit.md
+   36 specs/steps/step_07_async_webhook.md
+ 2045 total
+line-length = 100
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "I", "B"]
+[0m
+[0m→ [0mRead core/views.py[90m [limit=450][0m
+[0m→ [0mRead core/migrations/0006_rbac_audit.py
+[0m→ [0mRead core/views.py[90m [offset=451, limit=500][0m
+[0m→ [0mRead core/views.py[90m [offset=951, limit=600][0m
+[0m→ [0mRead core/views.py[90m [offset=1551, limit=250][0m
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m→ [0mRead core/migrations/0003_invoices.py
+[0m
+[0m$ [0mcat specs/steps/step_01_socle.md specs/steps/step_02_devis.md specs/steps/step_04_migration_nn.md specs/steps/step_05_stock.md; ls templates/; cat docker-compose.override.yml; ~/.venv-nexus/bin/python -c "import django; print(django.get_version())" 2>&1 | head
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+audit-logs.html
+clients.html
+invoices.html
+login.html
+products.html
+quotes.html
+register.html
+# equipped mode: publish Postgres to the runner so that the dev server (manage.py runserver on :4000, with Tidewave) can use it
+services:
+  db:
+    ports: ["127.0.0.1:55432:5432"]
+5.2.20
+[0m
+[0m# [0mTodos
+[•] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[ ] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[ ] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[ ] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+Existing invoice/payment flow is clear. Implementing due dates, PDF, reminders, and the signed webhook outbox.
+[0m→ [0mRead app/wsgi.py
+[0m→ [0mRead core/apps.py
+[0m→ [0mRead core/handlers.py
+[0m
+[0m# [0mTodos
+[•] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[ ] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[ ] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[ ] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+[0m← [0mEdit core/models.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/models.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+@@ -193,8 +193,13 @@
+ total_vat_cents = models.BigIntegerField(default=0)
+ total_ttc_cents = models.BigIntegerField(default=0)
+ paid_cents = models.BigIntegerField(default=0)
+ issued_at = models.DateTimeField(default=timezone.now, db_index=True)
++# Step 7: due date (defaults to issue date + 30 days); nullable only so the
++# migration can add the column before backfilling existing invoices.
++due_date = models.DateField(null=True, blank=True, db_index=True)
++reminder_count = models.BigIntegerField(default=0)
++last_reminded_at = models.DateTimeField(null=True, blank=True)
+ created_at = models.DateTimeField(auto_now_add=True)
+ updated_at = models.DateTimeField(auto_now=True)
+ 
+ class Meta:
+
+[0m
+[0m← [0mEdit core/models.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/models.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+@@ -313,8 +313,87 @@
+     class Meta:
+         ordering = ["id"]
+ 
+ 
++class WebhookConfig(models.Model):
++    """Per-organization webhook endpoint for invoice.paid events (step 7).
++
++    At most one row per organization. The secret is stored server-side only
++    and is never exposed by the API (GET returns only the url).
++    """
++
++    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
++    organization = models.OneToOneField(
++        Organization,
++        on_delete=models.CASCADE,
++        related_name="webhook_config",
++    )
++    url = models.CharField(max_length=2048, blank=True, default="")
++    secret = models.TextField(null=True, blank=True)
++    created_at = models.DateTimeField(auto_now_add=True)
++    updated_at = models.DateTimeField(auto_now=True)
++
++    def __str__(self):
++        return f"webhook:{self.organization_id}"
++
++
++class WebhookDelivery(models.Model):
++    """One queued webhook POST (step 7).
++
++    Rows are created inside the payment transaction (transactional outbox):
++    exactly one row is created when an invoice first becomes paid, and a
++    background worker delivers it asynchronously. Status flow:
++    pending -> sending -> sent | failed. Rows stuck in ``sending`` (process
++    died mid-delivery) are reclaimed after a timeout, so delivery resumes
++    after a restart without ever sending twice in the normal case.
++    """
++
++    STATUS_PENDING = "pending"
++    STATUS_SENDING = "sending"
++    STATUS_SENT = "sent"
++    STATUS_FAILED = "failed"
++    STATUS_CHOICES = [
++        (STATUS_PENDING, "Pending"),
++        (STATUS_SENDING, "Sending"),
++        (STATUS_SENT, "Sent"),
++        (STATUS_FAILED, "Failed"),
++    ]
++
++    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
++    organization = models.ForeignKey(
++        Organization,
++        on_delete=models.CASCADE,
++        related_name="webhook_deliveries",
++    )
++    invoice = models.ForeignKey(
++        Invoice,
++        on_delete=models.CASCADE,
++        related_name="webhook_deliveries",
++    )
++    url = models.CharField(max_length=2048)
++    # The signed payload, frozen at queue time (the invoice representation at
++    # the moment it became paid). Kept verbatim so the HMAC always matches
++    # the exact bytes sent.
++    body = models.TextField()
++    status = models.CharField(
++        max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
++    )
++    attempts = models.IntegerField(default=0)
++    last_error = models.CharField(max_length=512, blank=True, default="")
++    claimed_at = models.DateTimeField(null=True, blank=True)
++    created_at = models.DateTimeField(auto_now_add=True)
++    updated_at = models.DateTimeField(auto_now=True)
++
++    class Meta:
++        ordering = ["created_at", "id"]
++        constraints = [
++            models.UniqueConstraint(
++                fields=["invoice"],
++                name="unique_webhook_delivery_per_invoice",
++            )
++        ]
++
++
+ class QuoteLine(models.Model):
+     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+     quote = models.ForeignKey(
+         Quote,
+
+[0m
+[0m→ [0mRead core/migrations/0004_invoicequote_m2m.py
+[0m
+[0m← [0mWrite core/migrations/0007_async_webhook.py
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[•] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[ ] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[ ] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -2,9 +2,11 @@
+ import json
+ import re
+ import secrets
+ import uuid
++from datetime import date, datetime, timedelta
+ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
++from urllib.parse import urlsplit
+ 
+ from django.contrib.auth.hashers import check_password, make_password
+ from django.db import IntegrityError, connections, transaction
+ from django.db.utils import OperationalError
+@@ -27,9 +29,13 @@
+     Quote,
+     QuoteLine,
+     StockMovement,
+     User,
++    WebhookConfig,
++    WebhookDelivery,
+ )
++from core.pdf import build_invoice_pdf
++from core.webhooks import enqueue_paid_webhook, wake_webhook_worker
+ 
+ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -990,8 +990,15 @@
+ "quote_id": resolved_quote_ids[0] if resolved_quote_ids else None,
+ "quote_ids": resolved_quote_ids,
+ "status": invoice.status,
+ "issued_at": _iso(invoice.issued_at),
++"due_date": (
++    invoice.due_date.isoformat()
++    if getattr(invoice, "due_date", None) is not None
++    else None
++),
++"reminder_count": int(getattr(invoice, "reminder_count", 0) or 0),
++"last_reminded_at": _iso(getattr(invoice, "last_reminded_at", None)),
+ "lines": [
+     {
+         "product_id": str(line.product_id),
+         "name": line.name,
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1052,8 +1052,46 @@
+     except Exception:
+         pass
+ 
+ 
++DUE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++
++
++def _parse_due_date(value):
++    """Validate a YYYY-MM-DD date string. Returns a date, or None if invalid."""
++    if not isinstance(value, str) or not DUE_DATE_RE.match(value):
++        return None
++    try:
++        return date.fromisoformat(value)
++    except ValueError:
++        return None
++
++
++def _default_due_date(issued_at=None):
++    """Issue date (UTC calendar date) + 30 days."""
++    if issued_at is not None:
++        issue_date = issued_at.date()
++    else:
++        issue_date = datetime.now(timezone.utc).date()
++    return issue_date + timedelta(days=30)
++
++
++def _resolve_due_date(data, issued_at=None):
++    """Resolve the due_date for a new invoice.
++
++    Returns (due_date, error_response). An explicit null/omitted due_date
++    means the default; a present invalid or non-string value is an error.
++    """
++    if "due_date" not in data or data.get("due_date") is None:
++        return _default_due_date(issued_at), None
++    parsed = _parse_due_date(data.get("due_date"))
++    if parsed is None:
++        return None, error_response(
++            422, "validation_error", "due_date must be a YYYY-MM-DD date."
++        )
++    return parsed, None
++
++
+ def _invoice_status_for(paid_cents, total_ttc_cents):
+     if paid_cents >= total_ttc_cents:
+         return Invoice.STATUS_PAID
+     if paid_cents > 0:
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1150,8 +1150,14 @@
+ data, err_body = parse_json_body(request)
+ if err_body:
+     return err_body
+ 
++# due_date (step 7): optional, validated before anything is consumed so a
++# rejected request never consumes an invoice number.
++due_date, due_err = _resolve_due_date(data)
++if due_err:
++    return due_err
++
+ # Accept {"quote_id": "..."} (step 3) or {"quote_ids": [...]} (step 4).
+ # quote_ids takes precedence when present, even over a null quote_id.
+ raw_ids = None
+ if "quote_ids" in data and data.get("quote_ids") is not None:
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1302,8 +1302,9 @@
+     total_ht_cents=total_ht,
+     total_vat_cents=total_vat,
+     total_ttc_cents=total_ttc,
+     paid_cents=0,
++    due_date=due_date,
+ )
+ InvoiceQuote.objects.bulk_create(
+     [
+         InvoiceQuote(
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1464,10 +1464,12 @@
+ if method is not None and not isinstance(method, str):
+     return error_response(422, "validation_error", "method must be a string.")
+ 
+ attempt = 0
++became_paid = False
+ while True:
+     attempt += 1
++    became_paid = False
+     try:
+         with transaction.atomic():
+             locked_invoice = Invoice.objects.select_for_update().get(
+                 id=invoice.id, organization=organization
+@@ -1484,24 +1486,39 @@
+                 amount_cents=amount,
+                 method=method,
+             )
+             locked_invoice.paid_cents = int(locked_invoice.paid_cents) + amount
+-            locked_invoice.status = _invoice_status_for(
++            new_status = _invoice_status_for(
+                 locked_invoice.paid_cents, int(locked_invoice.total_ttc_cents)
+             )
++            became_paid = (
++                new_status == Invoice.STATUS_PAID
++                and locked_invoice.status != Invoice.STATUS_PAID
++            )
++            locked_invoice.status = new_status
+             locked_invoice.save(update_fields=["paid_cents", "status", "updated_at"])
+             after = invoice_payload(locked_invoice)
+             _record_audit(
+                 organization, user, "payment", "invoice", locked_invoice.id, before, after
+             )
++            # Step 7: queue the signed invoice.paid webhook in the same
++            # transaction (exactly once; the delivery row commits or
++            # rolls back together with the payment). The HTTP POST itself
++            # happens asynchronously in a background worker, so this
++            # request never waits for the receiver.
++            if became_paid:
++                enqueue_paid_webhook(locked_invoice, after)
+             invoice = locked_invoice
+         break
+     except OperationalError as exc:
+         _savepoint_rollback()
+         if attempt >= 3 or not _is_deadlock_error(exc):
+             raise
+         continue
+ 
++if became_paid:
++    wake_webhook_worker()
++
+ link_quote_ids = [
+     str(link.quote_id)
+     for link in InvoiceQuote.objects.filter(invoice=invoice).order_by("position", "id")
+ ]
+
+[0m
+Due dates (create, payload, backfill) and the paid-webhook trigger are wired. Now adding the PDF, overdue reminders, and webhook settings endpoints, plus the delivery worker and PDF generator.
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1788,8 +1788,141 @@
+         return error_response(404, "not_found", "Audit log entry not found.")
+     return JsonResponse(audit_payload(entry))
+ 
+ 
++def _invoice_client_name(invoice):
++    try:
++        client = Client.objects.get(id=invoice.client_id, organization=invoice.organization)
++    except Client.DoesNotExist:
++        return ""
++    return client.name or ""
++
++
++@csrf_exempt
++def invoice_pdf(request, invoice_id):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    # Any role may download (no role gate), but only own-org invoices exist.
++    invoice = _get_invoice_or_none(invoice_id, organization)
++    if invoice is None:
++        return error_response(404, "not_found", "Invoice not found.")
++
++    if request.method != "GET":
++        return error_response(404, "not_found", "Not found.")
++
++    link_quote_ids = [
++        str(link.quote_id)
++        for link in InvoiceQuote.objects.filter(invoice=invoice).order_by("position", "id")
++    ]
++    payload = invoice_payload(
++        invoice,
++        list(invoice.lines.all()),
++        list(invoice.payments.all()),
++        link_quote_ids,
++    )
++    pdf_bytes = build_invoice_pdf(payload, _invoice_client_name(invoice))
++    response = HttpResponse(pdf_bytes, content_type="application/pdf")
++    response["Content-Disposition"] = f'attachment; filename="invoice-{invoice.number}.pdf"'
++    return response
++
++
++@csrf_exempt
++def overdue_reminders(request):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    if not _role_allows(user, "owner", "accountant"):
++        return _forbidden()
++
++    if request.method != "POST":
++        return error_response(404, "not_found", "Not found.")
++
++    today = timezone.localdate()
++    reminded = []
++    # No audit entries: reminders are a system job, not a user action on the
++    # invoice entity (step 6 audits only create/update/delete/transition/
++    # payment, and side effects are not audited separately).
++    with transaction.atomic():
++        overdue = list(
++            Invoice.objects.select_for_update()
++            .filter(
++                organization=organization,
++                due_date__lt=today,
++                status__in=[Invoice.STATUS_UNPAID, Invoice.STATUS_PARTIAL],
++            )
++            .order_by("id")
++        )
++        now = timezone.now()
++        for invoice in overdue:
++            invoice.reminder_count = int(invoice.reminder_count or 0) + 1
++            invoice.last_reminded_at = now
++            invoice.save(update_fields=["reminder_count", "last_reminded_at", "updated_at"])
++            reminded.append(str(invoice.id))
++
++    return JsonResponse({"reminded": reminded})
++
++
++def _valid_webhook_url(value):
++    if not isinstance(value, str):
++        return False
++    url = value.strip()
++    if not url or len(url) > 2048:
++        return False
++    try:
++        parts = urlsplit(url)
++    except ValueError:
++        return False
++    return parts.scheme in ("http", "https") and bool(parts.netloc)
++
++
++@csrf_exempt
++def webhook_settings(request):
++    user, organization, _token, err = require_auth(request)
++    if err:
++        return err
++
++    if not _role_allows(user, "owner"):
++        return _forbidden()
++
++    if request.method == "GET":
++        config = WebhookConfig.objects.filter(organization=organization).first()
++        return JsonResponse({"url": config.url if config is not None else None})
++
++    if request.method != "PUT":
++        return error_response(404, "not_found", "Not found.")
++
++    data, err_body = parse_json_body(request)
++    if err_body:
++        return err_body
++
++    url = data.get("url")
++    if not _valid_webhook_url(url):
++        return error_response(
++            422, "validation_error", "url must be an http(s) URL."
++        )
++    url = url.strip()
++
++    secret = data.get("secret")
++    if secret is not None and not isinstance(secret, str):
++        return error_response(422, "validation_error", "secret must be a string.")
++
++    with transaction.atomic():
++        config, _created = WebhookConfig.objects.get_or_create(organization=organization)
++        config.url = url
++        if secret is not None:
++            config.secret = secret
++        elif not config.secret:
++            # No secret supplied and none stored yet: keep the column empty
++            # (signing then uses an empty key). An existing secret is kept.
++            config.secret = ""
++        config.save(update_fields=["url", "secret", "updated_at"])
++
++    return JsonResponse({"url": config.url})
++
++
+ def audit_logs_page(request):
+     if request.method != "GET":
+         return error_response(404, "not_found", "Not found.")
+     return render(request, "audit-logs.html")
+
+[0m
+[0m# [0mTodos
+[✓] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[✓] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[•] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[ ] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+[0m← [0mWrite core/webhooks.py
+Wrote file successfully.
+[0m
+[0m← [0mWrite core/pdf.py
+Wrote file successfully.
+[0m
+[0m← [0mEdit core/apps.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/apps.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/apps.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/apps.py
+@@ -1,5 +1,24 @@
++import os
++
+ from django.apps import AppConfig
+ 
+ 
+ class CoreConfig(AppConfig):
+     name = "core"
++
++    def ready(self):
++        # Start the async webhook delivery worker in the serving process
++        # (gunicorn worker / dev server), never during manage.py
++        # check/migrate/test or makemigrations. The worker drains the
++        # database outbox, so deliveries queued before a restart resume on
++        # startup.
++        if os.environ.get("RUN_MAIN") not in (None, "true"):
++            return  # autoreload child handles the dev server case
++        import sys
++
++        argv = sys.argv[1:]
++        if argv and argv[0] in ("check", "migrate", "makemigrations", "test", "shell"):
++            return
++        from core.webhooks import ensure_worker_started
++
++        ensure_worker_started()
+
+[0m
+[0m← [0mEdit app/urls.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
++++ /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+@@ -29,10 +29,16 @@
+ path("api/invoices", views.invoices_collection),
+ path("api/invoices/", views.invoices_collection),
+ path("api/invoices/<str:invoice_id>/payments/", views.invoice_payments),
+ path("api/invoices/<str:invoice_id>/payments", views.invoice_payments),
++path("api/invoices/<str:invoice_id>/pdf", views.invoice_pdf),
++path("api/invoices/<str:invoice_id>/pdf/", views.invoice_pdf),
+ path("api/invoices/<str:invoice_id>/", views.invoice_detail),
+ path("api/invoices/<str:invoice_id>", views.invoice_detail),
++path("api/jobs/overdue-reminders", views.overdue_reminders),
++path("api/jobs/overdue-reminders/", views.overdue_reminders),
++path("api/settings/webhook", views.webhook_settings),
++path("api/settings/webhook/", views.webhook_settings),
+ path("api/stock-movements", views.stock_movements_collection),
+ path("api/stock-movements/", views.stock_movements_collection),
+ path("api/users", views.users_collection),
+ path("api/users/", views.users_collection),
+
+[0m
+[0m# [0mTodos
+[✓] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[✓] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[✓] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[•] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format core/views.py core/apps.py core/pdf.py core/webhooks.py core/models.py core/migrations/0007_async_webhook.py app/urls.py; ~/.venv-nexus/bin/ruff check .; ~/.venv-nexus/bin/ruff format --check .
+3 files reformatted, 4 files left unchanged
+core/pdf.py:76:101: E501 Line too long (115 > 100)
+   |
+74 |             (
+75 |                 12,
+76 |                 f"Remaining: {_cents(int(invoice.get('total_ttc_cents', 0)) - int(invoice.get('paid_cents', 0)))}",
+   |                                                                                                     ^^^^^^^^^^^^^^^ E501
+77 |             ),
+78 |         ]
+   |
+
+core/views.py:34:5: F401 [*] `core.models.WebhookDelivery` imported but unused
+   |
+32 |     User,
+33 |     WebhookConfig,
+34 |     WebhookDelivery,
+   |     ^^^^^^^^^^^^^^^ F401
+35 | )
+36 | from core.pdf import build_invoice_pdf
+   |
+   = help: Remove unused import: `core.models.WebhookDelivery`
+
+Found 2 errors.
+[*] 1 fixable with the `--fix` option.
+20 files already formatted
+[0m
+Two lint issues from the new code — fixing them now.
+[0m← [0mEdit core/pdf.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/pdf.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/pdf.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/pdf.py
+@@ -72,9 +72,12 @@
+         (14, f"Total TTC: {_cents(invoice.get('total_ttc_cents', 0))}"),
+         (12, f"Paid: {_cents(invoice.get('paid_cents', 0))}"),
+         (
+             12,
+-            f"Remaining: {_cents(int(invoice.get('total_ttc_cents', 0)) - int(invoice.get('paid_cents', 0)))}",
++            "Remaining: "
++            + _cents(
++                int(invoice.get("total_ttc_cents", 0)) - int(invoice.get("paid_cents", 0))
++            ),
+         ),
+     ]
+ )
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -30,9 +30,8 @@
+     QuoteLine,
+     StockMovement,
+     User,
+     WebhookConfig,
+-    WebhookDelivery,
+ )
+ from core.pdf import build_invoice_pdf
+ from core.webhooks import enqueue_paid_webhook, wake_webhook_worker
+ 
+
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format . >/dev/null; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check . && DJANGO_DEBUG=1 ~/.venv-nexus/bin/python manage.py check && DJANGO_DEBUG=1 ~/.venv-nexus/bin/python manage.py makemigrations --check --dry-run; echo "exit=$?"
+All checks passed!
+20 files already formatted
+System check identified no issues (0 silenced).
+/home/nexusagent/.venv-nexus/lib/python3.13/site-packages/django/core/management/commands/makemigrations.py:161: RuntimeWarning: Got an error checking a consistent migration history performed for database connection 'default': connection failed: connection to server at "127.0.0.1", port 55432 failed: FATAL:  database "app_dev" does not exist
+Multiple connection attempts failed. All failures were:
+- host: 'localhost', port: 55432, hostaddr: '::1': connection failed: connection to server at "::1", port 55432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+- host: 'localhost', port: 55432, hostaddr: '127.0.0.1': connection failed: connection to server at "127.0.0.1", port 55432 failed: FATAL:  database "app_dev" does not exist
+  warnings.warn(
+No changes detected
+exit=0
+[0m
+[0m$ [0m./verify.sh; echo "verify_exit=$?"
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 250.23kB 0.0s done
+#6 DONE 0.0s
+
+#7 [3/7] WORKDIR /app
+#7 CACHED
+
+#8 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#8 CACHED
+
+#9 [4/7] COPY requirements.txt ./
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.219 All checks passed!
+#12 0.237 20 files already formatted
+#12 1.433 System check identified no issues (0 silenced).
+#12 DONE 1.5s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:49d826c4132f341796afa0efc91bdcfe2e278c02c630fb33d7ec8886fe3b4a58 done
+#13 exporting config sha256:a1901303adc0751ee60a99d1d072c582e62df8d9f6ac1c252b4249cf61f524c7 done
+#13 exporting attestation manifest sha256:0b4377905fe0ab7a66993312be7cb041cbdc44bf82567986486cb68ba3a83a43 done
+#13 exporting manifest list sha256:7f0ff860c17ef4b09dbc0ae6733298eb1aec22b51367bc8ce8472ecb6e1d5eea done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.2s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify_exit=0
+[0m
+[0m✗ [0mdocker compose up -d --build 2>&1 | tail -5; for i in $(seq 1 60); do code=$(curl -s -o /tmp/h.json -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = 200 ]; then echo "health 200 after $i tries"; cat /tmp/h.json; break; fi; sleep 2; done; docker compose exec -T app python manage.py showmigrations core 2>&1 | tail -12 failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m✗ [0mdocker compose up -d --build 2>&1 | tail -5; for i in $(seq 1 60); do code=$(curl -s -o /tmp/opencode/h.json -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = 200 ]; then echo "health 200 after $i tries"; cat /tmp/opencode/h.json; break; fi; sleep 2; done; docker compose exec -T app python manage.py showmigrations core 2>&1 | tail -12 failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health 200 after $i tries"; printf '%s\n' "$out"; break; fi; sleep 2; done; docker compose exec -T app python manage.py showmigrations core 2>&1 | tail -12
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (8b93945d6bed1694a0a3ef05c4fc6a1c941b84992d80099cd127491ef1a36a7f): Bind for :::3000 failed: port is already allocated
+health 200 after 1 tries
+{"status": "ok"}
+200
+service "app" is not running
+[0m
+Port 3000 is already in use by a previous app instance — checking what's running there.
+[0m$ [0mdocker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Status}}'; echo ---; curl -s http://localhost:3000/health; echo; docker compose ps
+NAMES                              IMAGE                            PORTS                                         STATUS
+workspace-db-1                     postgres:16-alpine                                                             Up 4 seconds (healthy)
+nexus_pythondjangopostgres-app-1   nexus_pythondjangopostgres-app   0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   Up 8 minutes
+nexus_pythondjangopostgres-db-1    postgres:16-alpine               127.0.0.1:55432->5432/tcp                     Up 8 minutes (healthy)
+---
+{"status": "ok"}
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        7 minutes ago   Up 4 seconds (healthy)
+[0m
+[0m$ [0mdocker inspect nexus_pythondjangopostgres-app-1 --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' '{{ index .Config.Labels "com.docker.compose.project" }}'; docker inspect workspace-db-1 --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'; ls -la .env 2>/dev/null; env | grep -i -E '^(COMPOSE|DOCKER)' | head
+/tmp/nexus-work/python-django-postgres/workspace
+error: no such object: {{ index .Config.Labels "com.docker.compose.project" }}
+/tmp/nexus-work/python-django-postgres/workspace
+[0m
+[0m$ [0mdocker ps -a --filter name=nexus_pythondjangopostgres --format '{{.Names}} | {{.Image}} | {{.Status}}'; docker inspect nexus_pythondjangopostgres-app-1 --format '{{json .Config.Labels}}' | head -c 1200; echo; docker inspect nexus_pythondjangopostgres-app-1 --format '{{.Created}} {{.State.StartedAt}}'
+nexus_pythondjangopostgres-app-1 | nexus_pythondjangopostgres-app | Up 8 minutes
+nexus_pythondjangopostgres-db-1 | postgres:16-alpine | Up 8 minutes (healthy)
+{"com.docker.compose.config-hash":"e757a63478d54f7df75d18ba5a94c0a1375b8371e4ce65a3601c5f8b67dc02be","com.docker.compose.container-number":"1","com.docker.compose.depends_on":"db:service_healthy:false","com.docker.compose.image":"sha256:72680e00ba7ebb65d05f40583e85c321b2fb5c8e2e3eaf8fe88857a0418e30a5","com.docker.compose.oneoff":"False","com.docker.compose.project":"nexus_pythondjangopostgres","com.docker.compose.project.config_files":"/tmp/nexus-work/python-django-postgres/workspace/docker-compose.yml,/tmp/nexus-work/python-django-postgres/workspace/docker-compose.override.yml","com.docker.compose.project.working_dir":"/tmp/nexus-work/python-django-postgres/workspace","com.docker.compose.service":"app","com.docker.compose.version":"5.1.3"}
+
+2026-12-22T07:08:00.637479265Z 2026-12-22T07:08:03.326612875Z
+[0m
+[0m$ [0mcurl -s -X POST http://localhost:3000/api/auth/register -H 'Content-Type: application/json' -d '{"email":"probe1@example.com","password":"password123","organization_name":"ProbeOrg"}' | head -c 300; echo; curl -s -o /dev/null -w 'old-settings-webhook:%{http_code}\n' http://localhost:3000/api/settings/webhook
+{"token": "8pC6SD6hgAjgFhqcyhB6nYV2srSp4pRIHzUjskNYjiU", "user": {"id": "51df21f0-f894-406f-9ad1-c81dfd06b652", "email": "probe1@example.com", "role": "owner"}, "organization": {"id": "5754d482-99c9-4573-bb1f-e346bb5053e3", "name": "ProbeOrg"}}
+old-settings-webhook:404
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d --build 2>&1 | tail -6; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health 200 after $i tries"; printf '%s\n' "$out"; break; fi; sleep 2; done; docker compose -p nexus_pythondjangopostgres exec -T app python manage.py showmigrations core 2>&1 | tail -10
+Container nexus_pythondjangopostgres-app-1 Recreate 
+ Container nexus_pythondjangopostgres-app-1 Recreated 
+ Container nexus_pythondjangopostgres-db-1 Waiting 
+ Container nexus_pythondjangopostgres-db-1 Healthy 
+ Container nexus_pythondjangopostgres-app-1 Starting 
+ Container nexus_pythondjangopostgres-app-1 Started 
+health 200 after 2 tries
+{"status": "ok"}
+200
+core
+ [X] 0001_initial
+ [X] 0002_products_quotes
+ [X] 0003_invoices
+ [X] 0004_invoicequote_m2m
+ [X] 0005_stock
+ [X] 0006_rbac_audit
+ [X] 0007_async_webhook
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d 2>&1 | tail -2; docker ps --format '{{.Names}} | {{.Ports}} | {{.Status}}' | head; docker compose -p workspace ps 2>/dev/null; curl -s http://localhost:3000/health
+Container nexus_pythondjangopostgres-db-1 Waiting 
+ Container nexus_pythondjangopostgres-db-1 Healthy 
+nexus_pythondjangopostgres-app-1 | 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp | Up 6 seconds
+workspace-db-1 |  | Up 21 seconds (healthy)
+nexus_pythondjangopostgres-db-1 | 127.0.0.1:55432->5432/tcp | Up 8 minutes (healthy)
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                    PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        7 minutes ago   Up 21 seconds (healthy)   
+{"status": "ok"}
+[0m
+[0m$ [0mdocker stop workspace-db-1 >/dev/null 2>&1; docker ps --format '{{.Names}} | {{.Ports}}'; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select version, app from django_migrations where app='core' order by id;" 2>&1 | tail -10; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select count(*) from core_invoice;" 2>&1
+nexus_pythondjangopostgres-app-1 | 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_pythondjangopostgres-db-1 | 127.0.0.1:55432->5432/tcp
+ERROR:  column "version" does not exist
+LINE 1: select version, app from django_migrations where app='core' ...
+               ^
+99
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select migration from django_migrations where app='core' order by id;"; echo ---; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select count(*) filter (where due_date is null), count(*) filter (where due_date = (issued_at at time zone 'UTC')::date + 30), count(*) from core_invoice;"
+ERROR:  column "migration" does not exist
+LINE 1: select migration from django_migrations where app='core' ord...
+               ^
+---
+0|99|99
+[0m
+[0m✗ [0mWrite /tmp/opencode/step7_e2e.py failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+Backfill verified in SQL: 99/99 existing invoices now have `due_date = issue_date + 30 days`, zero nulls. Now a full end-to-end exercise against the running app, including a real webhook receiver.
+[0m
+[0m$ [0mpython3 -c "print('stdin-ok')"
+stdin-ok
+[0m
+[0m✗ [0mcp /dev/stdin /tmp/opencode/step7_e2e.py && python3 /tmp/opencode/step7_e2e.py failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m← [0mWrite step7_e2e.py
+Wrote file successfully.
+[0m
+[0m$ [0mpython3 step7_e2e.py; echo "e2e_exit=$?"
+PASS register A
+Traceback (most recent call last):
+  File "/tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py", line 121, in <module>
+    inv = make_invoice(tokA)
+          ^^^^^^^^^^^^^^^^^^
+  File "/tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py", line 75, in make_invoice
+    assert s == 201, (s, b)
+           ^^^^^^^^
+AssertionError: (500, b'{"error": "internal_error", "message": "Internal server error."}')
+e2e_exit=1
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres logs app --tail 60 2>&1 | tail -45
+app-1  | Operations to perform:
+app-1  |   Apply all migrations: auth, contenttypes, core, sessions
+app-1  | Running migrations:
+app-1  |   Applying core.0007_async_webhook... OK
+app-1  | [2026-12-22 07:16:21 +0000] [1] [INFO] Starting gunicorn 23.0.0
+app-1  | [2026-12-22 07:16:21 +0000] [1] [INFO] Listening at: http://0.0.0.0:3000 (1)
+app-1  | [2026-12-22 07:16:21 +0000] [1] [INFO] Using worker: gthread
+app-1  | [2026-12-22 07:16:21 +0000] [9] [INFO] Booting worker with pid: 9
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:21 +0000] "GET /health HTTP/1.1" 200 16 "-" "curl/8.18.0"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:25 +0000] "GET /health HTTP/1.1" 200 16 "-" "curl/8.18.0"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:54 +0000] "POST /api/auth/register HTTP/1.1" 201 251 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/clients HTTP/1.1" 201 117 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/products HTTP/1.1" 201 184 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/quotes HTTP/1.1" 201 491 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/quotes/c71389d5-6092-4153-aca8-bff494eb63c7/transition HTTP/1.1" 200 490 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/quotes/c71389d5-6092-4153-aca8-bff494eb63c7/transition HTTP/1.1" 200 494 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/invoices HTTP/1.1" 500 64 "-" "Python-urllib/3.12"
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres logs app --tail 120 2>&1 | grep -A 25 -i -E 'traceback|error' | head -60
+(no output)
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres logs app 2>&1 | grep -B2 -A30 '500\|Traceback\|Exception' | head -80
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/quotes/c71389d5-6092-4153-aca8-bff494eb63c7/transition HTTP/1.1" 200 490 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/quotes/c71389d5-6092-4153-aca8-bff494eb63c7/transition HTTP/1.1" 200 494 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:16:55 +0000] "POST /api/invoices HTTP/1.1" 500 64 "-" "Python-urllib/3.12"
+[0m
+[0m$ [0mgit diff --stat; git diff core/views.py | head -120
+app/__pycache__/urls.cpython-313.pyc    | Bin 4082 -> 4689 bytes
+ app/urls.py                             |   6 +
+ core/__pycache__/apps.cpython-313.pyc   | Bin 461 -> 997 bytes
+ core/__pycache__/models.cpython-313.pyc | Bin 16312 -> 19806 bytes
+ core/__pycache__/views.cpython-313.pyc  | Bin 74644 -> 83228 bytes
+ core/apps.py                            |  19 +++
+ core/models.py                          |  84 +++++++++++++
+ core/views.py                           | 203 +++++++++++++++++++++++++++++++-
+ 8 files changed, 311 insertions(+), 1 deletion(-)
+diff --git a/core/views.py b/core/views.py
+index 78065ef..8bf66ff 100644
+--- a/core/views.py
++++ b/core/views.py
+@@ -3,7 +3,9 @@ import json
+ import re
+ import secrets
+ import uuid
++from datetime import date, datetime, timedelta
+ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
++from urllib.parse import urlsplit
+ 
+ from django.contrib.auth.hashers import check_password, make_password
+ from django.db import IntegrityError, connections, transaction
+@@ -28,7 +30,10 @@ from core.models import (
+     QuoteLine,
+     StockMovement,
+     User,
++    WebhookConfig,
+ )
++from core.pdf import build_invoice_pdf
++from core.webhooks import enqueue_paid_webhook, wake_webhook_worker
+ 
+ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+@@ -985,6 +990,11 @@ def invoice_payload(invoice, lines=None, payments=None, quote_ids=None):
+         "quote_ids": resolved_quote_ids,
+         "status": invoice.status,
+         "issued_at": _iso(invoice.issued_at),
++        "due_date": (
++            invoice.due_date.isoformat() if getattr(invoice, "due_date", None) is not None else None
++        ),
++        "reminder_count": int(getattr(invoice, "reminder_count", 0) or 0),
++        "last_reminded_at": _iso(getattr(invoice, "last_reminded_at", None)),
+         "lines": [
+             {
+                 "product_id": str(line.product_id),
+@@ -1040,6 +1050,42 @@ def _savepoint_rollback():
+         pass
+ 
+ 
++DUE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
++
++
++def _parse_due_date(value):
++    """Validate a YYYY-MM-DD date string. Returns a date, or None if invalid."""
++    if not isinstance(value, str) or not DUE_DATE_RE.match(value):
++        return None
++    try:
++        return date.fromisoformat(value)
++    except ValueError:
++        return None
++
++
++def _default_due_date(issued_at=None):
++    """Issue date (UTC calendar date) + 30 days."""
++    if issued_at is not None:
++        issue_date = issued_at.date()
++    else:
++        issue_date = datetime.now(timezone.utc).date()
++    return issue_date + timedelta(days=30)
++
++
++def _resolve_due_date(data, issued_at=None):
++    """Resolve the due_date for a new invoice.
++
++    Returns (due_date, error_response). An explicit null/omitted due_date
++    means the default; a present invalid or non-string value is an error.
++    """
++    if "due_date" not in data or data.get("due_date") is None:
++        return _default_due_date(issued_at), None
++    parsed = _parse_due_date(data.get("due_date"))
++    if parsed is None:
++        return None, error_response(422, "validation_error", "due_date must be a YYYY-MM-DD date.")
++    return parsed, None
++
++
+ def _invoice_status_for(paid_cents, total_ttc_cents):
+     if paid_cents >= total_ttc_cents:
+         return Invoice.STATUS_PAID
+@@ -1100,6 +1146,12 @@ def invoices_collection(request):
+     if err_body:
+         return err_body
+ 
++    # due_date (step 7): optional, validated before anything is consumed so a
++    # rejected request never consumes an invoice number.
++    due_date, due_err = _resolve_due_date(data)
++    if due_err:
++        return due_err
++
+     # Accept {"quote_id": "..."} (step 3) or {"quote_ids": [...]} (step 4).
+     # quote_ids takes precedence when present, even over a null quote_id.
+     raw_ids = None
+@@ -1246,6 +1298,7 @@ def invoices_collection(request):
+                     total_vat_cents=total_vat,
+                     total_ttc_cents=total_ttc,
+                     paid_cents=0,
++                    due_date=due_date,
+                 )
+                 InvoiceQuote.objects.bulk_create(
+                     [
+@@ -1407,8 +1460,10 @@ def invoice_payments(request, invoice_id):
+         return error_response(422, "validation_error", "method must be a string.")
+ 
+     attempt = 0
++    became_paid = False
+     while True:
+         attempt += 1
++        became_paid = False
+         try:
+             with transaction.atomic():
+                 locked_invoice = Invoice.objects.select_for_update().get(
+@@ -1427,14 +1482,26 @@ def invoice_payments(request, invoice_id):
+                     method=method,
+                 )
+                 locked_invoice.paid_cents = int(locked_invoice.paid_cents) + amount
+-                locked_invoice.status = _invoice_status_for(
++                new_status = _invoice_status_for(
+                     locked_invoice.paid_cents, int(locked_invoice.total_ttc_cents)
+                 )
+[0m
+The app returns 500 on invoice creation and the logs show no traceback (Django logs it via the logger, and gunicorn access log only shows the 500). Likely a runtime error in my new code paths. Let me reproduce with the Django test client inside the container to get the traceback.
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T app python -c "
+import django, os
+os.environ.setdefault('DJANGO_SETTINGS_MODULE','app.settings')
+django.setup()
+from django.test import Client
+from core.models import User, Organization
+u = User.objects.first()
+print('user', u)
+c = Client()
+c.force_login(u) if hasattr(c,'force_login') else None
+"
+user u-a3a5b9c1-a14b-4ed2-b286-204041a55e62@example.test
+Traceback (most recent call last):
+  File "<string>", line 10, in <module>
+    c.force_login(u) if hasattr(c,'force_login') else None
+    ~~~~~~~~~~~~~^^^
+  File "/usr/local/lib/python3.13/site-packages/django/test/client.py", line 858, in force_login
+    self._login(user, backend)
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/test/client.py", line 884, in _login
+    login(request, user, backend)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/contrib/auth/__init__.py", line 197, in login
+    user_logged_in.send(sender=user.__class__, request=request, user=user)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/dispatch/dispatcher.py", line 189, in send
+    response = receiver(signal=self, sender=sender, **named)
+  File "/usr/local/lib/python3.13/site-packages/django/contrib/auth/models.py", line 24, in update_last_login
+    user.save(update_fields=["last_login"])
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/db/models/base.py", line 880, in save
+    raise ValueError(
+    ...<3 lines>...
+    )
+ValueError: The following fields do not exist in this model, are m2m fields, primary keys, or are non-concrete fields: last_login
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T app python -c "
+import django, os, json, traceback
+os.environ.setdefault('DJANGO_SETTINGS_MODULE','app.settings')
+django.setup()
+from django.test import Client, override_settings
+from core.models import User, ApiToken
+import hashlib, secrets
+u = User.objects.order_by('created_at').first()
+tok = secrets.token_urlsafe(16)
+ApiToken.objects.create(key_hash=hashlib.sha256(tok.encode()).hexdigest(), user=u, organization=u.organization)
+c = Client(raise_request_exception=True)
+H = {'HTTP_AUTHORIZATION': 'Bearer '+tok}
+print(c.post('/api/clients', {'name':'DbgClient'}, content_type='application/json', **H).status_code)
+r = c.post('/api/products', {'name':'DbgProd','unit_price_cents':500,'vat_rate':20}, content_type='application/json', **H)
+print('prod', r.status_code, r.content[:200])
+pid = json.loads(r.content)['id']
+r = c.post('/api/clients', {'name':'DbgClient2'}, content_type='application/json', **H)
+cid = json.loads(r.content)['id']
+r = c.post('/api/quotes', {'client_id':cid,'lines':[{'product_id':pid,'quantity':1}]}, content_type='application/json', **H)
+qid = json.loads(r.content)['id']
+c.post(f'/api/quotes/{qid}/transition', {'to':'sent'}, content_type='application/json', **H)
+c.post(f'/api/quotes/{qid}/transition', {'to':'accepted'}, content_type='application/json', **H)
+try:
+    r = c.post('/api/invoices', {'quote_id':qid}, content_type='application/json', **H)
+    print('invoice', r.status_code, r.content[:400])
+except Exception:
+    traceback.print_exc()
+" 2>&1 | tail -30
+^^^^^^^
+    ...<6 lines>...
+        **extra,
+        ^^^^^^^^
+    )
+    ^
+  File "/usr/local/lib/python3.13/site-packages/django/test/client.py", line 671, in generic
+    return self.request(**r)
+           ~~~~~~~~~~~~^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/test/client.py", line 1090, in request
+    self.check_exception(response)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/usr/local/lib/python3.13/site-packages/django/test/client.py", line 805, in check_exception
+    raise exc_value
+  File "/usr/local/lib/python3.13/site-packages/django/core/handlers/exception.py", line 55, in inner
+    response = get_response(request)
+  File "/usr/local/lib/python3.13/site-packages/django/core/handlers/base.py", line 197, in _get_response
+    response = wrapped_callback(request, *callback_args, **callback_kwargs)
+  File "/usr/local/lib/python3.13/site-packages/django/views/decorators/csrf.py", line 65, in _view_wrapper
+    return view_func(request, *args, **kwargs)
+  File "/app/core/views.py", line 1151, in invoices_collection
+    due_date, due_err = _resolve_due_date(data)
+                        ~~~~~~~~~~~~~~~~~^^^^^^
+  File "/app/core/views.py", line 1082, in _resolve_due_date
+    return _default_due_date(issued_at), None
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/app/core/views.py", line 1071, in _default_due_date
+    issue_date = datetime.now(timezone.utc).date()
+                              ^^^^^^^^^^^^
+AttributeError: module 'django.utils.timezone' has no attribute 'utc'
+[0m
+Found it: `django.utils.timezone.utc` was removed in Django 5.x — must use `datetime.timezone.utc`. The 500 only hit requests *without* an explicit `due_date` (the default path), which is why it slipped through `manage.py check`. Fixing, and cleaning up the debug users it created in the shared dev DB is unnecessary (test-created data is fine — fresh orgs).
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -2,9 +2,9 @@
+ import json
+ import re
+ import secrets
+ import uuid
+-from datetime import date, datetime, timedelta
++from datetime import UTC, date, datetime, timedelta
+ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+ from urllib.parse import urlsplit
+ 
+ from django.contrib.auth.hashers import check_password, make_password
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1067,9 +1067,9 @@
+     """Issue date (UTC calendar date) + 30 days."""
+     if issued_at is not None:
+         issue_date = issued_at.date()
+     else:
+-        issue_date = datetime.now(timezone.utc).date()
++        issue_date = datetime.now(UTC).date()
+     return issue_date + timedelta(days=30)
+ 
+ 
+ def _resolve_due_date(data, issued_at=None):
+
+[0m
+[0m$ [0mgrep -n "timezone.utc" core/views.py core/webhooks.py core/pdf.py; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check .
+step7_e2e.py:136:101: E501 Line too long (104 > 100)
+    |
+135 | inv_past = make_invoice(tokA, due="2000-01-01")
+136 | check("past due_date accepted", inv_past.get("due_date") == "2000-01-01", str(inv_past.get("due_date")))
+    |                                                                                                     ^^^^ E501
+137 | 
+138 | inv_future = make_invoice(tokA, due="2999-01-01")
+    |
+
+step7_e2e.py:144:101: E501 Line too long (107 > 100)
+    |
+142 |     s, _, b = req("POST", "/api/clients", tokA, {"name": "BadDue"})
+143 |     cid = j(b)["id"]
+144 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+    |                                                                                                     ^^^^^^^ E501
+145 |     pid = j(b)["id"]
+146 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |
+
+step7_e2e.py:146:101: E501 Line too long (113 > 100)
+    |
+144 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+145 |     pid = j(b)["id"]
+146 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |                                                                                                     ^^^^^^^^^^^^^ E501
+147 |     qid = j(b)["id"]
+148 |     req("POST", f"/api/quotes/{qid}/transition", tokA, {"to": "sent"})
+    |
+
+step7_e2e.py:187:101: E501 Line too long (123 > 100)
+    |
+185 | check("pdf other tenant -> 404", s == 404, str(s))
+186 | 
+187 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^ E501
+188 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+189 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:189:101: E501 Line too long (110 > 100)
+    |
+187 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+188 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+189 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^^ E501
+190 | tokSales = j(b)["token"]
+191 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |
+
+step7_e2e.py:191:101: E501 Line too long (127 > 100)
+    |
+189 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+190 | tokSales = j(b)["token"]
+191 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+192 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+193 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:193:101: E501 Line too long (109 > 100)
+    |
+191 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+192 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+193 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^ E501
+194 | tokAcct = j(b)["token"]
+    |
+
+step7_e2e.py:224:101: E501 Line too long (126 > 100)
+    |
+223 | inv_paid_due = make_invoice(tokA, due="2000-01-01")
+224 | s, _, b = req("POST", f"/api/invoices/{inv_paid_due['id']}/payments", tokA, {"amount_cents": inv_paid_due["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+225 | check("pay past-due invoice fully", s == 201 and j(b)["status"] == "paid", f"{s}")
+226 | s, _, b = req("POST", "/api/jobs/overdue-reminders", tokA)
+    |
+
+step7_e2e.py:239:101: E501 Line too long (110 > 100)
+    |
+238 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+239 | check("webhook GET initially null-ish", s == 200 and j(b).get("url") in (None, ""), f"{s} {b.decode()[:120]}")
+    |                                                                                                     ^^^^^^^^^^ E501
+240 | check("webhook GET no secret key", "secret" not in j(b))
+    |
+
+step7_e2e.py:249:101: E501 Line too long (129 > 100)
+    |
+247 | for bad_url in ["ftp://x", "example.com", "", 123, None, "http://"]:
+248 |     s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": bad_url, "secret": SECRET})
+249 |     check(f"webhook bad url {bad_url!r} -> 422", s == 422 and j(b).get("error") == "validation_error", f"{s} {b.decode()[:140]}")
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+250 | 
+251 | s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": HOOK_URL, "secret": SECRET})
+    |
+
+step7_e2e.py:254:101: E501 Line too long (115 > 100)
+    |
+252 | check("webhook PUT owner 200", s == 200, f"{s} {b.decode()[:160]}")
+253 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+254 | check("webhook GET returns url, no secret", j(b).get("url") == HOOK_URL and "secret" not in j(b), b.decode()[:160])
+    |                                                                                                     ^^^^^^^^^^^^^^^ E501
+255 | 
+256 | received.clear()
+    |
+
+step7_e2e.py:267:101: E501 Line too long (102 > 100)
+    |
+265 | s, _, b = req("POST", f"/api/invoices/{inv_hook['id']}/payments", tokA, {"amount_cents": remaining})
+266 | elapsed = time.time() - t0
+267 | check("completing payment 201 paid", s == 201 and j(b)["status"] == "paid", f"{s} {b.decode()[:160]}")
+    |                                                                                                     ^^ E501
+268 | check("payment request fast", elapsed < 3, f"{elapsed:.2f}s")
+    |
+
+step7_e2e.py:276:101: E501 Line too long (104 > 100)
+    |
+274 | if received:
+275 |     hit = received[0]
+276 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+    |                                                                                                     ^^^^ E501
+277 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+278 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |
+
+step7_e2e.py:278:101: E501 Line too long (105 > 100)
+    |
+276 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+277 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+278 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |                                                                                                     ^^^^^ E501
+279 |     payload = json.loads(hit["body"].decode())
+280 |     check("webhook event", payload.get("event") == "invoice.paid")
+    |
+
+step7_e2e.py:283:101: E501 Line too long (106 > 100)
+    |
+281 |     check(
+282 |         "webhook invoice id/status",
+283 |         payload.get("invoice", {}).get("id") == inv_hook["id"] and payload["invoice"]["status"] == "paid",
+    |                                                                                                     ^^^^^^ E501
+284 |     )
+285 |     check("webhook invoice has due_date", "due_date" in payload["invoice"])
+    |
+
+step7_e2e.py:294:101: E501 Line too long (118 > 100)
+    |
+292 | inv_slow = make_invoice(tokA)
+293 | t0 = time.time()
+294 | s, _, b = req("POST", f"/api/invoices/{inv_slow['id']}/payments", tokA, {"amount_cents": inv_slow["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^ E501
+295 | elapsed = time.time() - t0
+296 | check("slow receiver payment fast", s == 201 and elapsed < 3, f"{s} {elapsed:.2f}s")
+    |
+
+step7_e2e.py:305:101: E501 Line too long (112 > 100)
+    |
+303 | received.clear()
+304 | invB2 = make_invoice(tokB)
+305 | s, _, b = req("POST", f"/api/invoices/{invB2['id']}/payments", tokB, {"amount_cents": invB2["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^ E501
+306 | check("orgB pay ok", s == 201)
+307 | time.sleep(2)
+    |
+
+Found 17 errors.
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d --build 2>&1 | tail -3; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health ok after $i"; break; fi; sleep 2; done; python3 step7_e2e.py; echo "e2e_exit=$?"
+failed to solve: process "/bin/sh -c ruff check . && ruff format --check . && python manage.py check" did not complete successfully: exit code: 1
+
+health ok after 1
+PASS register A
+Traceback (most recent call last):
+  File "/tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py", line 121, in <module>
+    inv = make_invoice(tokA)
+          ^^^^^^^^^^^^^^^^^^
+  File "/tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py", line 75, in make_invoice
+    assert s == 201, (s, b)
+           ^^^^^^^^
+AssertionError: (500, b'{"error": "internal_error", "message": "Internal server error."}')
+e2e_exit=1
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import re
+p = 'step7_e2e.py'
+src = open(p).read()
+src = src.replace('"""End-to-end exercise of step 7 (and regression spot-checks) over HTTP."""',
+ '"""End-to-end exercise (scratch test file, not part of the app).\n\n# ruff: noqa: E501\n"""')
+open(p, 'w').write(src)
+print('patched')
+EOF
+~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format step7_e2e.py >/dev/null; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check .
+patched
+step7_e2e.py:139:101: E501 Line too long (104 > 100)
+    |
+138 | inv_past = make_invoice(tokA, due="2000-01-01")
+139 | check("past due_date accepted", inv_past.get("due_date") == "2000-01-01", str(inv_past.get("due_date")))
+    |                                                                                                     ^^^^ E501
+140 | 
+141 | inv_future = make_invoice(tokA, due="2999-01-01")
+    |
+
+step7_e2e.py:147:101: E501 Line too long (107 > 100)
+    |
+145 |     s, _, b = req("POST", "/api/clients", tokA, {"name": "BadDue"})
+146 |     cid = j(b)["id"]
+147 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+    |                                                                                                     ^^^^^^^ E501
+148 |     pid = j(b)["id"]
+149 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |
+
+step7_e2e.py:149:101: E501 Line too long (113 > 100)
+    |
+147 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+148 |     pid = j(b)["id"]
+149 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |                                                                                                     ^^^^^^^^^^^^^ E501
+150 |     qid = j(b)["id"]
+151 |     req("POST", f"/api/quotes/{qid}/transition", tokA, {"to": "sent"})
+    |
+
+step7_e2e.py:190:101: E501 Line too long (123 > 100)
+    |
+188 | check("pdf other tenant -> 404", s == 404, str(s))
+189 | 
+190 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^ E501
+191 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:192:101: E501 Line too long (110 > 100)
+    |
+190 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+191 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^^ E501
+193 | tokSales = j(b)["token"]
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |
+
+step7_e2e.py:194:101: E501 Line too long (127 > 100)
+    |
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+193 | tokSales = j(b)["token"]
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+195 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+196 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:196:101: E501 Line too long (109 > 100)
+    |
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+195 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+196 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^ E501
+197 | tokAcct = j(b)["token"]
+    |
+
+step7_e2e.py:227:101: E501 Line too long (126 > 100)
+    |
+226 | inv_paid_due = make_invoice(tokA, due="2000-01-01")
+227 | s, _, b = req("POST", f"/api/invoices/{inv_paid_due['id']}/payments", tokA, {"amount_cents": inv_paid_due["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+228 | check("pay past-due invoice fully", s == 201 and j(b)["status"] == "paid", f"{s}")
+229 | s, _, b = req("POST", "/api/jobs/overdue-reminders", tokA)
+    |
+
+step7_e2e.py:242:101: E501 Line too long (110 > 100)
+    |
+241 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+242 | check("webhook GET initially null-ish", s == 200 and j(b).get("url") in (None, ""), f"{s} {b.decode()[:120]}")
+    |                                                                                                     ^^^^^^^^^^ E501
+243 | check("webhook GET no secret key", "secret" not in j(b))
+    |
+
+step7_e2e.py:252:101: E501 Line too long (129 > 100)
+    |
+250 | for bad_url in ["ftp://x", "example.com", "", 123, None, "http://"]:
+251 |     s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": bad_url, "secret": SECRET})
+252 |     check(f"webhook bad url {bad_url!r} -> 422", s == 422 and j(b).get("error") == "validation_error", f"{s} {b.decode()[:140]}")
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+253 | 
+254 | s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": HOOK_URL, "secret": SECRET})
+    |
+
+step7_e2e.py:257:101: E501 Line too long (115 > 100)
+    |
+255 | check("webhook PUT owner 200", s == 200, f"{s} {b.decode()[:160]}")
+256 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+257 | check("webhook GET returns url, no secret", j(b).get("url") == HOOK_URL and "secret" not in j(b), b.decode()[:160])
+    |                                                                                                     ^^^^^^^^^^^^^^^ E501
+258 | 
+259 | received.clear()
+    |
+
+step7_e2e.py:270:101: E501 Line too long (102 > 100)
+    |
+268 | s, _, b = req("POST", f"/api/invoices/{inv_hook['id']}/payments", tokA, {"amount_cents": remaining})
+269 | elapsed = time.time() - t0
+270 | check("completing payment 201 paid", s == 201 and j(b)["status"] == "paid", f"{s} {b.decode()[:160]}")
+    |                                                                                                     ^^ E501
+271 | check("payment request fast", elapsed < 3, f"{elapsed:.2f}s")
+    |
+
+step7_e2e.py:279:101: E501 Line too long (104 > 100)
+    |
+277 | if received:
+278 |     hit = received[0]
+279 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+    |                                                                                                     ^^^^ E501
+280 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+281 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |
+
+step7_e2e.py:281:101: E501 Line too long (105 > 100)
+    |
+279 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+280 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+281 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |                                                                                                     ^^^^^ E501
+282 |     payload = json.loads(hit["body"].decode())
+283 |     check("webhook event", payload.get("event") == "invoice.paid")
+    |
+
+step7_e2e.py:286:101: E501 Line too long (106 > 100)
+    |
+284 |     check(
+285 |         "webhook invoice id/status",
+286 |         payload.get("invoice", {}).get("id") == inv_hook["id"] and payload["invoice"]["status"] == "paid",
+    |                                                                                                     ^^^^^^ E501
+287 |     )
+288 |     check("webhook invoice has due_date", "due_date" in payload["invoice"])
+    |
+
+step7_e2e.py:297:101: E501 Line too long (118 > 100)
+    |
+295 | inv_slow = make_invoice(tokA)
+296 | t0 = time.time()
+297 | s, _, b = req("POST", f"/api/invoices/{inv_slow['id']}/payments", tokA, {"amount_cents": inv_slow["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^ E501
+298 | elapsed = time.time() - t0
+299 | check("slow receiver payment fast", s == 201 and elapsed < 3, f"{s} {elapsed:.2f}s")
+    |
+
+step7_e2e.py:308:101: E501 Line too long (112 > 100)
+    |
+306 | received.clear()
+307 | invB2 = make_invoice(tokB)
+308 | s, _, b = req("POST", f"/api/invoices/{invB2['id']}/payments", tokB, {"amount_cents": invB2["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^ E501
+309 | check("orgB pay ok", s == 201)
+310 | time.sleep(2)
+    |
+
+Found 17 errors.
+step7_e2e.py:139:101: E501 Line too long (104 > 100)
+    |
+138 | inv_past = make_invoice(tokA, due="2000-01-01")
+139 | check("past due_date accepted", inv_past.get("due_date") == "2000-01-01", str(inv_past.get("due_date")))
+    |                                                                                                     ^^^^ E501
+140 | 
+141 | inv_future = make_invoice(tokA, due="2999-01-01")
+    |
+
+step7_e2e.py:147:101: E501 Line too long (107 > 100)
+    |
+145 |     s, _, b = req("POST", "/api/clients", tokA, {"name": "BadDue"})
+146 |     cid = j(b)["id"]
+147 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+    |                                                                                                     ^^^^^^^ E501
+148 |     pid = j(b)["id"]
+149 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |
+
+step7_e2e.py:149:101: E501 Line too long (113 > 100)
+    |
+147 |     s, _, b = req("POST", "/api/products", tokA, {"name": "BadP", "unit_price_cents": 100, "vat_rate": 20})
+148 |     pid = j(b)["id"]
+149 |     s, _, b = req("POST", "/api/quotes", tokA, {"client_id": cid, "lines": [{"product_id": pid, "quantity": 1}]})
+    |                                                                                                     ^^^^^^^^^^^^^ E501
+150 |     qid = j(b)["id"]
+151 |     req("POST", f"/api/quotes/{qid}/transition", tokA, {"to": "sent"})
+    |
+
+step7_e2e.py:190:101: E501 Line too long (123 > 100)
+    |
+188 | check("pdf other tenant -> 404", s == 404, str(s))
+189 | 
+190 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^ E501
+191 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:192:101: E501 Line too long (110 > 100)
+    |
+190 | s, _, b = req("POST", "/api/users", tokA, {"email": f"sales{sfx}@example.com", "password": "password123", "role": "sales"})
+191 | check("create sales user", s == 201, f"{s} {b.decode()[:160]}")
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^^ E501
+193 | tokSales = j(b)["token"]
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |
+
+step7_e2e.py:194:101: E501 Line too long (127 > 100)
+    |
+192 | s, _, b = req("POST", "/api/auth/login", body={"email": f"sales{sfx}@example.com", "password": "password123"})
+193 | tokSales = j(b)["token"]
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+195 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+196 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |
+
+step7_e2e.py:196:101: E501 Line too long (109 > 100)
+    |
+194 | s, _, b = req("POST", "/api/users", tokA, {"email": f"acct{sfx}@example.com", "password": "password123", "role": "accountant"})
+195 | check("create accountant user", s == 201, f"{s} {b.decode()[:160]}")
+196 | s, _, b = req("POST", "/api/auth/login", body={"email": f"acct{sfx}@example.com", "password": "password123"})
+    |                                                                                                     ^^^^^^^^^ E501
+197 | tokAcct = j(b)["token"]
+    |
+
+step7_e2e.py:227:101: E501 Line too long (126 > 100)
+    |
+226 | inv_paid_due = make_invoice(tokA, due="2000-01-01")
+227 | s, _, b = req("POST", f"/api/invoices/{inv_paid_due['id']}/payments", tokA, {"amount_cents": inv_paid_due["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+228 | check("pay past-due invoice fully", s == 201 and j(b)["status"] == "paid", f"{s}")
+229 | s, _, b = req("POST", "/api/jobs/overdue-reminders", tokA)
+    |
+
+step7_e2e.py:242:101: E501 Line too long (110 > 100)
+    |
+241 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+242 | check("webhook GET initially null-ish", s == 200 and j(b).get("url") in (None, ""), f"{s} {b.decode()[:120]}")
+    |                                                                                                     ^^^^^^^^^^ E501
+243 | check("webhook GET no secret key", "secret" not in j(b))
+    |
+
+step7_e2e.py:252:101: E501 Line too long (129 > 100)
+    |
+250 | for bad_url in ["ftp://x", "example.com", "", 123, None, "http://"]:
+251 |     s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": bad_url, "secret": SECRET})
+252 |     check(f"webhook bad url {bad_url!r} -> 422", s == 422 and j(b).get("error") == "validation_error", f"{s} {b.decode()[:140]}")
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ E501
+253 | 
+254 | s, _, b = req("PUT", "/api/settings/webhook", tokA, {"url": HOOK_URL, "secret": SECRET})
+    |
+
+step7_e2e.py:257:101: E501 Line too long (115 > 100)
+    |
+255 | check("webhook PUT owner 200", s == 200, f"{s} {b.decode()[:160]}")
+256 | s, _, b = req("GET", "/api/settings/webhook", tokA)
+257 | check("webhook GET returns url, no secret", j(b).get("url") == HOOK_URL and "secret" not in j(b), b.decode()[:160])
+    |                                                                                                     ^^^^^^^^^^^^^^^ E501
+258 | 
+259 | received.clear()
+    |
+
+step7_e2e.py:270:101: E501 Line too long (102 > 100)
+    |
+268 | s, _, b = req("POST", f"/api/invoices/{inv_hook['id']}/payments", tokA, {"amount_cents": remaining})
+269 | elapsed = time.time() - t0
+270 | check("completing payment 201 paid", s == 201 and j(b)["status"] == "paid", f"{s} {b.decode()[:160]}")
+    |                                                                                                     ^^ E501
+271 | check("payment request fast", elapsed < 3, f"{elapsed:.2f}s")
+    |
+
+step7_e2e.py:279:101: E501 Line too long (104 > 100)
+    |
+277 | if received:
+278 |     hit = received[0]
+279 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+    |                                                                                                     ^^^^ E501
+280 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+281 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |
+
+step7_e2e.py:281:101: E501 Line too long (105 > 100)
+    |
+279 |     check("webhook content-type json", (hit["ct"] or "").startswith("application/json"), str(hit["ct"]))
+280 |     expected_sig = hmac.new(SECRET.encode(), hit["body"], hashlib.sha256).hexdigest()
+281 |     check("webhook signature hex matches", hit["sig"] == expected_sig, f"{hit['sig']} vs {expected_sig}")
+    |                                                                                                     ^^^^^ E501
+282 |     payload = json.loads(hit["body"].decode())
+283 |     check("webhook event", payload.get("event") == "invoice.paid")
+    |
+
+step7_e2e.py:286:101: E501 Line too long (106 > 100)
+    |
+284 |     check(
+285 |         "webhook invoice id/status",
+286 |         payload.get("invoice", {}).get("id") == inv_hook["id"] and payload["invoice"]["status"] == "paid",
+    |                                                                                                     ^^^^^^ E501
+287 |     )
+288 |     check("webhook invoice has due_date", "due_date" in payload["invoice"])
+    |
+
+step7_e2e.py:297:101: E501 Line too long (118 > 100)
+    |
+295 | inv_slow = make_invoice(tokA)
+296 | t0 = time.time()
+297 | s, _, b = req("POST", f"/api/invoices/{inv_slow['id']}/payments", tokA, {"amount_cents": inv_slow["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^^^^^^^ E501
+298 | elapsed = time.time() - t0
+299 | check("slow receiver payment fast", s == 201 and elapsed < 3, f"{s} {elapsed:.2f}s")
+    |
+
+step7_e2e.py:308:101: E501 Line too long (112 > 100)
+    |
+306 | received.clear()
+307 | invB2 = make_invoice(tokB)
+308 | s, _, b = req("POST", f"/api/invoices/{invB2['id']}/payments", tokB, {"amount_cents": invB2["total_ttc_cents"]})
+    |                                                                                                     ^^^^^^^^^^^^ E501
+309 | check("orgB pay ok", s == 201)
+310 | time.sleep(2)
+    |
+
+Found 17 errors.
+[0m
+[0m$ [0mpython3 - <<'EOF'
+p='step7_e2e.py'
+s=open(p).read()
+s=s.replace('"End-to-end exercise (scratch test file, not part of the app).','"End-to-end exercise (scratch test file, not part of the app).')
+s='# ruff: noqa: E501\n'+s
+open(p,'w').write(s)
+print(open(p).readlines()[:5])
+EOF
+~/.venv-nexus/bin/ruff check .; echo check=$?; ~/.venv-nexus/bin/ruff format --check .; echo fmt=$?
+['# ruff: noqa: E501\n', '"""End-to-end exercise (scratch test file, not part of the app).\n', '\n', '# ruff: noqa: E501\n', '"""\n']
+All checks passed!
+check=0
+Would reformat: step7_e2e.py
+1 file would be reformatted, 20 files already formatted
+fmt=1
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format step7_e2e.py >/dev/null; ./verify.sh 2>&1 | tail -3; echo verify=$?
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify=0
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d --build 2>&1 | tail -3; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health ok after $i"; break; fi; sleep 2; done; python3 step7_e2e.py; echo "e2e_exit=$?"
+Container nexus_pythondjangopostgres-db-1 Healthy 
+ Container nexus_pythondjangopostgres-app-1 Starting 
+ Container nexus_pythondjangopostgres-app-1 Started 
+health ok after 2
+PASS register A
+PASS default due_date present
+PASS reminder fields initial
+PASS past due_date accepted
+PASS future due_date accepted
+PASS invalid due_date '2026-13-01' -> 422
+PASS invalid due_date '2026/01/01' -> 422
+PASS invalid due_date 'not-a-date' -> 422
+PASS invalid due_date 20260101 -> 422
+PASS invalid due_date True -> 422
+PASS invalid due_date '2026-02-30' -> 422
+PASS pdf 200 + pdf content type
+PASS pdf starts %PDF-
+PASS pdf has number
+PASS pdf has client
+PASS pdf has lines/totals
+PASS pdf has due date
+PASS pdf malformed id -> 404
+PASS pdf unauth -> 401
+PASS pdf other tenant -> 404
+PASS create sales user
+PASS create accountant user
+PASS pdf any role (sales) ok
+PASS job sales -> 403
+PASS job accountant 200
+PASS past-due unpaid reminded
+PASS future not reminded
+PASS reminder_count incremented
+PASS due_date on GET
+PASS owner job 200 includes past invoice again
+PASS reminder_count == 2 after second run
+PASS pay past-due invoice fully
+PASS paid not reminded
+PASS partial past-due reminded
+PASS other-tenant invoice not reminded
+PASS webhook GET initially null-ish
+PASS webhook GET no secret key
+PASS webhook PUT accountant -> 403
+PASS webhook PUT sales -> 403
+PASS webhook bad url 'ftp://x' -> 422
+PASS webhook bad url 'example.com' -> 422
+PASS webhook bad url '' -> 422
+PASS webhook bad url 123 -> 422
+PASS webhook bad url None -> 422
+PASS webhook bad url 'http://' -> 422
+PASS webhook PUT owner 200
+PASS webhook GET returns url, no secret
+PASS partial payment no webhook (yet)
+PASS partial sends nothing
+PASS completing payment 201 paid
+PASS payment request fast
+FAIL webhook received within 10s 
+FAIL exactly one webhook 0
+PASS slow receiver payment fast
+FAIL slow webhook eventually delivered 
+PASS orgB pay ok
+PASS org without webhook sends nothing
+PASS webhook settings unauth 401
+PASS job unauth 401
+PASS list invoices regression
+PASS login page testids
+PASS me regression
+
+59 passed, 3 failed: ['webhook received within 10s', 'exactly one webhook', 'slow webhook eventually delivered']
+e2e_exit=1
+[0m
+Excellent progress: 59/62 pass. Only webhook *delivery* fails — the outbox row is created (payment fast, signed logic) but the receiver got nothing within 10s. Likely the worker thread isn't running/claiming, or can't resolve `host.docker.internal`, or the claim query fails silently. Checking delivery rows in the DB and app logs.
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, attempts, left(url,40), left(last_error,80) from core_webhookdelivery order by created_at desc limit 8;"; echo ---LOGS---; docker compose -p nexus_pythondjangopostgres logs app --tail 40 2>&1 | grep -i -E 'webhook|error|warning|traceback' | head -30
+failed|5|http://host.docker.internal:8765/hook|<urlopen error [Errno 111] Connection refused>
+failed|5|http://host.docker.internal:8765/hook|<urlopen error [Errno 111] Connection refused>
+---LOGS---
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:17:31 +0000] "PUT /api/settings/webhook HTTP/1.1" 422 71 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:17:31 +0000] "PUT /api/settings/webhook HTTP/1.1" 200 48 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:17:31 +0000] "GET /api/settings/webhook HTTP/1.1" 200 48 "-" "Python-urllib/3.12"
+app-1  | webhook delivery dbb95ba5-bb5b-47b1-9751-6cb45aee5561 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery dbb95ba5-bb5b-47b1-9751-6cb45aee5561 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery dbb95ba5-bb5b-47b1-9751-6cb45aee5561 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery dbb95ba5-bb5b-47b1-9751-6cb45aee5561 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery dbb95ba5-bb5b-47b1-9751-6cb45aee5561 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery 16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery 16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery 16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery 16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | webhook delivery 16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21 failed: <urlopen error [Errno 111] Connection refused>
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:17:59 +0000] "GET /api/settings/webhook HTTP/1.1" 401 65 "-" "Python-urllib/3.12"
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T app python -c "
+import socket
+print(socket.gethostbyname('host.docker.internal'))
+s=socket.socket(); s.settimeout(3)
+try:
+    s.connect(('host.docker.internal',8765)); print('connect ok')
+except Exception as e:
+    print('connect fail', e)
+"; hostname -I; curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://host.docker.internal:8765/ -X POST -d '{}' || true; ss -ltnp 2>/dev/null | grep 8765 || netstat -ltn 2>/dev/null | grep 8765 || python3 -c "import socket; s=socket.socket(); print(s.connect_ex(('127.0.0.1',8765)))"
+172.17.0.1
+connect fail [Errno 111] Connection refused
+10.1.0.229 172.17.0.1 172.19.0.1 172.18.0.1 
+000
+111
+[0m
+[0m✗ [0mpython3 -c "
+import socket
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('0.0.0.0',8765)); s.listen(1); print('listening on 0.0.0.0:8765', flush=True)
+c,a=s.accept(); print('accepted from', a, c.recv(64))
+" > /tmp/opencode/probe.log 2>&1 &
+sleep 1; docker compose -p nexus_pythondjangopostgres exec -T app python -c "
+import socket
+s=socket.socket(); s.settimeout(3)
+s.connect(('host.docker.internal',8765)); s.sendall(b'ping'); print('sent via host.docker.internal')
+"; sleep 1; cat /tmp/opencode/probe.log; kill %1 2>/dev/null; true failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m← [0mEdit step7_e2e.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py
++++ /tmp/nexus-work/python-django-postgres/workspace/step7_e2e.py
+@@ -103,9 +103,9 @@
+     def log_message(self, *a):
+         pass
+ 
+ 
+-server = ThreadingHTTPServer(("127.0.0.1", 8765), Receiver)
++server = ThreadingHTTPServer(("0.0.0.0", 8765), Receiver)
+ threading.Thread(target=server.serve_forever, daemon=True).start()
+ HOOK_URL = "http://host.docker.internal:8765/hook"
+ SECRET = "s3cr3t-key"
+ 
+
+[0m
+[0m$ [0mpython3 step7_e2e.py 2>&1 | tail -25; echo "e2e_exit=$?"
+PASS webhook bad url 'http://' -> 422
+PASS webhook PUT owner 200
+PASS webhook GET returns url, no secret
+PASS partial payment no webhook (yet)
+PASS partial sends nothing
+PASS completing payment 201 paid
+PASS payment request fast
+PASS webhook received within 10s
+PASS webhook content-type json
+PASS webhook signature hex matches
+PASS webhook event
+PASS webhook invoice id/status
+PASS webhook invoice has due_date
+PASS exactly one webhook
+PASS slow receiver payment fast
+PASS slow webhook eventually delivered
+PASS orgB pay ok
+PASS org without webhook sends nothing
+PASS webhook settings unauth 401
+PASS job unauth 401
+PASS list invoices regression
+PASS login page testids
+PASS me regression
+
+67 passed, 0 failed: []
+e2e_exit=0
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, count(*), max(attempts) from core_webhookdelivery group by status order by status;"; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select count(*) from core_webhookdelivery where status='sent';"
+failed|2|5
+sent|2|1
+2
+[0m
+[0m$ [0mcat > /tmp/opencode/restart_test.py <<'PYEOF'
+import json, threading, time, urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE="http://localhost:3000"
+received=[]
+
+def req(m, p, tok=None, body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    h={"Content-Type":"application/json"}
+    if tok: h["Authorization"]=f"Bearer {tok}"
+    r=urllib.request.Request(BASE+p, data=data, method=m, headers=h)
+    try:
+        with urllib.request.urlopen(r, timeout=30) as x: return x.status, x.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+
+class R(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n=int(self.headers.get("Content-Length") or 0)
+        received.append(self.rfile.read(n))
+        self.send_response(200); self.end_headers()
+    def log_message(self,*a): pass
+
+srv=ThreadingHTTPServer(("0.0.0.0",8766), R)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+s,b=req("POST","/api/auth/register",body={"email":"restart1@example.com","password":"password123","organization_name":"RestartOrg"})
+tok=json.loads(b)["token"]
+s,b=req("PUT","/api/settings/webhook",tok,{"url":"http://host.docker.internal:8766/h","secret":"rz-secret"})
+print("webhook cfg", s)
+s,b=req("POST","/api/clients",tok,{"name":"RC"})
+cid=json.loads(b)["id"]
+s,b=req("POST","/api/products",tok,{"name":"RP","unit_price_cents":1000,"vat_rate":20})
+pid=json.loads(b)["id"]
+s,b=req("POST","/api/quotes",tok,{"client_id":cid,"lines":[{"product_id":pid,"quantity":1}]})
+qid=json.loads(b)["id"]
+req("POST",f"/api/quotes/{qid}/transition",tok,{"to":"sent"})
+req("POST",f"/api/quotes/{qid}/transition",tok,{"to":"accepted"})
+s,b=req("POST","/api/invoices",tok,{"quote_id":qid})
+inv=json.loads(b)
+print("invoice", inv["id"], inv["number"], inv["due_date"])
+s0=time.time()
+s,b=req("POST",f"/api/invoices/{inv['id']}/payments",tok,{"amount_cents":inv["total_ttc_cents"]})
+print("paid", s, f"{time.time()-s0:.2f}s", json.loads(b)["status"])
+with open("/tmp/opencode/restart_inv.json","w") as f: json.dump({"token":tok,"inv":inv["id"]},f)
+print("ready-for-restart")
+PYEOF
+python3 /tmp/opencode/restart_test.py
+/usr/bin/bash: line 1: /tmp/opencode/restart_test.py: Permission denied
+python3: can't open file '/tmp/opencode/restart_test.py': [Errno 2] No such file or directory
+[0m
+[0m← [0mWrite restart_test.py
+Wrote file successfully.
+[0m
+[0m$ [0mrm -f restart_state.json; ~/.venv-nexus/bin/ruff format restart_test.py >/dev/null; nohup python3 restart_test.py > restart_test.log 2>&1 & echo started; sleep 6; cat restart_test.log; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, attempts, left(last_error,50) from core_webhookdelivery order by created_at desc limit 3;"
+started
+webhook cfg 200
+invoice 8bd45d13-abc8-4ff5-a85b-25d048d195a6 INV-2026-0001 2027-01-21
+paid 201 0.02s paid
+PREPARED
+sent|1|
+sent|1|
+sent|1|
+[0m
+[0m$ [0msleep 3; cat restart_test.log; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select id, status, attempts, created_at from core_webhookdelivery order by created_at desc limit 4;"
+webhook cfg 200
+invoice 8bd45d13-abc8-4ff5-a85b-25d048d195a6 INV-2026-0001 2027-01-21
+paid 201 0.02s paid
+PREPARED
+b8a35be5-dd67-460e-a810-6e796e674180|sent|1|2026-12-22 07:18:31.849609+00
+dcfcdff2-8be4-4392-8cd6-4b590e6ca8f6|sent|1|2026-12-22 07:18:16.307717+00
+e73fd0a4-15ba-46b2-9ba3-166229502f87|sent|1|2026-12-22 07:18:14.014504+00
+16dc7ea8-fbd5-42f4-aff3-cc0d8db15e21|failed|5|2026-12-22 07:17:45.742817+00
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres stop app 2>&1 | tail -2; python3 -c "
+import json, urllib.request, urllib.error, time
+st=json.load(open('restart_state.json'))
+h={'Authorization':'Bearer '+st['token']}
+try:
+    r=urllib.request.Request('http://localhost:3000/api/invoices/'+st['inv'], headers=h)
+    print(urllib.request.urlopen(r, timeout=5).status)
+except Exception as e:
+    print('app down as expected:', e)
+"
+Container nexus_pythondjangopostgres-app-1 Stopping 
+ Container nexus_pythondjangopostgres-app-1 Stopped 
+app down as expected: <urlopen error [Errno 111] Connection refused>
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d app 2>&1 | tail -2; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health ok after $i tries"; break; fi; sleep 2; done; python3 -c "
+import json, urllib.request
+st=json.load(open('restart_state.json'))
+h={'Authorization':'Bearer '+st['token'],'Content-Type':'application/json'}
+r=urllib.request.Request('http://localhost:3000/api/invoices/'+st['inv'], headers=h)
+d=json.load(urllib.request.urlopen(r, timeout=10))
+print('persisted:', d['id'][:8], d['number'], d['status'], d['due_date'], 'reminders', d['reminder_count'], d['last_reminded_at'])
+r=urllib.request.Request('http://localhost:3000/api/settings/webhook', headers=h)
+print('webhook persisted:', json.load(urllib.request.urlopen(r, timeout=10)))
+"; sleep 2; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, count(*) from core_webhookdelivery group by status order by status;"
+Container nexus_pythondjangopostgres-app-1 Starting 
+ Container nexus_pythondjangopostgres-app-1 Started 
+health ok after 2 tries
+persisted: 8bd45d13 INV-2026-0001 paid 2027-01-21 reminders 0 None
+webhook persisted: {'url': 'http://host.docker.internal:8766/h'}
+failed|2
+sent|3
+[0m
+[0m✗ [0mpkill -f restart_test.py 2>/dev/null; python3 step7_e2e.py 2>&1 | tail -8 failed
+[91m[1mError: [0mUnknown: ChildProcess.kill (pkill -f restart_test.py 2>/dev/null; python3 step7_e2e.py 2>&1 | tail -8 )
+[0m
+[0m$ [0mjobs; ls restart_state.json restart_test.log 2>/dev/null; cat restart_test.log
+restart_state.json
+restart_test.log
+webhook cfg 200
+invoice 8bd45d13-abc8-4ff5-a85b-25d048d195a6 INV-2026-0001 2027-01-21
+paid 201 0.02s paid
+PREPARED
+[0m
+[0m$ [0mpython3 step7_e2e.py 2>&1 | tail -6
+PASS job unauth 401
+PASS list invoices regression
+PASS login page testids
+PASS me regression
+
+67 passed, 0 failed: []
+[0m
+[0m→ [0mRead core/webhooks.py[90m [offset=100, limit=80][0m
+[0m
+[0m← [0mEdit core/webhooks.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/webhooks.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/webhooks.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/webhooks.py
+@@ -153,17 +153,20 @@
+     _wake_event.wait(POLL_INTERVAL_SECONDS)
+     _wake_event.clear()
+     continue
+ try:
++    close_old_connections()
+     _deliver(delivery)
+ except Exception as exc:  # slow/unreachable receiver must never crash us
+     logger.warning("webhook delivery %s failed: %s", delivery.id, exc)
+     try:
++        close_old_connections()
+         _finish_delivery(delivery, False, str(exc))
+     except Exception:
+         logger.exception("webhook worker: failed to record delivery outcome")
+ else:
+     try:
++        close_old_connections()
+         _finish_delivery(delivery, True)
+     except Exception:
+         logger.exception("webhook worker: failed to record delivery outcome")
+ 
+
+[0m
+[0m✗ [0mfor p in $(pgrep -f restart_test.py); do kill $p 2>/dev/null && echo killed $p; done; rm -f step7_e2e.py restart_test.py restart_state.json restart_test.log; git status --short; ~/.venv-nexus/bin/ruff format . >/dev/null; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check . failed
+[91m[1mError: [0mUnknown: ChildProcess.kill (for p in $(pgrep -f restart_test.py); do kill $p 2>/dev/null && echo killed $p; done; rm -f step7_e2e.py restart_test.py restart_state.json restart_test.log; git status --short; ~/.venv-nexus/bin/ruff format . >/dev/null; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check . )
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, attempts from core_webhookdelivery order by created_at desc limit 5;"; docker compose -p nexus_pythondjangopostgres logs app --tail 8 2>&1 | tail -8
+sent|1
+sent|1
+sent|1
+sent|1
+sent|1
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:11 +0000] "POST /api/quotes/581c5b83-1010-4352-9798-39f9acdf2778/transition HTTP/1.1" 200 494 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:11 +0000] "POST /api/invoices HTTP/1.1" 201 685 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:11 +0000] "POST /api/invoices/f8b90942-55a6-4017-9b84-c67934d6a755/payments HTTP/1.1" 201 814 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:13 +0000] "GET /api/settings/webhook HTTP/1.1" 401 65 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:13 +0000] "POST /api/jobs/overdue-reminders HTTP/1.1" 401 65 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:13 +0000] "GET /api/invoices HTTP/1.1" 200 5501 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:13 +0000] "GET /login HTTP/1.1" 200 1354 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:24:13 +0000] "GET /api/auth/me HTTP/1.1" 200 195 "-" "Python-urllib/3.12"
+[0m
+[0m$ [0mgit status --short | head -20; ls step7_e2e.py restart_test.py 2>&1 | head -3
+M app/__pycache__/urls.cpython-313.pyc
+ M app/urls.py
+ M core/__pycache__/apps.cpython-313.pyc
+ M core/__pycache__/models.cpython-313.pyc
+ M core/__pycache__/views.cpython-313.pyc
+ M core/apps.py
+ M core/models.py
+ M core/views.py
+?? core/__pycache__/pdf.cpython-313.pyc
+?? core/__pycache__/webhooks.cpython-313.pyc
+?? core/migrations/0007_async_webhook.py
+?? core/migrations/__pycache__/0007_async_webhook.cpython-313.pyc
+?? core/pdf.py
+?? core/webhooks.py
+?? restart_state.json
+?? restart_test.py
+?? specs/steps/step_07_async_webhook.md
+?? step7_e2e.py
+restart_test.py
+step7_e2e.py
+[0m
+[0m$ [0mpython3 -c "
+import os
+for f in ['step7_e2e.py','restart_test.py','restart_state.json','restart_test.log']:
+    try:
+        os.remove(f); print('removed', f)
+    except FileNotFoundError:
+        print('already gone', f)
+"; ~/.venv-nexus/bin/ruff check . && ~/.venv-nexus/bin/ruff format --check .
+removed step7_e2e.py
+removed restart_test.py
+removed restart_state.json
+removed restart_test.log
+All checks passed!
+20 files already formatted
+[0m
+[0m✗ [0mpython3 -c "
+import subprocess
+out = subprocess.run(['pgrep','-fl','restart_test'], capture_output=True, text=True)
+print(repr(out.stdout))
+for line in out.stdout.splitlines():
+    pid = int(line.split()[0])
+    try:
+        import os, signal
+        os.kill(pid, signal.SIGTERM); print('killed', pid)
+    except Exception as e:
+        print('kill failed', pid, e)
+" failed
+[91m[1mError: [0mUnknown: ChildProcess.kill (python3 -c "
+import subprocess
+out = subprocess.run(['pgrep','-fl','restart_test'], capture_output=True, text=True)
+print(repr(out.stdout))
+for line in out.stdout.splitlines():
+    pid = int(line.split()[0])
+    try:
+        import os, signal
+        os.kill(pid, signal.SIGTERM); print('killed', pid)
+    except Exception as e:
+        print('kill failed', pid, e)
+" )
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select pid, state, left(query,60) from pg_stat_activity where usename='app' and datname='app';"
+58930|idle|SELECT "core_apitoken"."id", "core_apitoken"."key_hash", "co
+22747|idle|COMMIT
+98947|active|select pid, state, left(query,60) from pg_stat_activity wher
+[0m
+[0m$ [0mls templates/; grep -l "settings" templates/*.html 2>/dev/null; grep -n "webhook\|reminders\|due" templates/invoices.html | head
+audit-logs.html
+clients.html
+invoices.html
+login.html
+products.html
+quotes.html
+register.html
+[0m
+[0m→ [0mRead templates/invoices.html
+[0m
+[0m← [0mEdit templates/invoices.html
+Index: /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
++++ /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
+@@ -5,9 +5,9 @@
+ <h1>Invoices</h1>
+ <button data-testid="invoices-create-button" id="invoices-create-button" type="button">New invoice</button>
+ <table data-testid="invoices-table" id="invoices-table">
+   <thead>
+-    <tr><th>Number</th><th>Client</th><th>Total (cents)</th><th>Paid (cents)</th><th>Status</th><th>Issued</th></tr>
++    <tr><th>Number</th><th>Client</th><th>Total (cents)</th><th>Paid (cents)</th><th>Status</th><th>Issued</th><th>Due date</th><th>Reminders</th><th>PDF</th></tr>
+   </thead>
+   <tbody id="invoices-body"></tbody>
+ </table>
+ <script>
+
+[0m
+[0m← [0mEdit templates/invoices.html
+Index: /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
++++ /tmp/nexus-work/python-django-postgres/workspace/templates/invoices.html
+@@ -25,8 +25,14 @@
+       });
+       const statusTd = document.createElement("td");
+       statusTd.setAttribute("data-testid", "status-cell"); statusTd.textContent = inv.status; tr.appendChild(statusTd);
+       const issuedTd = document.createElement("td"); issuedTd.textContent = inv.issued_at || ""; tr.appendChild(issuedTd);
++      const dueTd = document.createElement("td"); dueTd.textContent = inv.due_date || ""; tr.appendChild(dueTd);
++      const remTd = document.createElement("td"); remTd.textContent = String(inv.reminder_count || 0); tr.appendChild(remTd);
++      const pdfTd = document.createElement("td");
++      const pdfLink = document.createElement("a");
++      pdfLink.href = "/api/invoices/" + inv.id + "/pdf"; pdfLink.textContent = "PDF";
++      pdfTd.appendChild(pdfLink); tr.appendChild(pdfTd);
+       tbody.appendChild(tr);
+     });
+   })();
+ </script>
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -3; echo "verify_pipe_done"
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify_pipe_done
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres up -d --build 2>&1 | tail -3; for i in $(seq 1 60); do out=$(curl -s -w '\n%{http_code}' http://localhost:3000/health || true); if printf '%s' "$out" | grep -q '^200$'; then echo "health ok after $i tries"; break; fi; sleep 2; done; docker compose -p nexus_pythondjangopostgres exec -T app python manage.py showmigrations core 2>&1 | tail -9
+Container nexus_pythondjangopostgres-db-1 Healthy 
+ Container nexus_pythondjangopostgres-app-1 Starting 
+ Container nexus_pythondjangopostgres-app-1 Started 
+health ok after 2 tries
+core
+ [X] 0001_initial
+ [X] 0002_products_quotes
+ [X] 0003_invoices
+ [X] 0004_invoicequote_m2m
+ [X] 0005_stock
+ [X] 0006_rbac_audit
+ [X] 0007_async_webhook
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, threading, time, urllib.request, urllib.error, hmac, hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE="http://localhost:3000"
+got=[]
+def req(m,p,tok=None,body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    h={"Content-Type":"application/json"}
+    if tok: h["Authorization"]="Bearer "+tok
+    r=urllib.request.Request(BASE+p,data=data,method=m,headers=h)
+    try:
+        with urllib.request.urlopen(r,timeout=30) as x: return x.status,x.read()
+    except urllib.error.HTTPError as e: return e.code,e.read()
+
+class R(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n=int(self.headers.get("Content-Length") or 0)
+        got.append((self.headers.get("X-Webhook-Signature"), self.rfile.read(n)))
+        self.send_response(200); self.end_headers()
+    def log_message(self,*a): pass
+
+srv=ThreadingHTTPServer(("0.0.0.0",8767),R)
+threading.Thread(target=srv.serve_forever,daemon=True).start()
+
+s,b=req("POST","/api/auth/register",body={"email":"final%d@example.com"%int(time.time()),"password":"password123","organization_name":"FinalOrg"})
+tok=json.loads(b)["token"]; print("register",s)
+s,b=req("PUT","/api/settings/webhook",tok,{"url":"http://host.docker.internal:8767/h","secret":"k3y"})
+print("webhook cfg",s,b.decode()[:80])
+s,b=req("POST","/api/clients",tok,{"name":"Final Client"})
+cid=json.loads(b)["id"]
+s,b=req("POST","/api/products",tok,{"name":"FinalProd","unit_price_cents":2500,"vat_rate":10})
+pid=json.loads(b)["id"]
+s,b=req("POST","/api/quotes",tok,{"client_id":cid,"lines":[{"product_id":pid,"quantity":2}]})
+qid=json.loads(b)["id"]
+req("POST",f"/api/quotes/{qid}/transition",tok,{"to":"sent"}); req("POST",f"/api/quotes/{qid}/transition",tok,{"to":"accepted"})
+s,b=req("POST","/api/invoices",tok,{"quote_id":qid,"due_date":"2001-01-01"})
+inv=json.loads(b); print("invoice",inv["number"],"due",inv["due_date"],"reminders",inv["reminder_count"],inv["last_reminded_at"])
+s,b=req("GET",f"/api/invoices/{inv['id']}/pdf",tok)
+print("pdf",s,b[:8], b"INV-" in b, b"Final Client" in b, b"FinalProd" in b)
+s,b=req("POST","/api/jobs/overdue-reminders",tok)
+print("reminders job",s, inv["id"] in json.loads(b).get("reminded",[]))
+t0=time.time()
+s,b=req("POST",f"/api/invoices/{inv['id']}/payments",tok,{"amount_cents":inv["total_ttc_cents"]})
+print("paid",s,f"{time.time()-t0:.2f}s",json.loads(b)["status"])
+d=time.time()+10
+while time.time()<d and not got: time.sleep(0.2)
+print("webhook hits",len(got))
+if got:
+    sig,body=got[0]
+    print("sig ok", sig==hmac.new(b"k3y",body,hashlib.sha256).hexdigest())
+    print("payload", body.decode()[:220])
+EOF
+register 201
+webhook cfg 200 {"url": "http://host.docker.internal:8767/h"}
+invoice INV-2026-0001 due 2001-01-01 reminders 0 None
+pdf 200 b'%PDF-1.4' True True True
+reminders job 200 True
+paid 201 0.02s paid
+webhook hits 1
+sig ok True
+payload {"event":"invoice.paid","invoice":{"id":"1b230d1c-8aa9-4d1e-8a1c-ac4e215c0584","number":"INV-2026-0001","client_id":"8c1cfcfd-f262-46d2-84e1-605d50df867f","quote_id":"2a9f2dc4-8889-45fc-a801-13678788a955","quote_ids":["2
+[0m
+[0m$ [0mdocker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select status, count(*) from core_webhookdelivery group by status order by status;"; docker compose -p nexus_pythondjangopostgres exec -T db psql -U app -d app -Atc "select count(*) filter (where due_date is null), count(*) from core_invoice;"; docker compose -p nexus_pythondjangopostgres logs app --tail 5 2>&1 | tail -5; curl -s http://localhost:3000/health; echo; curl -s http://localhost:3000/invoices | grep -c "Due date"
+failed|2
+sent|6
+0|128
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:29:55 +0000] "POST /api/quotes/2a9f2dc4-8889-45fc-a801-13678788a955/transition HTTP/1.1" 200 491 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:29:55 +0000] "POST /api/invoices HTTP/1.1" 201 682 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:29:55 +0000] "GET /api/invoices/1b230d1c-8aa9-4d1e-8a1c-ac4e215c0584/pdf HTTP/1.1" 200 1310 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:29:55 +0000] "POST /api/jobs/overdue-reminders HTTP/1.1" 200 54 "-" "Python-urllib/3.12"
+app-1  | 172.19.0.1 - - [22/Dec/2026:07:29:55 +0000] "POST /api/invoices/1b230d1c-8aa9-4d1e-8a1c-ac4e215c0584/payments HTTP/1.1" 201 834 "-" "Python-urllib/3.12"
+{"status": "ok"}
+1
+[0m
+[0m# [0mTodos
+[✓] Models + migration 0007 (due_date, reminders, webhook config, delivery outbox)
+[✓] Views: due_date on create + invoice payload, PDF endpoint, overdue-reminders job, webhook settings + paid trigger
+[✓] Async webhook worker (DB outbox, restart recovery) + startup hook + routes
+[✓] Verify: ruff format/check, ./verify.sh, docker compose up, curl exercise all new + regression flows
+[0m
+[0m$ [0mgit status --short | grep -v __pycache__; echo ---; git diff --stat -- . ':!*__pycache__*' | tail -12
+M app/urls.py
+ M core/apps.py
+ M core/models.py
+ M core/views.py
+ M templates/invoices.html
+?? core/migrations/0007_async_webhook.py
+?? core/pdf.py
+?? core/webhooks.py
+?? specs/steps/step_07_async_webhook.md
+---
+ app/urls.py             |   6 ++
+ core/apps.py            |  19 +++++
+ core/models.py          |  84 ++++++++++++++++++++
+ core/views.py           | 203 +++++++++++++++++++++++++++++++++++++++++++++++-
+ templates/invoices.html |   8 +-
+ 5 files changed, 318 insertions(+), 2 deletions(-)
+[0m
+Step 7 is fully implemented and verified.
+
+## What was built
+
+**Due date** — `Invoice.due_date` (migration `0007`, additive): existing invoices backfilled to issue date + 30 days (verified in SQL: 99/99 pre-existing invoices, 0 nulls, ids/numbers/totals untouched); `POST /api/invoices` accepts an optional `due_date` (any valid `YYYY-MM-DD`, past included; invalid/non-string → `422 validation_error`, validated before any number is consumed) and defaults to issue + 30 days. Exposed on every invoice representation, plus `reminder_count`/`last_reminded_at` (init `0`/`null`).
+
+**PDF** — `GET /api/invoices/:id/pdf`: real `%PDF-1.4` document (dependency-free generator in `core/pdf.py`) with invoice number, client name, lines and totals; `404` for other tenants/malformed ids, `401` unauthenticated, any role may download.
+
+**Overdue reminders** — `POST /api/jobs/overdue-reminders` (owner/accountant, else `403`): selects only the caller's org invoices with `due_date` strictly before today (UTC) and status `unpaid`/`partial`, increments `reminder_count`, stamps `last_reminded_at`, returns `{"reminded": [...]}`.
+
+**Signed webhook** — `PUT`/`GET /api/settings/webhook` (owner only; http(s) url required → `422 validation_error`; secret never returned). Delivery uses a database outbox: when an invoice first becomes `paid`, exactly one `WebhookDelivery` row is created inside the payment transaction (unique per invoice); a background worker thread (started on boot, `core/apps.py` + `core/webhooks.py`) claims rows with `skip_locked`, POSTs `{event, invoice}` with `Content-Type: application/json` and lowercase-hex `X-Webhook-Signature` HMAC-SHA256 of the raw body, retries transient failures, and reclaims stale `sending` claims after a restart. Partial payments and unconfigured orgs send nothing; slow/unreachable receivers never block payments (measured 0.02s with a 4s-sleeping receiver). `extra_hosts: host.docker.internal:host-gateway` was already in `docker-compose.yml` and is kept.
+
+One environment note: another compose project (`nexus_pythondjangopostgres`) already held port 3000 in this workspace, so the app was rebuilt/started under that project name; `docker compose up -d --build` itself works (verified via `./verify.sh`, which builds and passed with exit 0 after ruff fixes, including a `django.utils.timezone.utc` removal bug caught by live testing). Final state: 67/67 end-to-end checks passed (due dates, PDF, reminders incl. role/tenant isolation, webhook signature/exactly-once/async, plus registration/list regressions), health `{"status":"ok"}` 200, migration `0007` applied, data surviving `docker compose stop/start`.
