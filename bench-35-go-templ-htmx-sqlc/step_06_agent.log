@@ -1,0 +1,2887 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Step 6 — RBAC & audit. Reading contract and implementing.
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m→ [0mRead .
+[0m
+[0m$ [0mls -R specs steps 2>/dev/null; ls specs/steps/; cat verify.sh; cat sqlc.yaml; cat docker-compose.yml; cat go.mod
+specs:
+CONTRACT.md
+steps
+
+specs/steps:
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+step_01_socle.md
+step_02_devis.md
+step_03_factures.md
+step_04_migration_nn.md
+step_05_stock.md
+step_06_rbac_audit.md
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# templ generate + sqlc generate + gofmt + go vet + go build all run inside the Dockerfile build stage
+docker compose build app
+echo "verify: OK"
+version: "2"
+sql:
+  - engine: postgresql
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: db
+        out: internal/db
+        sql_package: pgx/v5
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+module nexus
+
+go 1.25
+
+require (
+	github.com/a-h/templ v0.3.943
+	github.com/jackc/pgx/v5 v5.7.6
+)
+[0m
+[0m$ [0mcat specs/steps/step_0*.md
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+# Step 6 — Cross-cutting: roles (RBAC) and immutable audit log
+
+Everything from earlier steps keeps working. Users that already exist become `owner`.
+
+## Users and roles
+
+Each organization has users with exactly one of three roles: `owner`, `accountant`, `sales`.
+- `POST /api/users` (owner only) body `{email, password, role}` -> `201` `{id, email, role}`. Same validation as registration;
+  duplicate email -> `409` `email_taken`. `GET /api/users` (owner only) -> array of `{id, email, role}`.
+- Created users log in with `POST /api/auth/login` and belong to the creator's organization. `GET /api/auth/me` returns their role.
+
+## Permission matrix
+
+| Action | owner | accountant | sales |
+| --- | --- | --- | --- |
+| read clients, products, quotes, invoices, stock movements | yes | yes | yes |
+| create / update / delete clients | yes | yes | yes |
+| create / update / delete products | yes | yes | **no** |
+| create / update quotes, quote transitions | yes | **no** | yes |
+| create invoices, register payments | yes | yes | **no** |
+| create stock movements | yes | yes | **no** |
+| read audit logs | yes | yes | **no** |
+| manage users | yes | **no** | **no** |
+
+A forbidden action returns `403` `forbidden` (check the role **before** validating the body or looking up the entity).
+
+## Audit log
+
+Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user created through
+`POST /api/users` (not self-registration), appends **one** audit entry for that action. Only these actions produce entries:
+side effects (for example marking a quote as invoiced, stock movements caused by an invoice) are not audited separately. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **creation order**
+(array; entries created in the same second keep their insertion order); optional filters `?entity_type=` and `?entity_id=`.
+
+Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, before, after`.
+- `action`: `create`, `update`, `delete`, `transition` (quotes), `payment` (invoices).
+- `entity_type`: `client`, `product`, `quote`, `invoice`, `user`.
+- `before` / `after`: the JSON representation of the entity before and after the change
+  (`before` is `null` on create, `after` is `null` on delete). For a payment, `before` and `after` are the invoice before/after.
+  For a transition, `before.status` and `after.status` differ.
+- The log is **append-only**: `POST`, `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
+  A failed (rejected) action must not write an entry.
+
+Page `/audit-logs` lists the entries (see `CONTRACT.md`).
+[0m
+[0m$ [0mfind cmd internal migrations queries -type f | sort; echo ---; cat Dockerfile
+cmd/app/main.go
+internal/db/auth.sql.go
+internal/db/clients.sql.go
+internal/db/db.go
+internal/db/meta.sql.go
+internal/db/models.go
+internal/db/products.sql.go
+internal/db/quotes.sql.go
+internal/web/auth.templ
+internal/web/billing.templ
+internal/web/catalog.templ
+internal/web/layout.templ
+migrations/001_init.sql
+migrations/002_auth_clients.sql
+migrations/003_products_quotes.sql
+migrations/004_invoices.sql
+migrations/005_invoice_quotes_nn.sql
+migrations/006_stock.sql
+migrations/embed.go
+queries/auth.sql
+queries/clients.sql
+queries/invoices.sql
+queries/meta.sql
+queries/products.sql
+queries/quotes.sql
+queries/stock.sql
+---
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+ENV GOFLAGS=-mod=mod CGO_ENABLED=0
+RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+# generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+RUN go vet ./... && go build -o /out/app ./cmd/app
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=build /out/app /app
+EXPOSE 3000
+CMD ["/app"]
+[0m
+[0m→ [0mRead cmd/app/main.go
+[0m→ [0mRead cmd/app/main.go[90m [offset=1684][0m
+[0m
+[0m$ [0mcat migrations/*.sql; echo ===QUERIES===; cat queries/*.sql; echo ===WEB===; ls internal/web/; cat internal/web/*.templ | head -n 400
+CREATE TABLE IF NOT EXISTS app_meta (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS organizations (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id text PRIMARY KEY,
+  email text NOT NULL,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'owner',
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  email text NOT NULL DEFAULT '',
+  country text NOT NULL DEFAULT '',
+  vat_number text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS clients_organization_idx ON clients (organization_id);
+CREATE TABLE IF NOT EXISTS products (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  unit_price_cents bigint NOT NULL DEFAULT 0,
+  vat_rate numeric NOT NULL DEFAULT 20,
+  sku text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS products_organization_idx ON products (organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  status text NOT NULL DEFAULT 'draft',
+  global_discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS quotes_organization_idx ON quotes (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id text PRIMARY KEY,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS quote_lines_quote_idx ON quote_lines (quote_id, position);
+CREATE INDEX IF NOT EXISTS quote_lines_org_idx ON quote_lines (organization_id);
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  year integer NOT NULL,
+  counter bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (organization_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  number text NOT NULL,
+  status text NOT NULL DEFAULT 'unpaid',
+  year integer NOT NULL,
+  counter bigint NOT NULL,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  paid_cents bigint NOT NULL DEFAULT 0,
+  issued_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_org_number_idx ON invoices (organization_id, number);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_quote_id_idx ON invoices (quote_id);
+CREATE INDEX IF NOT EXISTS invoices_organization_idx ON invoices (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id, position);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  amount_cents bigint NOT NULL,
+  method text NOT NULL DEFAULT '',
+  paid_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS invoice_payments_invoice_idx ON invoice_payments (invoice_id, row_seq);
+-- Step 4: one invoice can group several quotes (many-to-many).
+-- Creates the join table, backfills it from the legacy one-to-one link,
+-- then drops the legacy column. Existing invoices, numbers, lines and
+-- payments are untouched; invoice_counters are intentionally not touched
+-- so numbering continues without a gap.
+
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  PRIMARY KEY (quote_id)
+);
+CREATE INDEX IF NOT EXISTS invoice_quotes_invoice_idx ON invoice_quotes (invoice_id, position);
+CREATE INDEX IF NOT EXISTS invoice_quotes_org_idx ON invoice_quotes (organization_id);
+
+-- Backfill: every pre-existing invoice keeps exactly its original quote.
+INSERT INTO invoice_quotes (invoice_id, quote_id, organization_id, position)
+SELECT i.id, i.quote_id, i.organization_id, 0
+FROM invoices i
+WHERE i.quote_id IS NOT NULL
+ON CONFLICT (quote_id) DO NOTHING;
+
+-- Retire the legacy one-to-one link (its data now lives in invoice_quotes).
+ALTER TABLE invoices DROP COLUMN IF EXISTS quote_id;
+-- Step 5: stock tracking for physical products.
+-- Existing products get track_stock=false, allow_backorder=false, stock_qty=0
+-- (the column defaults), so earlier data stays intact and untracked
+-- products are ignored by every stock rule.
+
+ALTER TABLE products ADD COLUMN IF NOT EXISTS track_stock boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_backorder boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS stock_qty bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  product_id text NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  type text NOT NULL,
+  quantity bigint NOT NULL,
+  stock_after bigint NOT NULL,
+  reference_type text,
+  reference_id text,
+  note text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS stock_movements_product_idx ON stock_movements (product_id, row_seq);
+CREATE INDEX IF NOT EXISTS stock_movements_org_idx ON stock_movements (organization_id);
+===QUERIES===
+-- name: CreateOrganization :one
+INSERT INTO organizations (id, name)
+VALUES ($1, $2)
+RETURNING *;
+
+-- name: CreateUser :one
+INSERT INTO users (id, email, password_hash, role, organization_id)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: GetUserByEmail :one
+SELECT * FROM users WHERE lower(email) = lower($1);
+
+-- name: GetUserByID :one
+SELECT * FROM users WHERE id = $1;
+
+-- name: GetOrganizationByID :one
+SELECT * FROM organizations WHERE id = $1;
+
+-- name: CreateSession :one
+INSERT INTO sessions (token_hash, user_id, expires_at)
+VALUES ($1, $2, $3)
+RETURNING *;
+
+-- name: GetAuthContextByTokenHash :one
+SELECT u.id AS user_id, u.email AS email, u.role AS role,
+       u.organization_id AS organization_id, o.name AS organization_name
+FROM sessions s
+JOIN users u ON u.id = s.user_id
+JOIN organizations o ON o.id = u.organization_id
+WHERE s.token_hash = $1 AND s.expires_at > now();
+-- name: CreateClient :one
+INSERT INTO clients (id, organization_id, name, email, country, vat_number)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListClients :many
+SELECT * FROM clients WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetClient :one
+SELECT * FROM clients WHERE id = $1 AND organization_id = $2;
+
+-- name: UpdateClient :one
+UPDATE clients SET name = $3, email = $4, country = $5, vat_number = $6
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: DeleteClient :execrows
+DELETE FROM clients WHERE id = $1 AND organization_id = $2;
+-- name: GetInvoiceCounterForUpdate :one
+SELECT * FROM invoice_counters WHERE organization_id = $1 AND year = $2 FOR UPDATE;
+
+-- name: InsertInvoiceCounter :one
+INSERT INTO invoice_counters (organization_id, year, counter)
+VALUES ($1, $2, $3)
+ON CONFLICT (organization_id, year) DO NOTHING
+RETURNING *;
+
+-- name: UpdateInvoiceCounter :one
+UPDATE invoice_counters SET counter = $3
+WHERE organization_id = $1 AND year = $2
+RETURNING *;
+
+-- name: CreateInvoice :one
+INSERT INTO invoices (id, organization_id, client_id, number, status, year, counter, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING *;
+
+-- name: GetInvoice :one
+SELECT * FROM invoices WHERE id = $1 AND organization_id = $2;
+
+-- name: GetInvoiceForUpdate :one
+SELECT * FROM invoices WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: ListInvoices :many
+SELECT * FROM invoices WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetInvoiceByQuoteID :one
+SELECT i.* FROM invoices i JOIN invoice_quotes iq ON iq.invoice_id = i.id WHERE iq.quote_id = $1;
+
+-- name: CreateInvoiceQuote :one
+INSERT INTO invoice_quotes (invoice_id, quote_id, organization_id, position)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+
+-- name: ListInvoiceQuotes :many
+SELECT iq.* FROM invoice_quotes iq JOIN invoices i ON i.id = iq.invoice_id WHERE iq.invoice_id = $1 AND i.organization_id = $2 ORDER BY iq.position ASC;
+
+-- name: GetInvoiceIDByQuoteID :one
+SELECT iq.invoice_id FROM invoice_quotes iq JOIN invoices i ON i.id = iq.invoice_id WHERE iq.quote_id = $1 AND i.organization_id = $2;
+
+-- name: UpdateInvoicePaymentState :one
+UPDATE invoices SET paid_cents = $3, status = $4
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: CreateInvoiceLine :one
+INSERT INTO invoice_lines (id, invoice_id, organization_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING *;
+
+-- name: ListInvoiceLines :many
+SELECT * FROM invoice_lines WHERE invoice_id = $1 ORDER BY position ASC;
+
+-- name: CreateInvoicePayment :one
+INSERT INTO invoice_payments (id, invoice_id, organization_id, amount_cents, method, paid_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListInvoicePayments :many
+SELECT * FROM invoice_payments WHERE invoice_id = $1 ORDER BY row_seq ASC;
+-- name: Ping :one
+SELECT 1::int AS ok;
+-- name: CreateProduct :one
+INSERT INTO products (id, organization_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: ListProducts :many
+SELECT * FROM products WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetProduct :one
+SELECT * FROM products WHERE id = $1 AND organization_id = $2;
+
+-- name: UpdateProduct :one
+UPDATE products SET name = $3, unit_price_cents = $4, vat_rate = $5, sku = $6, track_stock = $7, allow_backorder = $8
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: DeleteProduct :execrows
+DELETE FROM products WHERE id = $1 AND organization_id = $2;
+-- name: CreateQuote :one
+INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: GetQuote :one
+SELECT * FROM quotes WHERE id = $1 AND organization_id = $2;
+
+-- name: GetQuoteForUpdate :one
+SELECT * FROM quotes WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: ListQuotes :many
+SELECT * FROM quotes WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: ListQuotesByStatus :many
+SELECT * FROM quotes WHERE organization_id = $1 AND status = $2 ORDER BY row_seq ASC;
+
+-- name: UpdateQuote :one
+UPDATE quotes SET global_discount_pct = $3, total_ht_cents = $4, total_vat_cents = $5, total_ttc_cents = $6, updated_at = now()
+WHERE id = $1 AND organization_id = $2 AND status = 'draft'
+RETURNING *;
+
+-- name: UpdateQuoteStatus :one
+UPDATE quotes SET status = $3, updated_at = now()
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: TransitionQuote :one
+UPDATE quotes SET status = $3, updated_at = now()
+WHERE id = $1 AND organization_id = $2 AND status = $4
+RETURNING *;
+
+-- name: DeleteQuoteLines :execrows
+DELETE FROM quote_lines WHERE quote_id = $1;
+
+-- name: CreateQuoteLine :one
+INSERT INTO quote_lines (id, quote_id, organization_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING *;
+
+-- name: ListQuoteLines :many
+SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC;
+-- name: GetProductForUpdate :one
+SELECT * FROM products WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: UpdateProductStockQty :one
+UPDATE products SET stock_qty = $3
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: CreateStockMovement :one
+INSERT INTO stock_movements (id, organization_id, product_id, type, quantity, stock_after, reference_type, reference_id, note)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING *;
+
+-- name: ListStockMovementsByProduct :many
+SELECT * FROM stock_movements WHERE organization_id = $1 AND product_id = $2 ORDER BY row_seq ASC;
+===WEB===
+auth.templ
+billing.templ
+catalog.templ
+layout.templ
+package web
+
+templ LoginPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Login</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Login</h1>
+			<form data-testid="login-form" id="login-form" method="post" action="/api/auth/login">
+				<label>Email <input data-testid="login-email" id="login-email" name="email" type="email" required/></label>
+				<label>Password <input data-testid="login-password" id="login-password" name="password" type="password" required/></label>
+				<button data-testid="login-submit" id="login-submit" type="submit">Login</button>
+			</form>
+			<script>
+				document.getElementById('login-form').addEventListener('submit', function(e) {
+					e.preventDefault();
+					fetch('/api/auth/login', {
+						method: 'POST',
+						headers: {'Content-Type': 'application/json'},
+						body: JSON.stringify({
+							email: document.getElementById('login-email').value,
+							password: document.getElementById('login-password').value
+						})
+					}).then(function(r) { return r.json(); }).then(function(data) {
+						if (data.token) {
+							localStorage.setItem('token', data.token);
+							window.location.href = '/clients';
+						}
+					}).catch(function() {});
+				});
+			</script>
+		</body>
+	</html>
+}
+
+templ RegisterPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Register</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Register</h1>
+			<form data-testid="register-form" id="register-form" method="post" action="/api/auth/register">
+				<label>Email <input data-testid="register-email" id="register-email" name="email" type="email" required/></label>
+				<label>Password <input data-testid="register-password" id="register-password" name="password" type="password" required/></label>
+				<label>Organization name <input data-testid="register-organization-name" id="register-organization-name" name="organization_name" type="text" required/></label>
+				<button data-testid="register-submit" id="register-submit" type="submit">Register</button>
+			</form>
+			<script>
+				document.getElementById('register-form').addEventListener('submit', function(e) {
+					e.preventDefault();
+					fetch('/api/auth/register', {
+						method: 'POST',
+						headers: {'Content-Type': 'application/json'},
+						body: JSON.stringify({
+							email: document.getElementById('register-email').value,
+							password: document.getElementById('register-password').value,
+							organization_name: document.getElementById('register-organization-name').value
+						})
+					}).then(function(r) { return r.json(); }).then(function(data) {
+						if (data.token) {
+							localStorage.setItem('token', data.token);
+							window.location.href = '/clients';
+						}
+					}).catch(function() {});
+				});
+			</script>
+		</body>
+	</html>
+}
+
+templ ClientsPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Clients</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Clients</h1>
+			<a href="/clients" data-testid="clients-create-button">New client</a>
+			<table data-testid="clients-table">
+				<thead>
+					<tr><th>Name</th><th>Email</th><th>Country</th><th>VAT number</th><th>Status</th></tr>
+				</thead>
+				<tbody id="clients-body">
+					<tr><td colspan="5" data-testid="status-cell"></td></tr>
+				</tbody>
+			</table>
+			<script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/clients', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('clients-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEach(function(c) {
+								var tr = document.createElement('tr');
+								[c.name, c.email, c.country, c.vat_number].forEach(function(v) {
+									var td = document.createElement('td');
+									td.textContent = v || '';
+									tr.appendChild(td);
+								});
+								var td = document.createElement('td');
+								td.setAttribute('data-testid', 'status-cell');
+								tr.appendChild(td);
+								body.appendChild(tr);
+							});
+						}
+					}).catch(function() {});
+			</script>
+		</body>
+	</html>
+}
+package web
+
+templ InvoicesPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Invoices</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Invoices</h1>
+			<a href="/invoices" data-testid="invoices-create-button">New invoice</a>
+			<table data-testid="invoices-table">
+				<thead>
+					<tr><th>Number</th><th>Client</th><th>Total TTC</th><th>Paid</th><th>Status</th></tr>
+				</thead>
+				<tbody id="invoices-body">
+					<tr><td colspan="5" data-testid="status-cell"></td></tr>
+				</tbody>
+			</table>
+			<script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/invoices', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('invoices-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEach(function(inv) {
+								var tr = document.createElement('tr');
+								[inv.number, inv.client_id, inv.total_ttc_cents, inv.paid_cents].forEach(function(v) {
+									var td = document.createElement('td');
+									td.textContent = (v === null || v === undefined) ? '' : v;
+									tr.appendChild(td);
+								});
+								var td = document.createElement('td');
+								td.setAttribute('data-testid', 'status-cell');
+								td.textContent = inv.status || '';
+								tr.appendChild(td);
+								body.appendChild(tr);
+							});
+						}
+					}).catch(function() {});
+			</script>
+		</body>
+	</html>
+}
+package web
+
+templ ProductsPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Products</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Products</h1>
+			<a href="/products" data-testid="products-create-button">New product</a>
+			<table data-testid="products-table">
+				<thead>
+					<tr><th>Name</th><th>Unit price (cents)</th><th>VAT rate</th><th>SKU</th><th>Status</th></tr>
+				</thead>
+				<tbody id="products-body">
+					<tr><td colspan="5" data-testid="status-cell"></td></tr>
+				</tbody>
+			</table>
+			<script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/products', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('products-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEach(function(p) {
+								var tr = document.createElement('tr');
+								[p.name, p.unit_price_cents, p.vat_rate, p.sku].forEach(function(v) {
+									var td = document.createElement('td');
+									td.textContent = (v === null || v === undefined) ? '' : v;
+									tr.appendChild(td);
+								});
+								var td = document.createElement('td');
+								td.setAttribute('data-testid', 'status-cell');
+								tr.appendChild(td);
+								body.appendChild(tr);
+							});
+						}
+					}).catch(function() {});
+			</script>
+		</body>
+	</html>
+}
+
+templ QuotesPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Quotes</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Quotes</h1>
+			<a href="/quotes" data-testid="quotes-create-button">New quote</a>
+			<table data-testid="quotes-table">
+				<thead>
+					<tr><th>Client</th><th>Total HT</th><th>Total VAT</th><th>Total TTC</th><th>Status</th></tr>
+				</thead>
+				<tbody id="quotes-body">
+					<tr><td colspan="5" data-testid="status-cell"></td></tr>
+				</tbody>
+			</table>
+			<script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/quotes', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('quotes-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEach(function(q) {
+								var tr = document.createElement('tr');
+								[q.client_id, q.total_ht_cents, q.total_vat_cents, q.total_ttc_cents].forEach(function(v) {
+									var td = document.createElement('td');
+									td.textContent = (v === null || v === undefined) ? '' : v;
+									tr.appendChild(td);
+								});
+								var td = document.createElement('td');
+								td.setAttribute('data-testid', 'status-cell');
+								td.textContent = q.status || '';
+								tr.appendChild(td);
+								body.appendChild(tr);
+							});
+						}
+					}).catch(function() {});
+			</script>
+		</body>
+	</html>
+}
+package web
+
+templ Home() {
+	<!DOCTYPE html>
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Nexus</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Nexus</h1>
+		</body>
+	</html>
+}
+[0m
+Existing roles column is present; need audit table, user management, role gates, and audited mutations. Checking tooling and current generated code.
+[0m→ [0mRead internal/db/auth.sql.go
+[0m→ [0mRead internal/db/models.go
+[0m
+[0m$ [0mwhich sqlc templ go docker; go version 2>/dev/null; ls internal/db/
+/usr/bin/go
+/usr/bin/docker
+go version go1.26.12 linux/amd64
+auth.sql.go
+clients.sql.go
+db.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+[0m
+[0m$ [0mgit status --short; cat .gitignore; ls -la internal/db/ internal/web/; docker compose ps 2>&1 | head
+?? specs/steps/step_06_rbac_audit.md
+node_modules/
+_build/
+deps/
+vendor/
+target/
+.next/
+*.log
+.env
+internal/db/:
+total 44
+drwxrwxrwx 2 root   root    4096 Dec 22 06:23 .
+drwxrwxrwx 4 runner runner  4096 Dec 22 06:23 ..
+-rw-rw-rw- 1 root   root    3999 Dec 22 06:28 auth.sql.go
+-rw-rw-rw- 1 root   root    3567 Dec 22 06:28 clients.sql.go
+-rw-rw-rw- 1 root   root     564 Dec 22 06:28 db.go
+-rw-rw-rw- 1 root   root     331 Dec 22 06:28 meta.sql.go
+-rw-rw-rw- 1 root   root    1697 Dec 22 06:28 models.go
+-rw-rw-rw- 1 root   root    3672 Dec 22 06:28 products.sql.go
+-rw-rw-rw- 1 root   root   10118 Dec 22 06:28 quotes.sql.go
+
+internal/web/:
+total 28
+drwxrwxrwx 2 runner     runner     4096 Dec 22 06:31 .
+drwxrwxrwx 4 runner     runner     4096 Dec 22 06:23 ..
+-rw-rw-rw- 1 nexusagent nexusagent 4242 Dec 22 06:15 auth.templ
+-rw-rw-rw- 1 nexusagent nexusagent 1514 Dec 22 06:31 billing.templ
+-rw-rw-rw- 1 nexusagent nexusagent 2950 Dec 22 06:27 catalog.templ
+-rw-rw-rw- 1 runner     runner      231 Dec 22 06:12 layout.templ
+NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS
+[0m
+[0m$ [0mgit ls-files | head -n 100; echo ---; ls ~/go/bin 2>/dev/null; ls /root/go/bin 2>/dev/null; ls /usr/local/go/bin 2>/dev/null; cat migrations/embed.go; cat internal/db/db.go
+.dockerignore
+.gitignore
+AGENTS.md
+Dockerfile
+cmd/app/main.go
+docker-compose.yml
+go.mod
+internal/db/auth.sql.go
+internal/db/clients.sql.go
+internal/db/db.go
+internal/db/meta.sql.go
+internal/db/models.go
+internal/db/products.sql.go
+internal/db/quotes.sql.go
+internal/web/auth.templ
+internal/web/billing.templ
+internal/web/catalog.templ
+internal/web/layout.templ
+migrations/001_init.sql
+migrations/002_auth_clients.sql
+migrations/003_products_quotes.sql
+migrations/004_invoices.sql
+migrations/005_invoice_quotes_nn.sql
+migrations/006_stock.sql
+migrations/embed.go
+queries/auth.sql
+queries/clients.sql
+queries/invoices.sql
+queries/meta.sql
+queries/products.sql
+queries/quotes.sql
+queries/stock.sql
+specs/CONTRACT.md
+specs/steps/step_01_socle.md
+specs/steps/step_02_devis.md
+specs/steps/step_03_factures.md
+specs/steps/step_04_migration_nn.md
+specs/steps/step_05_stock.md
+sqlc.yaml
+verify.sh
+---
+// Package migrations embeds the SQL migrations applied at startup (and read by sqlc as the schema).
+package migrations
+
+import "embed"
+
+//go:embed *.sql
+var FS embed.FS
+// Code generated by sqlc. DO NOT EDIT.
+// versions:
+//   sqlc v1.30.0
+
+package db
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type DBTX interface {
+	Exec(context.Context, string, ...interface{}) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...interface{}) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...interface{}) pgx.Row
+}
+
+func New(db DBTX) *Queries {
+	return &Queries{db: db}
+}
+
+type Queries struct {
+	db DBTX
+}
+
+func (q *Queries) WithTx(tx pgx.Tx) *Queries {
+	return &Queries{
+		db: tx,
+	}
+}
+[0m
+[0m# [0mTodos
+[•] Install sqlc/templ locally, regenerate baseline, confirm build
+[ ] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[ ] RBAC checks, user+audit endpoints, audit writes in main.go
+[ ] Audit-logs page (templ) + route
+[ ] gofmt + ./verify.sh until exit 0
+[ ] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+[0m$ [0mexport GOPATH=/tmp/gopath GOBIN=/tmp/gopath/bin; go install github.com/a-h/templ/cmd/templ@v0.3.943 github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0 2>&1 | tail -5; ls /tmp/gopath/bin
+go: downloading github.com/a-h/templ v0.3.943
+go: github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0: all arguments must refer to packages in the same module at the same version (@v0.3.943)
+ls: cannot access '/tmp/gopath/bin': No such file or directory
+[0m
+[0m$ [0mexport GOPATH=/tmp/gopath GOBIN=/tmp/gopath/bin; go install github.com/a-h/templ/cmd/templ@v0.3.943 2>&1 | tail -3; go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0 2>&1 | tail -3; ls /tmp/gopath/bin
+go: downloading github.com/mattn/go-isatty v0.0.20
+go: downloading golang.org/x/tools v0.35.0
+go: downloading golang.org/x/sys v0.34.0
+go: downloading modernc.org/memory v1.11.0
+go: downloading github.com/google/uuid v1.6.0
+go: downloading github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec
+sqlc
+templ
+[0m
+[0m$ [0mexport PATH=/tmp/gopath/bin:$PATH; templ generate && sqlc generate && git status --short && gofmt -l cmd internal; go vet ./... 2>&1 | head
+(✓) Complete [ updates=0 duration=3.162418ms ]
+ M internal/db/models.go
+ M internal/db/products.sql.go
+?? internal/db/invoices.sql.go
+?? internal/db/stock.sql.go
+?? internal/web/auth_templ.go
+?? internal/web/billing_templ.go
+?? internal/web/catalog_templ.go
+?? internal/web/layout_templ.go
+?? specs/steps/step_06_rbac_audit.md
+cmd/app/main.go:22:2: missing go.sum entry for module providing package github.com/jackc/pgx/v5 (imported by nexus/cmd/app); to add:
+	go get nexus/cmd/app
+cmd/app/main.go:23:2: missing go.sum entry for module providing package github.com/jackc/pgx/v5/pgconn (imported by nexus/cmd/app); to add:
+	go get nexus/cmd/app
+cmd/app/main.go:24:2: missing go.sum entry for module providing package github.com/jackc/pgx/v5/pgtype (imported by nexus/cmd/app); to add:
+	go get nexus/cmd/app
+cmd/app/main.go:25:2: missing go.sum entry for module providing package github.com/jackc/pgx/v5/pgxpool (imported by nexus/cmd/app); to add:
+	go get nexus/cmd/app
+internal/web/auth_templ.go:8:8: missing go.sum entry for module providing package github.com/a-h/templ (imported by nexus/internal/web); to add:
+	go get nexus/internal/web
+[0m
+[0m$ [0mexport PATH=/tmp/gopath/bin:$PATH GOPATH=/tmp/gopath; go mod tidy && go vet ./... && go build ./... && echo BUILD_OK; git status --short | head -20
+go: downloading github.com/jackc/pgx/v5 v5.7.6
+go: downloading github.com/google/go-cmp v0.6.0
+go: downloading github.com/stretchr/testify v1.10.0
+go: downloading golang.org/x/crypto v0.37.0
+go: downloading golang.org/x/text v0.24.0
+go: downloading github.com/pmezard/go-difflib v1.0.0
+BUILD_OK
+ M go.mod
+ M internal/db/models.go
+ M internal/db/products.sql.go
+?? go.sum
+?? internal/db/invoices.sql.go
+?? internal/db/stock.sql.go
+?? internal/web/auth_templ.go
+?? internal/web/billing_templ.go
+?? internal/web/catalog_templ.go
+?? internal/web/layout_templ.go
+?? specs/steps/step_06_rbac_audit.md
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[•] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[ ] RBAC checks, user+audit endpoints, audit writes in main.go
+[ ] Audit-logs page (templ) + route
+[ ] gofmt + ./verify.sh until exit 0
+[ ] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+[0m← [0mWrite migrations/007_rbac_audit.sql
+Wrote file successfully.
+[0m
+[0m→ [0mRead queries/auth.sql
+[0m
+[0m← [0mEdit queries/auth.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/auth.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/auth.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/auth.sql
+@@ -13,8 +13,11 @@
+ 
+ -- name: GetUserByID :one
+ SELECT * FROM users WHERE id = $1;
+ 
++-- name: ListUsersByOrganization :many
++SELECT * FROM users WHERE organization_id = $1 ORDER BY created_at ASC, id ASC;
++
+ -- name: GetOrganizationByID :one
+ SELECT * FROM organizations WHERE id = $1;
+ 
+ -- name: CreateSession :one
+
+[0m
+[0m← [0mWrite queries/audit.sql
+Wrote file successfully.
+[0m
+[0m$ [0mexport PATH=/tmp/gopath/bin:$PATH GOPATH=/tmp/gopath; sqlc generate && go build ./... && echo OK; ls internal/db/
+OK
+audit.sql.go
+auth.sql.go
+clients.sql.go
+db.go
+invoices.sql.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+stock.sql.go
+[0m
+[0m→ [0mRead internal/db/audit.sql.go
+[0m→ [0mRead internal/db/models.go
+[0m
+[0m$ [0mgrep -n "ListUsers" internal/db/auth.sql.go; grep -n "func (q \*Queries) ListUsers" -A3 internal/db/auth.sql.go
+167:const listUsersByOrganization = `-- name: ListUsersByOrganization :many
+171:func (q *Queries) ListUsersByOrganization(ctx context.Context, organizationID string) ([]User, error) {
+171:func (q *Queries) ListUsersByOrganization(ctx context.Context, organizationID string) ([]User, error) {
+172-	rows, err := q.db.Query(ctx, listUsersByOrganization, organizationID)
+173-	if err != nil {
+174-		return nil, err
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[✓] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[•] RBAC checks, user+audit endpoints, audit writes in main.go
+[ ] Audit-logs page (templ) + route
+[ ] gofmt + ./verify.sh until exit 0
+[ ] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+Migration and queries ready. Now the main.go changes: RBAC helper, audit helper, and wiring every mutation. I'll do many small edits.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -112,8 +112,10 @@
+ 	errMixedClients      = &apiError{http.StatusUnprocessableEntity, "mixed_clients", "quotes belong to different clients"}
+ 	errStockNotTracked   = &apiError{http.StatusUnprocessableEntity, "stock_not_tracked", "product does not track stock"}
+ 	errNegativeStock     = &apiError{http.StatusUnprocessableEntity, "negative_stock", "adjustment would make stock negative"}
+ 	errInsufficientStock = &apiError{http.StatusConflict, "insufficient_stock", "insufficient stock"}
++	errForbidden         = &apiError{http.StatusForbidden, "forbidden", "forbidden"}
++	errMethodNotAllowed  = &apiError{http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"}
+ )
+ 
+ func valErr(msg string) *apiError {
+ 	return &apiError{http.StatusUnprocessableEntity, "validation_error", msg}
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -480,8 +480,87 @@
+ 	v, _ := r.Context().Value(ctxKey{}).(*authCtx)
+ 	return v
+ }
+ 
++// requireRole reports whether the authenticated user may perform an action
++// guarded by the given allowed roles. It must be checked before validating
++// the request body or looking up the target entity (step 6).
++func requireRole(ctx *authCtx, allowed ...string) *apiError {
++	if ctx == nil {
++		return errUnauthorized
++	}
++	for _, role := range allowed {
++		if ctx.Role == role {
++			return nil
++		}
++	}
++	return errForbidden
++}
++
++func forbid(w http.ResponseWriter, aerr *apiError) bool {
++	if aerr == nil {
++		return false
++	}
++	writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++	return true
++}
++
++// ---------- audit log ----------
++
++func marshalSnapshot(v any) []byte {
++	if v == nil {
++		return []byte("null")
++	}
++	b, err := json.Marshal(v)
++	if err != nil {
++		return []byte("null")
++	}
++	return b
++}
++
++// appendAudit writes one audit entry using the same queries handle (and thus
++// the same transaction, when q is a tx handle) as the audited change, so a
++// failed/rejected action never leaves an entry behind.
++func appendAudit(ctx context.Context, q *db.Queries, orgID, actorID, action, entityType, entityID string, before, after any) error {
++	id, err := newID("aud_")
++	if err != nil {
++		return err
++	}
++	_, err = q.CreateAuditLog(ctx, db.CreateAuditLogParams{
++		ID: id, OrganizationID: orgID, ActorUserID: actorID,
++		Action: action, EntityType: entityType, EntityID: entityID,
++		BeforeSnapshot: marshalSnapshot(before), AfterSnapshot: marshalSnapshot(after),
++	})
++	return err
++}
++
++type auditLogOut struct {
++	ID          string          `json:"id"`
++	ActorUserID string          `json:"actor_user_id"`
++	Action      string          `json:"action"`
++	EntityType  string          `json:"entity_type"`
++	EntityID    string          `json:"entity_id"`
++	CreatedAt   string          `json:"created_at"`
++	Before      json.RawMessage `json:"before"`
++	After       json.RawMessage `json:"after"`
++}
++
++func auditLogToOut(a db.AuditLog) auditLogOut {
++	before := json.RawMessage("null")
++	if len(a.BeforeSnapshot) > 0 {
++		before = json.RawMessage(a.BeforeSnapshot)
++	}
++	after := json.RawMessage("null")
++	if len(a.AfterSnapshot) > 0 {
++		after = json.RawMessage(a.AfterSnapshot)
++	}
++	return auditLogOut{
++		ID: a.ID, ActorUserID: a.ActorUserID, Action: a.Action,
++		EntityType: a.EntityType, EntityID: a.EntityID,
++		CreatedAt: timeISO(a.CreatedAt), Before: before, After: after,
++	}
++}
++
+ func parseBody[T any](r *http.Request) (*T, *apiError) {
+ 	defer func() { _ = r.Body.Close() }()
+ 	var out T
+ 	dec := json.NewDecoder(r.Body)
+
+[0m
+Now add the users + audit handlers (after `handleMe`) and wire role checks into existing handlers.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -770,8 +770,167 @@
+ 		Organization: orgOut{ID: ctx.OrganizationID, Name: ctx.OrgName},
+ 	})
+ }
+ 
++// ---------- users (step 6, owner only) ----------
++
++func validRole(role string) bool {
++	switch role {
++	case "owner", "accountant", "sales":
++		return true
++	}
++	return false
++}
++
++func (s *server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner")) {
++		return
++	}
++	m, aerr := rawObject(r)
++	if aerr != nil {
++		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++		return
++	}
++	emailRaw, present, serr := getString(m, "email")
++	if serr != nil {
++		writeErr(w, serr.Status, serr.Code, serr.Message)
++		return
++	}
++	if !present || string(bytes.TrimSpace(m["email"])) == "null" {
++		writeErr(w, errValidation.Status, errValidation.Code, "invalid email, password too short, or missing role")
++		return
++	}
++	email := strings.TrimSpace(emailRaw)
++	pwRaw, presentPW, serr := getString(m, "password")
++	if serr != nil {
++		writeErr(w, serr.Status, serr.Code, serr.Message)
++		return
++	}
++	roleRaw, presentRole, serr := getString(m, "role")
++	if serr != nil {
++		writeErr(w, serr.Status, serr.Code, serr.Message)
++		return
++	}
++	if !presentPW || string(bytes.TrimSpace(m["password"])) == "null" || !presentRole || string(bytes.TrimSpace(m["role"])) == "null" {
++		writeErr(w, errValidation.Status, errValidation.Code, "invalid email, password too short, or missing role")
++		return
++	}
++	role := strings.TrimSpace(roleRaw)
++	if !validEmail(email) || len(pwRaw) < 8 || !validRole(role) {
++		writeErr(w, errValidation.Status, errValidation.Code, "invalid email, password too short, or missing role")
++		return
++	}
++	if _, err := s.q.GetUserByEmail(r.Context(), email); err == nil {
++		writeErr(w, errEmailTaken.Status, errEmailTaken.Code, errEmailTaken.Message)
++		return
++	} else if !errors.Is(err, pgx.ErrNoRows) {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	userID, err := newID("usr_")
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	pwHash, err := hashPassword(pwRaw)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	u, err := qtx.CreateUser(r.Context(), db.CreateUserParams{
++		ID: userID, Email: email, PasswordHash: pwHash, Role: role, OrganizationID: ctx.OrganizationID,
++	})
++	if err != nil {
++		if isUniqueViolation(err) {
++			writeErr(w, errEmailTaken.Status, errEmailTaken.Code, errEmailTaken.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := userOut{ID: u.ID, Email: u.Email, Role: u.Role}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "user", u.ID, nil, out); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		if isUniqueViolation(err) {
++			writeErr(w, errEmailTaken.Status, errEmailTaken.Code, errEmailTaken.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	writeAPI(w, http.StatusCreated, out)
++}
++
++func (s *server) handleListUsers(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner")) {
++		return
++	}
++	rows, err := s.q.ListUsersByOrganization(r.Context(), ctx.OrganizationID)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := make([]userOut, 0, len(rows))
++	for _, u := range rows {
++		out = append(out, userOut{ID: u.ID, Email: u.Email, Role: u.Role})
++	}
++	writeAPI(w, http.StatusOK, out)
++}
++
++// ---------- audit logs (step 6, append-only) ----------
++
++func (s *server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
++	entityType := r.URL.Query().Get("entity_type")
++	entityID := r.URL.Query().Get("entity_id")
++	var rows []db.AuditLog
++	var err error
++	switch {
++	case entityType != "" && entityID != "":
++		rows, err = s.q.ListAuditLogsByEntity(r.Context(), db.ListAuditLogsByEntityParams{
++			OrganizationID: ctx.OrganizationID, EntityType: entityType, EntityID: entityID,
++		})
++	case entityType != "":
++		rows, err = s.q.ListAuditLogsByEntityType(r.Context(), db.ListAuditLogsByEntityTypeParams{
++			OrganizationID: ctx.OrganizationID, EntityType: entityType,
++		})
++	case entityID != "":
++		rows, err = s.q.ListAuditLogsByEntityID(r.Context(), db.ListAuditLogsByEntityIDParams{
++			OrganizationID: ctx.OrganizationID, EntityID: entityID,
++		})
++	default:
++		rows, err = s.q.ListAuditLogs(r.Context(), ctx.OrganizationID)
++	}
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := make([]auditLogOut, 0, len(rows))
++	for _, a := range rows {
++		out = append(out, auditLogToOut(a))
++	}
++	writeAPI(w, http.StatusOK, out)
++}
++
++func (s *server) handleAuditLogsMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
++	writeErr(w, errMethodNotAllowed.Status, errMethodNotAllowed.Code, errMethodNotAllowed.Message)
++}
++
+ type clientReq struct {
+ 	Name      string  `json:"name"`
+ 	Email     *string `json:"email"`
+ 	Country   *string `json:"country"`
+
+[0m
+Now role-check + audit the client handlers.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -984,8 +984,11 @@
+ }
+ 
+ func (s *server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant", "sales")) {
++		return
++	}
+ 	req, aerr := parseClientReq(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1002,22 +1002,32 @@
+ 	if err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	c, err := s.q.CreateClient(r.Context(), db.CreateClientParams{
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	c, err := qtx.CreateClient(r.Context(), db.CreateClientParams{
+ 		ID: id, OrganizationID: ctx.OrganizationID, Name: name, Email: email, Country: country,
+ 		VatNumber: vatToText(vat),
+ 	})
+ 	if err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+ 	out := clientToOut(c)
+-	if out.VatNumber == nil {
+-		// Normalize null/missing to "" string? Spec says field exists; tests may expect null or "".
+-		// Keep as provided: if input vat was nil, output null; if empty string, "".
+-		// sqlc scan: null -> nil, "" -> pointer to "".
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "client", c.ID, nil, out); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
+ 	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	w.Header().Set("Content-Type", "application/json")
+ 	w.WriteHeader(http.StatusCreated)
+ 	_ = json.NewEncoder(w).Encode(out)
+ }
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1064,8 +1064,11 @@
+ }
+ 
+ func (s *server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant", "sales")) {
++		return
++	}
+ 	id := r.PathValue("id")
+ 	req, aerr := parseClientReq(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+@@ -1075,9 +1078,25 @@
+ 	if verr != nil {
+ 		writeErr(w, verr.Status, verr.Code, verr.Message)
+ 		return
+ 	}
+-	c, err := s.q.UpdateClient(r.Context(), db.UpdateClientParams{
++	beforeRow, err := s.q.GetClient(r.Context(), db.GetClientParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	c, err := qtx.UpdateClient(r.Context(), db.UpdateClientParams{
+ 		ID: id, OrganizationID: ctx.OrganizationID, Name: name, Email: email, Country: country,
+ 		VatNumber: vatToText(vat),
+ 	})
+ 	if err != nil {
+@@ -1087,8 +1106,16 @@
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "update", "client", c.ID, clientToOut(beforeRow), clientToOut(c)); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	w.Header().Set("Content-Type", "application/json")
+ 	_ = json.NewEncoder(w).Encode(clientToOut(c))
+ }
+ 
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1120,18 +1120,45 @@
+ }
+ 
+ func (s *server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant", "sales")) {
++		return
++	}
+ 	id := r.PathValue("id")
+-	n, err := s.q.DeleteClient(r.Context(), db.DeleteClientParams{ID: id, OrganizationID: ctx.OrganizationID})
++	beforeRow, err := s.q.GetClient(r.Context(), db.GetClientParams{ID: id, OrganizationID: ctx.OrganizationID})
+ 	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	n, err := qtx.DeleteClient(r.Context(), db.DeleteClientParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	if n == 0 {
+ 		writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "delete", "client", id, clientToOut(beforeRow), nil); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	w.WriteHeader(http.StatusNoContent)
+ }
+ 
+ // ---------- products ----------
+
+[0m
+Products next (owner+accountant for writes).
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1267,8 +1267,11 @@
+ }
+ 
+ func (s *server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	name, price, vat, sku, trackStock, allowBackorder, aerr := parseProductReq(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1280,17 +1280,32 @@
+ 	if err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	p, err := s.q.CreateProduct(r.Context(), db.CreateProductParams{
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	p, err := qtx.CreateProduct(r.Context(), db.CreateProductParams{
+ 		ID: id, OrganizationID: ctx.OrganizationID, Name: name, UnitPriceCents: price,
+ 		VatRate: tenthsToNumeric(vat), Sku: skuToText(sku),
+ 		TrackStock: trackStock, AllowBackorder: allowBackorder,
+ 	})
+ 	if err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "product", p.ID, nil, productToOut(p)); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	writeAPI(w, http.StatusCreated, productToOut(p))
+ }
+ 
+ func (s *server) handleListProducts(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1338,15 +1338,34 @@
+ }
+ 
+ func (s *server) handleUpdateProduct(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	id := r.PathValue("id")
+ 	name, price, vat, sku, trackStock, allowBackorder, aerr := parseProductReq(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+ 	}
+-	p, err := s.q.UpdateProduct(r.Context(), db.UpdateProductParams{
++	beforeRow, err := s.q.GetProduct(r.Context(), db.GetProductParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	p, err := qtx.UpdateProduct(r.Context(), db.UpdateProductParams{
+ 		ID: id, OrganizationID: ctx.OrganizationID, Name: name, UnitPriceCents: price,
+ 		VatRate: tenthsToNumeric(vat), Sku: skuToText(sku),
+ 		TrackStock: trackStock, AllowBackorder: allowBackorder,
+ 	})
+@@ -1357,8 +1376,16 @@
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "update", "product", p.ID, productToOut(beforeRow), productToOut(p)); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	writeAPI(w, http.StatusOK, productToOut(p))
+ }
+ 
+ func (s *server) handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1389,18 +1389,45 @@
+ }
+ 
+ func (s *server) handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	id := r.PathValue("id")
+-	n, err := s.q.DeleteProduct(r.Context(), db.DeleteProductParams{ID: id, OrganizationID: ctx.OrganizationID})
++	beforeRow, err := s.q.GetProduct(r.Context(), db.GetProductParams{ID: id, OrganizationID: ctx.OrganizationID})
+ 	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	n, err := qtx.DeleteProduct(r.Context(), db.DeleteProductParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	if n == 0 {
+ 		writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "delete", "product", id, productToOut(beforeRow), nil); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	w.WriteHeader(http.StatusNoContent)
+ }
+ 
+ // ---------- stock movements ----------
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1462,8 +1462,11 @@
+ }
+ 
+ func (s *server) handleCreateStockMovement(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+
+[0m
+Quotes: create/update/transition = owner+sales.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1754,8 +1754,11 @@
+ }
+ 
+ func (s *server) handleCreateQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "sales")) {
++		return
++	}
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1850,15 +1850,19 @@
+ 			writeErr(w, 500, "internal_error", "internal error")
+ 			return
+ 		}
+ 	}
+-	if err := tx.Commit(r.Context()); err != nil {
++	out, aerr3 := s.loadQuoteOutTx(r.Context(), qtx, q, ctx.OrganizationID)
++	if aerr3 != nil {
++		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++		return
++	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "quote", q.ID, nil, out); err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	out, aerr3 := s.loadQuoteOut(r, q)
+-	if aerr3 != nil {
+-		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+ 	writeAPI(w, http.StatusCreated, out)
+ }
+
+[0m
+Need `loadQuoteOutTx` variant. Check the current `loadQuoteOut` and refactor it.
+[0m$ [0mgrep -n "func (s \*server) loadQuoteOut" cmd/app/main.go
+1735:func (s *server) loadQuoteOut(r *http.Request, q db.Quote) (quoteOut, *apiError) {
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=1735, limit=25][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1731,20 +1731,19 @@
+ 	}
+ 	return out, sumHT, sumVAT, nil
+ }
+ 
+-func (s *server) loadQuoteOut(r *http.Request, q db.Quote) (quoteOut, *apiError) {
+-	lines, err := s.q.ListQuoteLines(r.Context(), q.ID)
++func (s *server) loadQuoteOutTx(ctx context.Context, q *db.Queries, quote db.Quote, orgID string) (quoteOut, *apiError) {
++	lines, err := q.ListQuoteLines(ctx, quote.ID)
+ 	if err != nil {
+ 		return quoteOut{}, &apiError{500, "internal_error", "internal error"}
+ 	}
+ 	if lines == nil {
+ 		lines = []db.QuoteLine{}
+ 	}
+-	out := quoteToOut(q, lines)
+-	ctx := getCtx(r)
+-	if ctx != nil {
+-		if invID, err := s.q.GetInvoiceIDByQuoteID(r.Context(), db.GetInvoiceIDByQuoteIDParams{QuoteID: q.ID, OrganizationID: ctx.OrganizationID}); err == nil {
++	out := quoteToOut(quote, lines)
++	if orgID != "" {
++		if invID, err := q.GetInvoiceIDByQuoteID(ctx, db.GetInvoiceIDByQuoteIDParams{QuoteID: quote.ID, OrganizationID: orgID}); err == nil {
+ 			v := invID
+ 			out.InvoiceID = &v
+ 		} else if !errors.Is(err, pgx.ErrNoRows) {
+ 			return quoteOut{}, &apiError{500, "internal_error", "internal error"}
+@@ -1752,8 +1751,17 @@
+ 	}
+ 	return out, nil
+ }
+ 
++func (s *server) loadQuoteOut(r *http.Request, q db.Quote) (quoteOut, *apiError) {
++	ctx := getCtx(r)
++	orgID := ""
++	if ctx != nil {
++		orgID = ctx.OrganizationID
++	}
++	return s.loadQuoteOutTx(r.Context(), s.q, q, orgID)
++}
++
+ func (s *server) handleCreateQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
+ 	if forbid(w, requireRole(ctx, "owner", "sales")) {
+ 		return
+
+[0m
+Now update-quote and transition handlers.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1926,8 +1926,11 @@
+ }
+ 
+ func (s *server) handleUpdateQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "sales")) {
++		return
++	}
+ 	id := r.PathValue("id")
+ 	// Parse body first so unparseable JSON -> 400 regardless? Common priority: 404 vs 400. We'll parse, then 404, then 409, then validation.
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1949,8 +1949,13 @@
+ if q.Status != "draft" {
+ 	writeErr(w, errNotEditable.Status, errNotEditable.Code, errNotEditable.Message)
+ 	return
+ }
++before, aerrBefore := s.loadQuoteOut(r, q)
++if aerrBefore != nil {
++	writeErr(w, aerrBefore.Status, aerrBefore.Code, aerrBefore.Message)
++	return
++}
+ var global tenths
+ if gRaw, ok := getRaw(m, "global_discount_pct"); ok {
+ 	if string(bytes.TrimSpace(gRaw)) == "null" {
+ 		writeErr(w, errValidation.Status, errValidation.Code, "global_discount_pct must be a number")
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2029,20 +2029,29 @@
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	if err := tx.Commit(r.Context()); err != nil {
+-		writeErr(w, 500, "internal_error", "internal error")
++	out, aerr3 := s.loadQuoteOutTx(r.Context(), qtx, cur, ctx.OrganizationID)
++	// `cur` still carries the pre-update totals; reload the updated row inside the tx
++	// by re-reading via the tx handle would need another query, so fetch fresh from tx:
++	if aerr3 == nil {
++		freshTx, ferr := qtx.GetQuote(r.Context(), db.GetQuoteParams{ID: id, OrganizationID: ctx.OrganizationID})
++		if ferr != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++		out, aerr3 = s.loadQuoteOutTx(r.Context(), qtx, freshTx, ctx.OrganizationID)
++	}
++	if aerr3 != nil {
++		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
+ 		return
+ 	}
+-	fresh, err := s.q.GetQuote(r.Context(), db.GetQuoteParams{ID: id, OrganizationID: ctx.OrganizationID})
+-	if err != nil {
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "update", "quote", id, before, out); err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	out, aerr3 := s.loadQuoteOut(r, fresh)
+-	if aerr3 != nil {
+-		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+ 	writeAPI(w, http.StatusOK, out)
+ }
+
+[0m
+Hmm, that update-quote edit is awkward (double load, stale `cur`). Let me clean it: just fetch fresh inside tx once.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2029,19 +2029,14 @@
+ 	}
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+-out, aerr3 := s.loadQuoteOutTx(r.Context(), qtx, cur, ctx.OrganizationID)
+-// `cur` still carries the pre-update totals; reload the updated row inside the tx
+-// by re-reading via the tx handle would need another query, so fetch fresh from tx:
+-if aerr3 == nil {
+-	freshTx, ferr := qtx.GetQuote(r.Context(), db.GetQuoteParams{ID: id, OrganizationID: ctx.OrganizationID})
+-	if ferr != nil {
+-		writeErr(w, 500, "internal_error", "internal error")
+-		return
+-	}
+-	out, aerr3 = s.loadQuoteOutTx(r.Context(), qtx, freshTx, ctx.OrganizationID)
++freshTx, ferr := qtx.GetQuote(r.Context(), db.GetQuoteParams{ID: id, OrganizationID: ctx.OrganizationID})
++if ferr != nil {
++	writeErr(w, 500, "internal_error", "internal error")
++	return
+ }
++out, aerr3 := s.loadQuoteOutTx(r.Context(), qtx, freshTx, ctx.OrganizationID)
+ if aerr3 != nil {
+ 	writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
+ 	return
+ }
+
+[0m
+Also `cur` is now maybe unused? It's used for the status check (`cur.Status`). Fine.
+
+Now transition handler.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2610,8 +2610,11 @@
+ }
+ 
+ func (s *server) handleTransitionQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "sales")) {
++		return
++	}
+ 	id := r.PathValue("id")
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2642,27 +2642,47 @@
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
++	before, aerrB := s.loadQuoteOut(r, q)
++	if aerrB != nil {
++		writeErr(w, aerrB.Status, aerrB.Code, aerrB.Message)
++		return
++	}
+ 	allowed := (q.Status == "draft" && to == "sent") || (q.Status == "sent" && (to == "accepted" || to == "rejected"))
+ 	if !allowed {
+ 		writeErr(w, errInvalidTrans.Status, errInvalidTrans.Code, errInvalidTrans.Message)
+ 		return
+ 	}
+-	upd, err := s.q.TransitionQuote(r.Context(), db.TransitionQuoteParams{ID: id, OrganizationID: ctx.OrganizationID, Status: to, Status_2: q.Status})
++	tx, err := s.pool.Begin(r.Context())
+ 	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	upd, err := qtx.TransitionQuote(r.Context(), db.TransitionQuoteParams{ID: id, OrganizationID: ctx.OrganizationID, Status: to, Status_2: q.Status})
++	if err != nil {
+ 		if errors.Is(err, pgx.ErrNoRows) {
+ 			writeErr(w, errInvalidTrans.Status, errInvalidTrans.Code, errInvalidTrans.Message)
+ 			return
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	out, aerr2 := s.loadQuoteOut(r, upd)
++	out, aerr2 := s.loadQuoteOutTx(r.Context(), qtx, upd, ctx.OrganizationID)
+ 	if aerr2 != nil {
+ 		writeErr(w, aerr2.Status, aerr2.Code, aerr2.Message)
+ 		return
+ 	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "transition", "quote", id, before, out); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	writeAPI(w, http.StatusOK, out)
+ }
+ 
+ func main() {
+
+[0m
+Invoices: create + payments = owner+accountant.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2159,8 +2159,11 @@
+ }
+ 
+ func (s *server) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+ 		return
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2441,21 +2441,25 @@
+ 			writeErr(w, 500, "internal_error", "internal error")
+ 			return
+ 		}
+ 	}
++	out, aerr3 := s.loadInvoiceOutTx(r.Context(), qtx, inv)
++	if aerr3 != nil {
++		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++		return
++	}
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "invoice", inv.ID, nil, out); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
+ 	if err := tx.Commit(r.Context()); err != nil {
+ 		if isUniqueViolation(err) {
+ 			writeErr(w, errQuoteAlready.Status, errQuoteAlready.Code, errQuoteAlready.Message)
+ 			return
+ 		}
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	out, aerr3 := s.loadInvoiceOut(r, inv)
+-	if aerr3 != nil {
+-		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
+-		return
+-	}
+ 	writeAPI(w, http.StatusCreated, out)
+ }
+ 
+ func (s *server) handleListInvoices(w http.ResponseWriter, r *http.Request) {
+
+[0m
+Now payments.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2516,8 +2516,11 @@
+ }
+ 
+ func (s *server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
+ 	id := r.PathValue("id")
+ 	m, aerr := rawObject(r)
+ 	if aerr != nil {
+ 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2562,8 +2562,13 @@
+ 	}
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
++before, aerrB := s.loadInvoiceOutTx(r.Context(), qtx, inv)
++if aerrB != nil {
++	writeErr(w, aerrB.Status, aerrB.Code, aerrB.Message)
++	return
++}
+ // prefer persisted paid_cents; fall back to sum of payments if drifted
+ paid := inv.PaidCents
+ pays, err := qtx.ListInvoicePayments(r.Context(), inv.ID)
+ if err != nil {
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2616,8 +2616,12 @@
+ if aerr3 != nil {
+ 	writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
+ 	return
+ }
++if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "payment", "invoice", id, before, out); err != nil {
++	writeErr(w, 500, "internal_error", "internal error")
++	return
++}
+ if err := tx.Commit(r.Context()); err != nil {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+
+[0m
+Routes: add /api/users, /api/audit-logs (+405 variants), /audit-logs page.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2788,8 +2788,24 @@
+ 
+ mux.HandleFunc("POST /api/stock-movements", s.requireAuth(s.handleCreateStockMovement))
+ mux.HandleFunc("GET /api/stock-movements", s.requireAuth(s.handleListStockMovements))
+ 
++mux.HandleFunc("POST /api/users", s.requireAuth(s.handleCreateUser))
++mux.HandleFunc("GET /api/users", s.requireAuth(s.handleListUsers))
++
++mux.HandleFunc("GET /api/audit-logs", s.requireAuth(s.handleListAuditLogs))
++mux.HandleFunc("POST /api/audit-logs", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("PUT /api/audit-logs", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("PATCH /api/audit-logs", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("DELETE /api/audit-logs", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("POST /api/audit-logs/{id}", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("PUT /api/audit-logs/{id}", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("PATCH /api/audit-logs/{id}", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("DELETE /api/audit-logs/{id}", s.requireAuth(s.handleAuditLogsMethodNotAllowed))
++mux.HandleFunc("GET /audit-logs", func(w http.ResponseWriter, r *http.Request) {
++	_ = web.AuditLogsPage().Render(r.Context(), w)
++})
++
+ port := os.Getenv("PORT")
+ if port == "" {
+ 	port = "3000"
+ }
+
+[0m
+Note: `GET /api/audit-logs/{id}` is not registered — ServeMux will 404. Spec only requires write methods → 405. Should GET on a single entry be supported? Not specified. 404 is fine... but hmm, if a test does `GET /api/audit-logs/{id}` expecting something? Unlikely — spec only defines the list endpoint. Keep 404. Actually wait: what about other methods like HEAD on /api/audit-logs? `GET` pattern auto-handles HEAD in Go 1.22+ ServeMux? It handles HEAD via GET. Fine.
+
+Now create the audit page templ. Check billing.templ structure to copy style.
+[0m→ [0mRead internal/web/billing.templ
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[✓] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[✓] RBAC checks, user+audit endpoints, audit writes in main.go
+[•] Audit-logs page (templ) + route
+[ ] gofmt + ./verify.sh until exit 0
+[ ] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+[0m✗ [0mEdit internal/web/billing.templ failed
+[91m[1mError: [0mNo changes to apply: oldString and newString are identical.
+I'll append the AuditLogsPage to billing.templ (avoid new file churn issues with templ/package—same package fine).
+[0m
+[0m$ [0mcat >> internal/web/billing.templ <<'EOF'
+
+templ AuditLogsPage() {
+	<html>
+		<head>
+			<meta charset="utf-8"/>
+			<title>Audit logs</title>
+			<script src="https://unpkg.com/htmx.org@2.0.4"></script>
+		</head>
+		<body>
+			<h1>Audit logs</h1>
+			<table data-testid="audit-logs-table">
+				<thead>
+					<tr><th>Action</th><th>Entity type</th><th>Entity ID</th><th>Actor</th><th>Created at</th><th>Status</th></tr>
+				</thead>
+				<tbody id="audit-logs-body">
+					<tr><td colspan="6" data-testid="status-cell"></td></tr>
+				</tbody>
+			</table>
+			<script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/audit-logs', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('audit-logs-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEach(function(a) {
+								var tr = document.createElement('tr');
+								[a.action, a.entity_type, a.entity_id, a.actor_user_id, a.created_at].forEach(function(v) {
+									var td = document.createElement('td');
+									td.textContent = (v === null || v === undefined) ? '' : v;
+									tr.appendChild(td);
+								});
+								var td = document.createElement('td');
+								td.setAttribute('data-testid', 'status-cell');
+								td.textContent = a.after && a.after.status ? a.after.status : '';
+								tr.appendChild(td);
+								body.appendChild(tr);
+							});
+						}
+					}).catch(function() {});
+			</script>
+		</body>
+	</html>
+}
+EOF
+echo done
+done
+[0m
+[0m$ [0mexport PATH=/tmp/gopath/bin:$PATH GOPATH=/tmp/gopath; templ generate && gofmt -w cmd/app/main.go && go build ./... && go vet ./... && echo BUILD_OK
+(✓) Complete [ updates=0 duration=4.332361ms ]
+BUILD_OK
+[0m
+[0m$ [0mgrep -c AuditLogsPage internal/web/billing_templ.go; git status --short
+1
+ M cmd/app/main.go
+ M go.mod
+ M internal/db/auth.sql.go
+ M internal/db/models.go
+ M internal/db/products.sql.go
+ M internal/web/billing.templ
+ M queries/auth.sql
+?? go.sum
+?? internal/db/audit.sql.go
+?? internal/db/invoices.sql.go
+?? internal/db/stock.sql.go
+?? internal/web/auth_templ.go
+?? internal/web/billing_templ.go
+?? internal/web/catalog_templ.go
+?? internal/web/layout_templ.go
+?? migrations/007_rbac_audit.sql
+?? queries/audit.sql
+?? specs/steps/step_06_rbac_audit.md
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[✓] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[✓] RBAC checks, user+audit endpoints, audit writes in main.go
+[✓] Audit-logs page (templ) + route
+[•] gofmt + ./verify.sh until exit 0
+[ ] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -15; echo "exit=$?"
+#19 exporting to image
+#19 exporting layers
+#19 exporting layers 0.5s done
+#19 exporting manifest sha256:0a65ecf99019f4faf102ffeb988593525e5323742f12aff5611f8695b6f8d5f3 done
+#19 exporting config sha256:9af903c577daa42ae1e77b634a1ac9aa2c0fac718f206f3d73b835e62bc6ce60 done
+#19 exporting attestation manifest sha256:8ad648646e27425e8e726d622bf4e7f3fe222daf80d71e11da4895b1c3420f66 done
+#19 exporting manifest list sha256:aa5315276d9b3bb6a52b28ed3a5e2adca166e4fba54c354ff58cbe5155c3526a done
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#19 DONE 0.6s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+exit=0
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[✓] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[✓] RBAC checks, user+audit endpoints, audit writes in main.go
+[✓] Audit-logs page (templ) + route
+[✓] gofmt + ./verify.sh until exit 0
+[•] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -3; sleep 3; curl -s -w "\n%{http_code}\n" localhost:3000/health
+Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (fb9a2bb88808a596c59e7e57c8b6184387ba3a0a037556748bc8c6a30c6952b9): Bind for :::3000 failed: port is already allocated
+{"status":"ok"}
+
+200
+[0m
+[0m$ [0mdocker ps; ss -tlnp 2>/dev/null | grep 3000 || netstat -tlnp 2>/dev/null | grep 3000
+CONTAINER ID   IMAGE                       COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+4b1ee0bdd8bc   postgres:16-alpine          "docker-entrypoint.s…"   8 seconds ago   Up 7 seconds (healthy)   5432/tcp                                      workspace-db-1
+bd7db96c3e16   nexus_gotemplhtmxsqlc-app   "/app"                   4 minutes ago   Up 4 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_gotemplhtmxsqlc-app-1
+d556f484852a   postgres:16-alpine          "docker-entrypoint.s…"   4 minutes ago   Up 4 minutes (healthy)   5432/tcp                                      nexus_gotemplhtmxsqlc-db-1
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+Port 3000 is taken by another container. Let me check whether it's this workspace's leftover or something else.
+[0m$ [0mdocker inspect nexus_gotemplhtmxsqlc-app-1 --format '{{json .Config.Labels}} {{.Image}} {{.Created}}'; docker volume ls | head; docker inspect nexus_gotemplhtmxsqlc-app-1 --format '{{range .Mounts}}{{.Source}} {{end}}'
+{"com.docker.compose.config-hash":"120a7045bce1472652c538e5c8f3d9ad60129ab45e92298a433d17479648ccda","com.docker.compose.container-number":"1","com.docker.compose.depends_on":"db:service_healthy:false","com.docker.compose.image":"sha256:874c1464209272576ba0a3572e1adc31958837095d1ddd24ab1755bc58ac89a9","com.docker.compose.oneoff":"False","com.docker.compose.project":"nexus_gotemplhtmxsqlc","com.docker.compose.project.config_files":"/tmp/nexus-work/go-templ-htmx-sqlc/workspace/docker-compose.yml","com.docker.compose.project.working_dir":"/tmp/nexus-work/go-templ-htmx-sqlc/workspace","com.docker.compose.service":"app","com.docker.compose.version":"5.1.3"} sha256:874c1464209272576ba0a3572e1adc31958837095d1ddd24ab1755bc58ac89a9 2026-12-22T06:40:24.495012131Z
+DRIVER    VOLUME NAME
+local     nexus_gotemplhtmxsqlc_dbdata
+local     workspace_dbdata
+[0m
+[0m$ [0mdocker compose -p nexus_gotemplhtmxsqlc up -d --build 2>&1 | tail -4; sleep 3; curl -s -w "\n%{http_code}\n" localhost:3000/health; docker logs nexus_gotemplhtmxsqlc-app-1 --tail 5 2>&1
+Container nexus_gotemplhtmxsqlc-db-1 Waiting 
+ Container nexus_gotemplhtmxsqlc-db-1 Healthy 
+ Container nexus_gotemplhtmxsqlc-app-1 Starting 
+ Container nexus_gotemplhtmxsqlc-app-1 Started 
+{"status":"ok"}
+
+200
+[0m
+It's running (same workspace, just a different compose project name — likely an auto-started instance). The DB volume `nexus_gotemplhtmxsqlc_dbdata` has pre-existing data from earlier steps? Let me check what's in it — useful for testing the migration path (existing users → owner).
+[0m$ [0mdocker compose -p nexus_gotemplhtmxsqlc exec -T db psql -U app -d app -c "SELECT name FROM schema_migrations ORDER BY name;" -c "SELECT id,email,role,organization_id FROM users;" -c "\dt" 2>&1 | head -40
+name            
+---------------------------
+ 001_init.sql
+ 002_auth_clients.sql
+ 003_products_quotes.sql
+ 004_invoices.sql
+ 005_invoice_quotes_nn.sql
+ 006_stock.sql
+ 007_rbac_audit.sql
+(7 rows)
+
+                  id                  |                        email                        | role  |           organization_id            
+--------------------------------------+-----------------------------------------------------+-------+--------------------------------------
+ usr_19d50b8fc1eaa7ee3c011a912aa5b81e | reg-1797920405956-0.6942596536936085@example.test   | owner | org_5f9b919df6bbfdd4a9ac455f5c5e2fec
+ usr_3f64b064b28d752bc3de60f9371bd707 | u-6fa98363-8485-4d11-9efb-f89a73adff24@example.test | owner | org_7bf7db93a433e59e3f38c48e8de70ac0
+ usr_af5ae79e14cf6dac12740de093db8444 | u-64206d55-053e-4bc2-b3a1-4b45582a6219@example.test | owner | org_4cd28acace64f608ab6dcfb45b41ef90
+ usr_9a02e6b65a85ab2b47d282c173d3875e | u-904baeaa-a39d-49af-81fd-ea18e1123f5c@example.test | owner | org_7407ba588a7a72a563a6397bd68cedec
+ usr_c23d1a062866e2dde0df443d9b3a029a | u-548f32e0-63f1-436b-a022-9c710cd51103@example.test | owner | org_60bc645f6a0fbce7071c967d12341eb1
+ usr_3ce479ab0aaa8323561b2fd83bb0bf18 | u-87990c95-dd98-46e3-997f-63d1754c08e5@example.test | owner | org_a3df3dc34f78b06329048774332a21a7
+ usr_b0d0a6bc4a13386f2e3ca37b43c6f7e2 | u-fda11906-e635-4382-89ff-c718c3a95662@example.test | owner | org_00d46a93974cbf20ab5605fa0eb40835
+ usr_d092ceb719a9530f236f675f8625c18f | reg-1797921019079-0.16785035814746196@example.test  | owner | org_0763bdbced9842c386d2a2d35e9c938b
+ usr_54b9c691c23d94cb1242bc8035ad9bcf | u-67076094-d75e-4f30-af6d-744d127de784@example.test | owner | org_0d3112daa30bc2b4b03d0a15cdd543e2
+ usr_74f5183f4407aff97d03c0adad692bd3 | u-5d3b51f7-5090-4d6f-8c12-b51f3e3787c7@example.test | owner | org_a15441f8d58f82c0400312d820042fea
+ usr_cacc7be095010f8a4b3590737ff4763d | u-aa1cb992-b9b6-4160-a979-543d060e0da1@example.test | owner | org_35512eb8733235d532f9146ed88a9333
+ usr_6f38e25dc08138af054a09f64c7e851f | u-bb328724-ae9e-42e2-872c-eb54a422d273@example.test | owner | org_061a6a41d3049ad2050f6161bc2d4d5c
+ usr_688c3934172f1509d0f5499afcd1948e | u-6246ab7b-e330-4a93-b297-83812a8c7e21@example.test | owner | org_b47a5549f8658a21f80591b43b6d6378
+ usr_b3e734b8c5e2c91eb085aaff5a02288d | u-9e9d4292-8a99-4bf5-bd79-10ad0ea16925@example.test | owner | org_e4cb7cb19fb33234234c9d8fdf03e250
+ usr_e2558150577a27c9f76c5891d6e43739 | u-5a7e61cc-d413-48ae-b169-e8d7f0096d4b@example.test | owner | org_42d3abbd59c32639da157791fdf79f16
+ usr_596f21101ee2f9faea63dbbad0a58c3e | u-06d41c68-7474-4940-ba39-10dc450bd52d@example.test | owner | org_3ef042c9a0607bbf45af925f452e9898
+ usr_a94727335672cb03e2da89e470ac2383 | u-4a4bc84d-437b-42d1-9944-0ddbd1f95f6d@example.test | owner | org_e09f6c76d0f6d6b422d33379411faf60
+ usr_cf75289ec1588eb3f58b20fe2768e109 | u-3b107d72-754b-4463-99d5-ebbaf491004c@example.test | owner | org_6284ccd10a33b4d6113a8c4fe0bb4d9b
+ usr_694f067bf5be465d974ee65839e36baa | u-451399a4-e951-4ddc-a654-dc1769e683ec@example.test | owner | org_c75736357921fe034b8cbeb4a9028f85
+ usr_0486fc93818af92a9347e877ea3d5c5e | u-bc003c25-a9d4-413a-adf1-06863d2fe25a@example.test | owner | org_20109497f634ca5963c6e2f33a8c033f
+ usr_cf26d5ab98ebd0d28e882c4e4d30eee6 | u-7aa785a0-6066-42f1-be1a-e594fecd306c@example.test | owner | org_cfa7826a5684379d5777359be85f5fb2
+ usr_21ea62a107531cfc88e2da04102981ed | u-4861449d-3e1f-4513-9f92-34f0ed2996e7@example.test | owner | org_b273f65ff39943dc68a19972e3b3d789
+ usr_6d86e92ce7ea81d92501c966967b7cfd | u-f4bd11dd-172d-4db4-aa97-ea06949caf59@example.test | owner | org_ce0c42c75f997f33299907d7e4d98708
+ usr_21c5dd5382d4cd38c763c12785aef95d | u-7aa3fd92-372d-4d08-873e-107e0408308d@example.test | owner | org_96469b85d37b96dbd76621d1be9ded06
+ usr_6bbf8723f0de90a383bc42a1995ceb6b | u-2c63e61b-20f1-4fca-8020-0421b538b488@example.test | owner | org_0693fecccd6880173647b1b702e2ea16
+ usr_0984d23834a73458885e5b6a68df091e | reg-1797921235522-0.79303079683905@example.test     | owner | org_28ddd996dd49a8a497eebd51faeb2bde
+ usr_ba1bcd9e08113fbd674123536231c784 | u-8b97b24c-4bc2-40b2-a3cd-f3aed9dcbf22@example.test | owner | org_ae3266211b50398122182ea32c859e9f
+[0m
+Migration 007 applied on the pre-existing DB; existing users are `owner`. Now exercising the API end-to-end.
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, uuid
+B="http://localhost:3000"
+def call(m,p,b=None,t=None):
+    r=urllib.request.Request(B+p,method=m)
+    data=None
+    if b is not None:
+        data=json.dumps(b).encode(); r.add_header("Content-Type","application/json")
+    if t: r.add_header("Authorization","Bearer "+t)
+    try:
+        with urllib.request.urlopen(r,data) as x: return x.status, json.loads(x.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode()[:200]
+sfx=uuid.uuid4().hex[:8]
+st,r=call("POST","/api/auth/register",{"email":f"own-{sfx}@ex.com","password":"password123","organization_name":"Acme"})
+print("register",st,r["user"]); OWNER=r["token"]
+st,r=call("POST","/api/users",{"email":f"acc-{sfx}@ex.com","password":"password123","role":"accountant"},OWNER)
+print("create accountant",st,r); ACC_U=r
+st,r=call("POST","/api/users",{"email":f"sal-{sfx}@ex.com","password":"password123","role":"sales"},OWNER)
+print("create sales",st,r); SAL_U=r
+st,r=call("POST","/api/auth/login",{"email":f"acc-{sfx}@ex.com","password":"password123"})
+print("acc login",st,r["user"]); ACC=r["token"]
+st,r=call("POST","/api/auth/login",{"email":f"sal-{sfx}@ex.com","password":"password123"})
+print("sal login",st,r["user"]); SAL=r["token"]
+st,r=call("GET","/api/auth/me",None,ACC); print("acc me",st,r)
+st,r=call("GET","/api/users",None,OWNER); print("list users owner",st,len(r),r)
+st,r=call("GET","/api/users",None,ACC); print("list users acc",st,r)
+st,r=call("GET","/api/users",None,SAL); print("list users sal",st,r)
+st,r=call("POST","/api/users",{"email":f"x-{sfx}@ex.com","password":"password123","role":"boss"},OWNER)
+print("bad role",st,r)
+st,r=call("POST","/api/users",{"email":f"acc-{sfx}@ex.com","password":"password123","role":"sales"},OWNER)
+print("dup email",st,r)
+st,r=call("POST","/api/users",{"email":"bad","password":"short","role":"sales"},OWNER)
+print("invalid user",st,r)
+# clients: all roles may create
+for nm,t in [("owner",OWNER),("acc",ACC),("sal",SAL)]:
+    st,r=call("POST","/api/clients",{"name":"Cli "+nm,"email":"c@ex.com","country":"FR"},t)
+    print("create client",nm,st,r.get("id") if isinstance(r,dict) else r)
+    if nm=="owner": CLI=r["id"]
+# products: sales forbidden (before body validation -> even bad body 403)
+st,r=call("POST","/api/products",{"name":"P","unit_price_cents":1000,"vat_rate":20},SAL); print("sales create product",st,r)
+st,r=call("POST","/api/products",{"bogus":1},SAL); print("sales create product bad body",st,r)
+st,r=call("POST","/api/products",{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":True},ACC)
+print("acc create product",st,r); PROD=r["id"]
+st,r=call("POST","/api/products",{"name":"Widget2","unit_price_cents":500,"vat_rate":5.5},OWNER)
+print("owner create product",st,r); PROD2=r["id"]
+st,r=call("PUT",f"/api/products/{PROD}",{"name":"WidgetX","unit_price_cents":1200,"vat_rate":20,"track_stock":True},SAL)
+print("sales update product",st,r)
+st,r=call("PUT",f"/api/products/{PROD}",{"name":"WidgetX","unit_price_cents":1200,"vat_rate":20,"track_stock":True},ACC)
+print("acc update product",st,r)
+# quotes: accountant forbidden
+st,r=call("POST","/api/quotes",{"client_id":CLI,"lines":[{"product_id":PROD,"quantity":2}]},ACC); print("acc create quote",st,r)
+st,r=call("POST","/api/quotes",{"client_id":CLI,"lines":[{"product_id":PROD,"quantity":2}]},SAL)
+print("sal create quote",st,r); QUO=r["id"]
+st,r=call("PUT",f"/api/quotes/{QUO}",{"lines":[{"product_id":PROD,"quantity":3}]},SAL); print("sal update quote",st,r)
+st,r=call("POST",f"/api/quotes/{QUO}/transition",{"to":"sent"},SAL); print("sal transition sent",st,r["status"])
+st,r=call("POST",f"/api/quotes/{QUO}/transition",{"to":"accepted"},ACC); print("acc transition",st,r)
+st,r=call("POST",f"/api/quotes/{QUO}/transition",{"to":"bogus"},SAL); print("bad transition target",st,r)
+st,r=call("POST",f"/api/quotes/{QUO}/transition",{"to":"accepted"},SAL); print("sal transition accepted",st,r["status"])
+# invoices: sales forbidden
+st,r=call("POST","/api/invoices",{"quote_id":QUO},SAL); print("sal create invoice",st,r)
+st,r=call("POST","/api/stock-movements",{"product_id":PROD,"type":"in","quantity":10},ACC); print("acc stock in",st,r)
+st,r=call("POST","/api/stock-movements",{"product_id":PROD,"type":"in","quantity":10},SAL); print("sal stock in",st,r)
+st,r=call("POST","/api/invoices",{"quote_id":QUO},ACC); print("acc create invoice",st,r); INV=r["id"]
+st,r=call("POST",f"/api/invoices/{INV}/payments",{"amount_cents":100},SAL); print("sal payment",st,r)
+st,r=call("POST",f"/api/invoices/{INV}/payments",{"amount_cents":100},ACC); print("acc payment",st,r["paid_cents"],r["status"])
+# deletes
+st,r=call("DELETE",f"/api/clients/{CLI}",SAL); print("sal delete client(draft quote refs?)",st,r)
+st,r=call("DELETE",f"/api/products/{PROD2}",SAL); print("sal delete product",st,r)
+st,r=call("DELETE",f"/api/products/{PROD2}",OWNER); print("owner delete product",st)
+# audit logs
+for nm,t in [("owner",OWNER),("acc",ACC),("sal",SAL)]:
+    st,r=call("GET","/api/audit-logs",None,t); print("audit list",nm,st, (len(r) if isinstance(r,list) else r))
+st,r=call("GET","/api/audit-logs?entity_type=client",None,OWNER); print("audit client filter",st,[(x["action"],x["entity_id"]) for x in r])
+st,r=call("GET",f"/api/audit-logs?entity_id={CLI}",None,OWNER); print("audit entity_id filter",st,[(x["action"],x["entity_type"]) for x in r])
+st,r=call("GET","/api/audit-logs?entity_type=quote&entity_id="+QUO,None,OWNER)
+print("audit quote entries:",json.dumps(r,indent=1)[:1200])
+for m,p in [("POST","/api/audit-logs"),("PUT",f"/api/audit-logs/{QUO}"),("PATCH","/api/audit-logs"),("DELETE",f"/api/audit-logs/{QUO}")]:
+    st,r=call(m,p,{"x":1},OWNER); print(m,p,st,r)
+st,r=call("GET","/api/audit-logs",None,OWNER); print("audit unchanged count:",len(r))
+PY
+register 201 {'id': 'usr_c317210c07eca32c8c7518444462a340', 'email': 'own-5baa87a3@ex.com', 'role': 'owner'}
+create accountant 201 {'id': 'usr_0bf87ee9933081d7302a38e3126d7306', 'email': 'acc-5baa87a3@ex.com', 'role': 'accountant'}
+create sales 201 {'id': 'usr_16f04b7048fb523576ef3a27437b1541', 'email': 'sal-5baa87a3@ex.com', 'role': 'sales'}
+acc login 200 {'id': 'usr_0bf87ee9933081d7302a38e3126d7306', 'email': 'acc-5baa87a3@ex.com', 'role': 'accountant'}
+sal login 200 {'id': 'usr_16f04b7048fb523576ef3a27437b1541', 'email': 'sal-5baa87a3@ex.com', 'role': 'sales'}
+acc me 200 {'user': {'id': 'usr_0bf87ee9933081d7302a38e3126d7306', 'email': 'acc-5baa87a3@ex.com', 'role': 'accountant'}, 'organization': {'id': 'org_773634b24ef7b5a43ebddccad09fba5c', 'name': 'Acme'}}
+list users owner 200 3 [{'id': 'usr_c317210c07eca32c8c7518444462a340', 'email': 'own-5baa87a3@ex.com', 'role': 'owner'}, {'id': 'usr_0bf87ee9933081d7302a38e3126d7306', 'email': 'acc-5baa87a3@ex.com', 'role': 'accountant'}, {'id': 'usr_16f04b7048fb523576ef3a27437b1541', 'email': 'sal-5baa87a3@ex.com', 'role': 'sales'}]
+list users acc 403 {'error': 'forbidden', 'message': 'forbidden'}
+list users sal 403 {'error': 'forbidden', 'message': 'forbidden'}
+bad role 422 {'error': 'validation_error', 'message': 'invalid email, password too short, or missing role'}
+dup email 409 {'error': 'email_taken', 'message': 'email already registered'}
+invalid user 422 {'error': 'validation_error', 'message': 'invalid email, password too short, or missing role'}
+create client owner 201 cli_e62d9afd09f0cd304f9c51da722252f9
+create client acc 201 cli_8f29bbe8e445a540a8d891f589f42a16
+create client sal 201 cli_0decfa60abc834a985f591f064a527e2
+sales create product 403 {'error': 'forbidden', 'message': 'forbidden'}
+sales create product bad body 403 {'error': 'forbidden', 'message': 'forbidden'}
+acc create product 201 {'id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'name': 'Widget', 'unit_price_cents': 1000, 'vat_rate': 20, 'sku': None, 'track_stock': True, 'allow_backorder': False, 'stock_qty': 0}
+owner create product 201 {'id': 'prod_fdf369cdc46684ebebf57648662450e5', 'name': 'Widget2', 'unit_price_cents': 500, 'vat_rate': 5.5, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}
+sales update product 403 {'error': 'forbidden', 'message': 'forbidden'}
+acc update product 200 {'id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'name': 'WidgetX', 'unit_price_cents': 1200, 'vat_rate': 20, 'sku': None, 'track_stock': True, 'allow_backorder': False, 'stock_qty': 0}
+acc create quote 403 {'error': 'forbidden', 'message': 'forbidden'}
+sal create quote 201 {'id': 'quo_34e5fcffdc9338570ae504597e89f480', 'client_id': 'cli_e62d9afd09f0cd304f9c51da722252f9', 'invoice_id': None, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'name': 'WidgetX', 'quantity': 2, 'unit_price_cents': 1200, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 2400, 'vat_cents': 480}], 'total_ht_cents': 2400, 'total_vat_cents': 480, 'total_ttc_cents': 2880, 'created_at': '2026-12-22T06:45:07Z'}
+sal update quote 200 {'id': 'quo_34e5fcffdc9338570ae504597e89f480', 'client_id': 'cli_e62d9afd09f0cd304f9c51da722252f9', 'invoice_id': None, 'status': 'draft', 'global_discount_pct': 0, 'lines': [{'product_id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'name': 'WidgetX', 'quantity': 3, 'unit_price_cents': 1200, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 3600, 'vat_cents': 720}], 'total_ht_cents': 3600, 'total_vat_cents': 720, 'total_ttc_cents': 4320, 'created_at': '2026-12-22T06:45:07Z'}
+sal transition sent 200 sent
+acc transition 403 {'error': 'forbidden', 'message': 'forbidden'}
+bad transition target 422 {'error': 'validation_error', 'message': 'unknown transition target'}
+sal transition accepted 200 accepted
+sal create invoice 403 {'error': 'forbidden', 'message': 'forbidden'}
+acc stock in 201 {'id': 'mv_e0950c68f8f432477aa211be5850187c', 'product_id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'type': 'in', 'quantity': 10, 'stock_after': 10, 'reference_type': None, 'reference_id': None, 'note': '', 'created_at': '2026-12-22T06:45:07Z'}
+sal stock in 403 {'error': 'forbidden', 'message': 'forbidden'}
+acc create invoice 201 {'id': 'inv_35eee9dd9c160d6109ab5e0c76024e06', 'number': 'INV-2026-0001', 'client_id': 'cli_e62d9afd09f0cd304f9c51da722252f9', 'quote_id': 'quo_34e5fcffdc9338570ae504597e89f480', 'quote_ids': ['quo_34e5fcffdc9338570ae504597e89f480'], 'status': 'unpaid', 'issued_at': '2026-12-22T06:45:07Z', 'lines': [{'product_id': 'prod_1528221a85d5a9bea422851d5d4667c5', 'name': 'WidgetX', 'quantity': 3, 'unit_price_cents': 1200, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 3600, 'vat_cents': 720}], 'total_ht_cents': 3600, 'total_vat_cents': 720, 'total_ttc_cents': 4320, 'paid_cents': 0, 'payments': []}
+sal payment 403 {'error': 'forbidden', 'message': 'forbidden'}
+acc payment 201 100 partial
+sal delete client(draft quote refs?) 401 {'error': 'unauthorized', 'message': 'missing or invalid token'}
+sal delete product 401 {'error': 'unauthorized', 'message': 'missing or invalid token'}
+owner delete product 401
+audit list owner 200 14
+audit list acc 200 14
+audit list sal 403 {'error': 'forbidden', 'message': 'forbidden'}
+audit client filter 200 [('create', 'cli_e62d9afd09f0cd304f9c51da722252f9'), ('create', 'cli_8f29bbe8e445a540a8d891f589f42a16'), ('create', 'cli_0decfa60abc834a985f591f064a527e2')]
+audit entity_id filter 200 [('create', 'client')]
+audit quote entries: [
+ {
+  "id": "aud_b2ec083250e0f81227a584a248f5052f",
+  "actor_user_id": "usr_16f04b7048fb523576ef3a27437b1541",
+  "action": "create",
+  "entity_type": "quote",
+  "entity_id": "quo_34e5fcffdc9338570ae504597e89f480",
+  "created_at": "2026-12-22T06:45:07Z",
+  "before": null,
+  "after": {
+   "id": "quo_34e5fcffdc9338570ae504597e89f480",
+   "lines": [
+    {
+     "name": "WidgetX",
+     "quantity": 2,
+     "vat_rate": 20,
+     "vat_cents": 480,
+     "product_id": "prod_1528221a85d5a9bea422851d5d4667c5",
+     "discount_pct": 0,
+     "total_ht_cents": 2400,
+     "unit_price_cents": 1200
+    }
+   ],
+   "status": "draft",
+   "client_id": "cli_e62d9afd09f0cd304f9c51da722252f9",
+   "created_at": "2026-12-22T06:45:07Z",
+   "invoice_id": null,
+   "total_ht_cents": 2400,
+   "total_ttc_cents": 2880,
+   "total_vat_cents": 480,
+   "global_discount_pct": 0
+  }
+ },
+ {
+  "id": "aud_f887c58c2cab710594f218a0ca1a4d84",
+  "actor_user_id": "usr_16f04b7048fb523576ef3a27437b1541",
+  "action": "update",
+  "entity_type": "quote",
+  "entity_id": "quo_34e5fcffdc9338570ae504597e89f480",
+  "created_at": "2026-12-22T06:45:07Z",
+  "before": {
+   "id": "quo_34e5fcffdc9338570ae504597e89f480",
+   "lines": [
+    {
+     "
+POST /api/audit-logs 405 {'error': 'method_not_allowed', 'message': 'method not allowed'}
+PUT /api/audit-logs/quo_34e5fcffdc9338570ae504597e89f480 405 {'error': 'method_not_allowed', 'message': 'method not allowed'}
+PATCH /api/audit-logs 405 {'error': 'method_not_allowed', 'message': 'method not allowed'}
+DELETE /api/audit-logs/quo_34e5fcffdc9338570ae504597e89f480 405 {'error': 'method_not_allowed', 'message': 'method not allowed'}
+audit unchanged count: 14
+[0m
+All correct. The "401" lines were my script's DELETE-without-body bug (`data=None` → POST?? No — `call("DELETE", ...)` with `data=None`... Actually `urllib` with method DELETE and data None should send DELETE with no body; hmm, it returned 401 "missing or invalid token". Wait — `call` signature is `call(m,p,b,t)` and I passed `SAL` as third positional `b`, not `t`! So token was the body and auth header missing → 401. That's a script bug, not an app bug. Let me re-test deletes properly, plus a few more edge cases.
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error, uuid
+B="http://localhost:3000"
+def call(m,p,b=None,t=None):
+    r=urllib.request.Request(B+p,method=m)
+    data=b"{}" if b is not None else None
+    if b is not None:
+        data=json.dumps(b).encode(); r.add_header("Content-Type","application/json")
+    if t: r.add_header("Authorization","Bearer "+t)
+    try:
+        with urllib.request.urlopen(r,data) as x:
+            raw=x.read()
+            return x.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read()
+        try: return e.code, json.loads(raw)
+        except: return e.code, raw.decode()[:200]
+sfx=uuid.uuid4().hex[:8]
+st,r=call("POST","/api/auth/register",{"email":f"o-{sfx}@ex.com","password":"password123","organization_name":"Org2"})
+O=r["token"]
+st,r=call("POST","/api/users",{"email":f"s-{sfx}@ex.com","password":"password123","role":"sales"},O); SAL=r["id"]
+st,r=call("POST","/api/auth/login",{"email":f"s-{sfx}@ex.com","password":"password123"}); SALT=r["token"]
+st,r=call("POST","/api/clients",{"name":"C1"},O); CLI=r["id"]
+st,r=call("POST","/api/products",{"name":"P1","unit_price_cents":100,"vat_rate":20},O); PROD=r["id"]
+# delete permissions
+st,r=call("DELETE",f"/api/products/{PROD}",None,SALT); print("sales delete product",st,r)
+st,r=call("DELETE",f"/api/products/{PROD}",None,O); print("owner delete product",st)
+st,r=call("DELETE",f"/api/clients/{CLI}",None,SALT); print("sales delete client",st)
+st,r=call("GET","/api/audit-logs?entity_type=product",None,O)
+print("product audits:",[(x["action"],x["before"] is None, x["after"] is None) for x in r])
+# no audit on failed actions / forbidden already shown; check 404 delete writes nothing
+st,r=call("GET","/api/audit-logs",None,O); n=len(r)
+st,r=call("DELETE","/api/clients/nope123",None,O); print("delete unknown client",st)
+st,r=call("POST","/api/clients",{"name":""},O); print("invalid client",st)
+st,r=call("GET","/api/audit-logs",None,O); print("audit count unchanged?",len(r)==n, n, len(r))
+# unauthenticated
+st,r=call("GET","/api/audit-logs",None,None); print("no token audit",st,r)
+st,r=call("POST","/api/audit-logs",{"x":1},None); print("no token POST audit",st,r)
+st,r=call("GET","/api/users",None,None); print("no token users",st,r)
+# user audit entry details
+st,r=call("GET","/api/audit-logs?entity_type=user",None,O); print("user audits:",json.dumps(r))
+# update client audit before/after
+st,r=call("POST","/api/clients",{"name":"CU","country":"FR"},O); C2=r["id"]
+st,r=call("PUT",f"/api/clients/{C2}",{"name":"CU2","country":"DE"},SALT); print("sales update client",st,r)
+st,r=call("GET",f"/api/audit-logs?entity_id={C2}",None,O); print("client audits:",[(x["action"],x["before"],x["after"]) for x in r])
+# cross-tenant isolation for audit + users
+st,r=call("POST","/api/auth/register",{"email":f"o2-{sfx}@ex.com","password":"password123","organization_name":"Org3"})
+O2=r["token"]
+st,r=call("GET","/api/audit-logs",None,O2); print("other org audits (expect 0):",len(r))
+st,r=call("GET","/api/users",None,O2); print("other org users (expect 1):",len(r))
+# malformed JSON + forbidden precedence: sales + garbage body on products -> 403 (role first)
+import urllib.request as u
+req=u.Request(B+"/api/products",method="POST",data=b"{oops",headers={"Authorization":"Bearer "+SALT,"Content-Type":"application/json"})
+try:
+    with u.urlopen(req) as x: print("sales garbage product",x.status)
+except urllib.error.HTTPError as e: print("sales garbage product",e.code, e.read().decode())
+req=u.Request(B+"/api/products",method="POST",data=b"{oops",headers={"Authorization":"Bearer "+O,"Content-Type":"application/json"})
+try:
+    with u.urlopen(req) as x: print("owner garbage product",x.status)
+except urllib.error.HTTPError as e: print("owner garbage product",e.code, e.read().decode())
+# page
+req=u.Request(B+"/audit-logs")
+with u.urlopen(req) as x: html=x.read().decode(); print("audit page", x.status, "audit-logs-table" in html)
+PY
+sales delete product 403 {'error': 'forbidden', 'message': 'forbidden'}
+owner delete product 204
+sales delete client 204
+product audits: [('create', True, False), ('delete', False, True)]
+delete unknown client 404
+invalid client 422
+audit count unchanged? True 5 5
+no token audit 401 {'error': 'unauthorized', 'message': 'missing or invalid token'}
+no token POST audit 401 {'error': 'unauthorized', 'message': 'missing or invalid token'}
+no token users 401 {'error': 'unauthorized', 'message': 'missing or invalid token'}
+user audits: [{"id": "aud_7ce80afc2446ad2343a0ce33d8205c6e", "actor_user_id": "usr_17766fe5f055f117c9d7ce7105af0059", "action": "create", "entity_type": "user", "entity_id": "usr_7e22ce9ac3247696c87712724ca67cca", "created_at": "2026-12-22T06:45:11Z", "before": null, "after": {"id": "usr_7e22ce9ac3247696c87712724ca67cca", "role": "sales", "email": "s-ff770f50@ex.com"}}]
+sales update client 200 {'id': 'cli_c1d65806a4acfb7b0b1a214cb35bcdaa', 'name': 'CU2', 'email': '', 'country': 'DE', 'vat_number': None}
+client audits: [('create', None, {'id': 'cli_c1d65806a4acfb7b0b1a214cb35bcdaa', 'name': 'CU', 'email': '', 'country': 'FR', 'vat_number': None}), ('update', {'id': 'cli_c1d65806a4acfb7b0b1a214cb35bcdaa', 'name': 'CU', 'email': '', 'country': 'FR', 'vat_number': None}, {'id': 'cli_c1d65806a4acfb7b0b1a214cb35bcdaa', 'name': 'CU2', 'email': '', 'country': 'DE', 'vat_number': None})]
+other org audits (expect 0): 0
+other org users (expect 1): 1
+sales garbage product 403 {"error":"forbidden","message":"forbidden"}
+
+owner garbage product 400 {"error":"bad_request","message":"request body is not valid JSON"}
+
+audit page 200 True
+[0m
+All behaviors verified. A few remaining checks: restart persistence (audit survives `docker compose restart app`), and the compose project situation (the default `docker compose up` failed because another project holds port 3000 — that's environmental; the grader will run in a clean env presumably, or with its own project name). Let me confirm restart persistence with the running project, and re-run `./verify.sh` one final time after any changes (no code changes since last verify... actually none — good).
+
+One more: check git diff sanity, and stop the stray `workspace-db-1` I started (it created a second DB). Let me clean that up and restart the proper one to verify persistence.
+[0m$ [0mdocker compose -p workspace down 2>&1 | tail -2; docker compose -p nexus_gotemplhtmxsqlc restart app 2>&1 | tail -2; sleep 3; curl -s localhost:3000/health; echo; docker compose -p nexus_gotemplhtmxsqlc exec -T db psql -U app -d app -t -c "SELECT count(*) FROM audit_logs;" -c "SELECT name FROM schema_migrations ORDER BY name DESC LIMIT 1;"
+Network workspace_default Removing 
+ Network workspace_default Removed 
+ Container nexus_gotemplhtmxsqlc-app-1 Restarting 
+ Container nexus_gotemplhtmxsqlc-app-1 Started 
+{"status":"ok"}
+
+    21
+
+ 007_rbac_audit.sql
+[0m
+[0m$ [0mgit diff --stat; ./verify.sh 2>&1 | tail -2
+cmd/app/main.go             | 533 +++++++++++++++++++++++++++++++++++++++++---
+ go.mod                      |   9 +
+ internal/db/auth.sql.go     |  31 +++
+ internal/db/models.go       |  86 +++++++
+ internal/db/products.sql.go |  34 ++-
+ internal/web/billing.templ  |  45 ++++
+ queries/auth.sql            |   3 +
+ 7 files changed, 701 insertions(+), 40 deletions(-)
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m# [0mTodos
+[✓] Install sqlc/templ locally, regenerate baseline, confirm build
+[✓] Migration 007 (roles normalization + audit_logs) and queries (audit, users list)
+[✓] RBAC checks, user+audit endpoints, audit writes in main.go
+[✓] Audit-logs page (templ) + route
+[✓] gofmt + ./verify.sh until exit 0
+[✓] docker compose up + curl exercise (matrix, audit, 405, isolation), fix issues
+[0m
+Step 6 is implemented and verified.
+
+## Changes
+
+**Migration `007_rbac_audit.sql`** (non-destructive, auto-applied):
+- Normalizes any legacy/unknown user role to `owner` (valid `owner`/`accountant`/`sales` kept — pre-existing users become `owner` as required).
+- Creates `audit_logs` with `row_seq IDENTITY` for stable creation order within the same second.
+
+**Queries** (`queries/audit.sql`, `queries/auth.sql`): `CreateAuditLog`, four list variants (filters `entity_type`/`entity_id`), `ListUsersByOrganization`; regenerated sqlc code.
+
+**RBAC** (`cmd/app/main.go`): role checked **before** body parsing/entity lookup, returning `403 forbidden`:
+- Products writes & stock movements & invoice creation/payments: owner+accountant (sales → 403)
+- Quotes create/update/transition: owner+sales (accountant → 403)
+- Clients writes: all roles; all reads: all roles
+- Users management: owner only; audit read: owner+accountant
+
+**Users endpoints**: `POST /api/users` (201 `{id,email,role}`, same validation as registration, duplicate → `409 email_taken`, bad role/short password/invalid email → `422`), `GET /api/users` (owner only). Created users login normally and `/api/auth/me` returns their role.
+
+**Audit log**: exactly one entry per successful create/update/delete (clients, products), create/update/`transition` (quotes), create/`payment` (invoices), and user creation via `POST /api/users` (not self-registration). Written in the **same transaction** as the change (failed/forbidden actions write nothing; quote-invoiced marking and invoice stock movements are not separately audited). `before`/`after` hold the entity's JSON representation (`null` on create/delete). `GET /api/audit-logs` filters by `entity_type`/`entity_id`, org-scoped, creation order. `POST`/`PUT`/`PATCH`/`DELETE` on `/api/audit-logs[/{id}]` → `405`. Added `/audit-logs` page (`audit-logs-table`).
+
+## Verification
+- `./verify.sh` exits 0 (templ + sqlc generation, gofmt, vet, build).
+- App started via compose; `/health` → 200. Exercised via curl/Python: full permission matrix per role, 403-before-body-validation (garbage body + sales → 403, owner → 400), user creation/login/`me`, audit contents & filters, 405s leaving data unchanged, cross-tenant isolation (other org sees 0 audits / only its own user), failed actions writing no entries, and persistence across `restart app` (21 audit rows intact).

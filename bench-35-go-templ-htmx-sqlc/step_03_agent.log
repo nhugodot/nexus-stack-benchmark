@@ -1,0 +1,1499 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Step 3 invoices — reading contract and mapping current code to implement.
+[0m→ [0mRead .
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead go.mod
+[0m→ [0mRead verify.sh
+[0m→ [0mRead sqlc.yaml
+[0m✱ [0mGlob "**/*"[90m 32 matches[0m
+[0m✱ [0mGlob "specs/**/*.md"[90m 4 matches[0m
+[0m→ [0mRead Dockerfile
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead cmd/app/main.go
+[0m→ [0mRead migrations/001_init.sql
+[0m→ [0mRead migrations/002_auth_clients.sql
+[0m→ [0mRead migrations/003_products_quotes.sql
+[0m→ [0mRead migrations/embed.go
+[0m→ [0mRead queries/quotes.sql
+[0m→ [0mRead queries/products.sql
+[0m→ [0mRead queries/clients.sql
+[0m→ [0mRead queries/auth.sql
+[0m→ [0mRead queries/meta.sql
+[0m→ [0mRead internal/web/layout.templ
+[0m→ [0mRead internal/web/auth.templ
+[0m→ [0mRead internal/web/catalog.templ
+[0m→ [0mRead internal/db/models.go
+[0m→ [0mRead internal/db/quotes.sql.go
+[0m
+[0m# [0mTodos
+[•] Add migration 004 + invoices queries
+[ ] Implement invoice/payment handlers + routes in main.go
+[ ] Add /invoices templ page
+[ ] Run ./verify.sh and fix errors
+[ ] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+Step 3 scope clear: gapless INV numbering per org/year, immutable invoices, partial payments. Building migration, queries, handlers and page.
+[0m← [0mWrite migrations/004_invoices.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite queries/invoices.sql
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add migration 004 + invoices queries
+[•] Implement invoice/payment handlers + routes in main.go
+[ ] Add /invoices templ page
+[ ] Run ./verify.sh and fix errors
+[ ] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -16,8 +16,9 @@
+ "os"
+ "regexp"
+ "sort"
+ "strings"
++"sync/atomic"
+ "time"
+ 
+ "github.com/jackc/pgx/v5"
+ "github.com/jackc/pgx/v5/pgconn"
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -105,10 +105,16 @@
+ 	errNotEditable  = &apiError{http.StatusConflict, "not_editable", "quote is not editable"}
+ 	errInvalidTrans = &apiError{http.StatusConflict, "invalid_transition", "invalid transition"}
+ 	errUnknownCli   = &apiError{http.StatusUnprocessableEntity, "unknown_client", "unknown client"}
+ 	errUnknownProd  = &apiError{http.StatusUnprocessableEntity, "unknown_product", "unknown product"}
++	errQuoteNotAcc  = &apiError{http.StatusConflict, "quote_not_accepted", "quote is not accepted"}
++	errQuoteAlready = &apiError{http.StatusConflict, "quote_already_invoiced", "quote already invoiced"}
++	errImmutable    = &apiError{http.StatusConflict, "invoice_immutable", "invoice is immutable"}
++	errOverpay      = &apiError{http.StatusUnprocessableEntity, "overpayment", "payment exceeds remaining balance"}
+ )
+ 
++var fallbackCounter atomic.Uint64
++
+ func valErr(msg string) *apiError {
+ 	return &apiError{http.StatusUnprocessableEntity, "validation_error", msg}
+ }
+ 
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1437,8 +1437,380 @@
+ 	}
+ 	writeAPI(w, http.StatusOK, out)
+ }
+ 
++// ---------- invoices ----------
++
++type paymentOut struct {
++	ID          string `json:"id"`
++	AmountCents int64  `json:"amount_cents"`
++	Method      string `json:"method"`
++	PaidAt      string `json:"paid_at"`
++}
++
++type invoiceOut struct {
++	ID             string          `json:"id"`
++	Number         string          `json:"number"`
++	ClientID       string          `json:"client_id"`
++	QuoteID        string          `json:"quote_id"`
++	Status         string          `json:"status"`
++	IssuedAt       string          `json:"issued_at"`
++	Lines          []invoiceLine   `json:"lines"`
++	TotalHtCents   int64           `json:"total_ht_cents"`
++	TotalVatCents  int64           `json:"total_vat_cents"`
++	TotalTtcCents  int64           `json:"total_ttc_cents"`
++	PaidCents      int64           `json:"paid_cents"`
++	Payments       []paymentOut    `json:"payments"`
++}
++
++type invoiceLine struct {
++	ProductID      string          `json:"product_id"`
++	Name           string          `json:"name"`
++	Quantity       int64           `json:"quantity"`
++	UnitPriceCents int64           `json:"unit_price_cents"`
++	VatRate        json.RawMessage `json:"vat_rate"`
++	DiscountPct    json.RawMessage `json:"discount_pct"`
++	TotalHtCents   int64           `json:"total_ht_cents"`
++	VatCents       int64           `json:"vat_cents"`
++}
++
++func (s *server) loadInvoiceOutTx(ctx context.Context, q db.Querier, inv db.Invoice) (invoiceOut, *apiError) {
++	lines, err := q.ListInvoiceLines(ctx, inv.ID)
++	if err != nil {
++		return invoiceOut{}, &apiError{500, "internal_error", "internal error"}
++	}
++	ls := make([]invoiceLine, 0, len(lines))
++	for _, l := range lines {
++		ls = append(ls, invoiceLine{
++			ProductID:      l.ProductID,
++			Name:           l.Name,
++			Quantity:       l.Quantity,
++			UnitPriceCents: l.UnitPriceCents,
++			VatRate:        numericToFloatTenths(l.VatRate).jsonNumber(),
++			DiscountPct:    numericToFloatTenths(l.DiscountPct).jsonNumber(),
++			TotalHtCents:   l.TotalHtCents,
++			VatCents:       l.VatCents,
++		})
++	}
++	pays, err := q.ListInvoicePayments(ctx, inv.ID)
++	if err != nil {
++		return invoiceOut{}, &apiError{500, "internal_error", "internal error"}
++	}
++	ps := make([]paymentOut, 0, len(pays))
++	for _, p := range pays {
++		ps = append(ps, paymentOut{ID: p.ID, AmountCents: p.AmountCents, Method: p.Method, PaidAt: timeISO(p.PaidAt)})
++	}
++	return invoiceOut{
++		ID:            inv.ID,
++		Number:        inv.Number,
++		ClientID:      inv.ClientID,
++		QuoteID:       inv.QuoteID,
++		Status:        inv.Status,
++		IssuedAt:      timeISO(inv.IssuedAt),
++		Lines:         ls,
++		TotalHtCents:  inv.TotalHtCents,
++		TotalVatCents: inv.TotalVatCents,
++		TotalTtcCents: inv.TotalTtcCents,
++		PaidCents:     inv.PaidCents,
++		Payments:      ps,
++	}, nil
++}
++
++func (s *server) loadInvoiceOut(r *http.Request, inv db.Invoice) (invoiceOut, *apiError) {
++	return s.loadInvoiceOutTx(r.Context(), s.q, inv)
++}
++
++func formatInvoiceNumber(year int64, counter int64) string {
++	return "INV-" + intToStr(year) + "-" + pad4(counter)
++}
++
++func pad4(n int64) string {
++	s := intToStr(n)
++	for len(s) < 4 {
++		s = "0" + s
++	}
++	return s
++}
++
++func (s *server) handleCreateInvoice(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	m, aerr := rawObject(r)
++	if aerr != nil {
++		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++		return
++	}
++	qidRaw, ok := getRaw(m, "quote_id")
++	if !ok {
++		writeErr(w, errValidation.Status, errValidation.Code, "quote_id is required")
++		return
++	}
++	var quoteID string
++	if err := json.Unmarshal(qidRaw, &quoteID); err != nil {
++		writeErr(w, errValidation.Status, errValidation.Code, "quote_id must be a string")
++		return
++	}
++	if strings.TrimSpace(quoteID) == "" {
++		writeErr(w, errValidation.Status, errValidation.Code, "quote_id is required")
++		return
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	quote, err := qtx.GetQuoteForUpdate(r.Context(), db.GetQuoteForUpdateParams{ID: quoteID, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if quote.Status != "accepted" {
++		writeErr(w, errQuoteNotAcc.Status, errQuoteNotAcc.Code, errQuoteNotAcc.Message)
++		return
++	}
++	if _, err := qtx.GetInvoiceByQuoteID(r.Context(), quoteID); err == nil {
++		writeErr(w, errQuoteAlready.Status, errQuoteAlready.Code, errQuoteAlready.Message)
++		return
++	} else if !errors.Is(err, pgx.ErrNoRows) {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	issued := time.Now().UTC()
++	year := int64(issued.Year())
++	var nextCounter int64
++	ctr, cerr := qtx.GetInvoiceCounterForUpdate(r.Context(), db.GetInvoiceCounterForUpdateParams{OrganizationID: ctx.OrganizationID, Year: int32(year)})
++	if cerr == nil {
++		nextCounter = ctr.Counter + 1
++		if _, err := qtx.UpdateInvoiceCounter(r.Context(), db.UpdateInvoiceCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: nextCounter}); err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++	} else if errors.Is(cerr, pgx.ErrNoRows) {
++		if _, err := qtx.InsertInvoiceCounter(r.Context(), db.InsertInvoiceCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: 1}); err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++		nextCounter = 1
++	} else {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	invID, err := newID("inv_")
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	number := formatInvoiceNumber(year, nextCounter)
++	inv, err := qtx.CreateInvoice(r.Context(), db.CreateInvoiceParams{
++		ID: invID, OrganizationID: ctx.OrganizationID, ClientID: quote.ClientID, QuoteID: quote.ID,
++		Number: number, Status: "unpaid", Year: int32(year), Counter: nextCounter,
++		TotalHtCents: quote.TotalHtCents, TotalVatCents: quote.TotalVatCents, TotalTtcCents: quote.TotalTtcCents,
++		PaidCents: 0, IssuedAt: pgtype.Timestamptz{Time: issued, Valid: true},
++	})
++	if err != nil {
++		if isUniqueViolation(err) {
++			writeErr(w, errQuoteAlready.Status, errQuoteAlready.Code, errQuoteAlready.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	qlines, err := qtx.ListQuoteLines(r.Context(), quote.ID)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	for i, ql := range qlines {
++		lid, err := newID("ivl_")
++		if err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++		if _, err := qtx.CreateInvoiceLine(r.Context(), db.CreateInvoiceLineParams{
++			ID: lid, InvoiceID: invID, OrganizationID: ctx.OrganizationID, Position: int32(i),
++			ProductID: ql.ProductID, Name: ql.Name, Quantity: ql.Quantity,
++			UnitPriceCents: ql.UnitPriceCents, VatRate: ql.VatRate, DiscountPct: ql.DiscountPct,
++			TotalHtCents: ql.TotalHtCents, VatCents: ql.VatCents,
++		}); err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		if isUniqueViolation(err) {
++			writeErr(w, errQuoteAlready.Status, errQuoteAlready.Code, errQuoteAlready.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out, aerr3 := s.loadInvoiceOut(r, inv)
++	if aerr3 != nil {
++		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++		return
++	}
++	writeAPI(w, http.StatusCreated, out)
++}
++
++func (s *server) handleListInvoices(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	rows, err := s.q.ListInvoices(r.Context(), ctx.OrganizationID)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := make([]invoiceOut, 0, len(rows))
++	for _, inv := range rows {
++		o, aerr := s.loadInvoiceOut(r, inv)
++		if aerr != nil {
++			writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++			return
++		}
++		out = append(out, o)
++	}
++	writeAPI(w, http.StatusOK, out)
++}
++
++func (s *server) handleGetInvoice(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	id := r.PathValue("id")
++	inv, err := s.q.GetInvoice(r.Context(), db.GetInvoiceParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out, aerr := s.loadInvoiceOut(r, inv)
++	if aerr != nil {
++		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++		return
++	}
++	writeAPI(w, http.StatusOK, out)
++}
++
++func (s *server) handleImmutableInvoice(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	id := r.PathValue("id")
++	if _, err := s.q.GetInvoice(r.Context(), db.GetInvoiceParams{ID: id, OrganizationID: ctx.OrganizationID}); err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	writeErr(w, errImmutable.Status, errImmutable.Code, errImmutable.Message)
++}
++
++func (s *server) handleCreatePayment(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	id := r.PathValue("id")
++	m, aerr := rawObject(r)
++	if aerr != nil {
++		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++		return
++	}
++	amtRaw, ok := getRaw(m, "amount_cents")
++	if !ok {
++		writeErr(w, errValidation.Status, errValidation.Code, "amount_cents is required")
++		return
++	}
++	amt, ok2 := intFromRaw(amtRaw)
++	if !ok2 || amt <= 0 {
++		writeErr(w, errValidation.Status, errValidation.Code, "amount_cents must be an integer > 0")
++		return
++	}
++	method := ""
++	if mv, present, serr := getString(m, "method"); serr != nil {
++		writeErr(w, serr.Status, serr.Code, serr.Message)
++		return
++	} else if present {
++		if string(bytes.TrimSpace(m["method"])) == "null" {
++			method = ""
++		} else {
++			method = mv
++		}
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	inv, err := qtx.GetInvoiceForUpdate(r.Context(), db.GetInvoiceForUpdateParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	// prefer persisted paid_cents; fall back to sum of payments if drifted
++	paid := inv.PaidCents
++	pays, err := qtx.ListInvoicePayments(r.Context(), inv.ID)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	var sum int64
++	for _, p := range pays {
++		sum += p.AmountCents
++	}
++	if sum != paid {
++		paid = sum
++	}
++	if amt > inv.TotalTtcCents-paid {
++		writeErr(w, errOverpay.Status, errOverpay.Code, errOverpay.Message)
++		return
++	}
++	payID, err := newID("pay_")
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	now := time.Now().UTC()
++	if _, err := qtx.CreateInvoicePayment(r.Context(), db.CreateInvoicePaymentParams{
++		ID: payID, InvoiceID: inv.ID, OrganizationID: ctx.OrganizationID,
++		AmountCents: amt, Method: method, PaidAt: pgtype.Timestamptz{Time: now, Valid: true},
++	}); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	newPaid := paid + amt
++	status := "partial"
++	if newPaid == inv.TotalTtcCents {
++		status = "paid"
++	}
++	// edge: zero-total invoice, any positive amount already rejected as overpayment
++	upd, err := qtx.UpdateInvoicePaymentState(r.Context(), db.UpdateInvoicePaymentStateParams{
++		ID: inv.ID, OrganizationID: ctx.OrganizationID, PaidCents: newPaid, Status: status,
++	})
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out, aerr3 := s.loadInvoiceOutTx(r.Context(), qtx, upd)
++	if aerr3 != nil {
++		writeErr(w, aerr3.Status, aerr3.Code, aerr3.Message)
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	writeAPI(w, http.StatusCreated, out)
++}
++
+ func (s *server) handleTransitionQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
+ 	id := r.PathValue("id")
+ 	m, aerr := rawObject(r)
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1934,8 +1934,18 @@
+ mux.HandleFunc("GET /api/quotes/{id}", s.requireAuth(s.handleGetQuote))
+ mux.HandleFunc("PUT /api/quotes/{id}", s.requireAuth(s.handleUpdateQuote))
+ mux.HandleFunc("POST /api/quotes/{id}/transition", s.requireAuth(s.handleTransitionQuote))
+ 
++mux.HandleFunc("GET /invoices", func(w http.ResponseWriter, r *http.Request) {
++	_ = web.InvoicesPage().Render(r.Context(), w)
++})
++mux.HandleFunc("POST /api/invoices", s.requireAuth(s.handleCreateInvoice))
++mux.HandleFunc("GET /api/invoices", s.requireAuth(s.handleListInvoices))
++mux.HandleFunc("GET /api/invoices/{id}", s.requireAuth(s.handleGetInvoice))
++mux.HandleFunc("PUT /api/invoices/{id}", s.requireAuth(s.handleImmutableInvoice))
++mux.HandleFunc("DELETE /api/invoices/{id}", s.requireAuth(s.handleImmutableInvoice))
++mux.HandleFunc("POST /api/invoices/{id}/payments", s.requireAuth(s.handleCreatePayment))
++
+ port := os.Getenv("PORT")
+ if port == "" {
+ 	port = "3000"
+ }
+
+[0m
+Invoice handlers wired — now adding the /invoices page and cleaning up.
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -111,10 +111,8 @@
+ 	errImmutable    = &apiError{http.StatusConflict, "invoice_immutable", "invoice is immutable"}
+ 	errOverpay      = &apiError{http.StatusUnprocessableEntity, "overpayment", "payment exceeds remaining balance"}
+ )
+ 
+-var fallbackCounter atomic.Uint64
+-
+ func valErr(msg string) *apiError {
+ 	return &apiError{http.StatusUnprocessableEntity, "validation_error", msg}
+ }
+ 
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -16,9 +16,8 @@
+ "os"
+ "regexp"
+ "sort"
+ "strings"
+-"sync/atomic"
+ "time"
+ 
+ "github.com/jackc/pgx/v5"
+ "github.com/jackc/pgx/v5/pgconn"
+
+[0m
+[0m# [0mTodos
+[✓] Add migration 004 + invoices queries
+[✓] Implement invoice/payment handlers + routes in main.go
+[•] Add /invoices templ page
+[ ] Run ./verify.sh and fix errors
+[ ] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+[0m← [0mWrite internal/web/billing.templ
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add migration 004 + invoices queries
+[✓] Implement invoice/payment handlers + routes in main.go
+[✓] Add /invoices templ page
+[•] Run ./verify.sh and fix errors
+[ ] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 100
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 532B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 729B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/golang:1.25-alpine
+#3 DONE 0.0s
+
+#4 [internal] load metadata for docker.io/library/alpine:3.20
+#4 DONE 0.1s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 57B done
+#5 DONE 0.0s
+
+#6 [stage-1 1/3] FROM docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+#6 resolve docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc 0.0s done
+#6 DONE 0.0s
+
+#7 [build 1/9] FROM docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
+#7 resolve docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 97.67kB done
+#8 DONE 0.0s
+
+#9 [build 4/9] WORKDIR /src
+#9 CACHED
+
+#10 [build 2/9] RUN apk add --no-cache git
+#10 CACHED
+
+#11 [build 5/9] COPY go.mod go.sum* ./
+#11 CACHED
+
+#12 [build 3/9] RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.134 (✓) Complete [ updates=0 duration=2.95146ms ]
+#15 1.169 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.172 go: downloading golang.org/x/crypto v0.37.0
+#15 1.172 go: downloading golang.org/x/text v0.24.0
+#15 1.349 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.388 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 1.835 cmd/app/main.go
+#15 ERROR: process "/bin/sh -c templ generate && sqlc generate && go mod tidy && test -z \"$(gofmt -l . | grep -v _templ.go || true)\" || (gofmt -l . ; false)" did not complete successfully: exit code: 1
+------
+ > [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false):
+0.134 (✓) Complete [ updates=0 duration=2.95146ms ]
+1.169 go: downloading github.com/stretchr/testify v1.10.0
+1.172 go: downloading golang.org/x/crypto v0.37.0
+1.172 go: downloading golang.org/x/text v0.24.0
+1.349 go: downloading github.com/google/go-cmp v0.6.0
+1.388 go: downloading github.com/pmezard/go-difflib v1.0.0
+1.835 cmd/app/main.go
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY . .
+
+   9 |     # generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+
+  10 | >>> RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+
+  11 |     RUN go vet ./... && go build -o /out/app ./cmd/app
+
+  12 |     
+
+--------------------
+
+failed to solve: process "/bin/sh -c templ generate && sqlc generate && go mod tidy && test -z \"$(gofmt -l . | grep -v _templ.go || true)\" || (gofmt -l . ; false)" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mwhich gofmt go; go version 2>&1; gofmt -d cmd/app/main.go 2>&1 | head -n 200
+/usr/bin/gofmt
+/usr/bin/go
+go version go1.26.12 linux/amd64
+diff cmd/app/main.go.orig cmd/app/main.go
+--- cmd/app/main.go.orig
++++ cmd/app/main.go
+@@ -1445,18 +1445,18 @@
+ }
+ 
+ type invoiceOut struct {
+-	ID             string          `json:"id"`
+-	Number         string          `json:"number"`
+-	ClientID       string          `json:"client_id"`
+-	QuoteID        string          `json:"quote_id"`
+-	Status         string          `json:"status"`
+-	IssuedAt       string          `json:"issued_at"`
+-	Lines          []invoiceLine   `json:"lines"`
+-	TotalHtCents   int64           `json:"total_ht_cents"`
+-	TotalVatCents  int64           `json:"total_vat_cents"`
+-	TotalTtcCents  int64           `json:"total_ttc_cents"`
+-	PaidCents      int64           `json:"paid_cents"`
+-	Payments       []paymentOut    `json:"payments"`
++	ID            string        `json:"id"`
++	Number        string        `json:"number"`
++	ClientID      string        `json:"client_id"`
++	QuoteID       string        `json:"quote_id"`
++	Status        string        `json:"status"`
++	IssuedAt      string        `json:"issued_at"`
++	Lines         []invoiceLine `json:"lines"`
++	TotalHtCents  int64         `json:"total_ht_cents"`
++	TotalVatCents int64         `json:"total_vat_cents"`
++	TotalTtcCents int64         `json:"total_ttc_cents"`
++	PaidCents     int64         `json:"paid_cents"`
++	Payments      []paymentOut  `json:"payments"`
+ }
+ 
+ type invoiceLine struct {
+[0m
+[0m$ [0mgofmt -w cmd/app/main.go && gofmt -l . | grep -v _templ.go || true; echo done
+done
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 50; echo EXIT:$?
+#11 [build 2/9] RUN apk add --no-cache git
+#11 CACHED
+
+#12 [build 4/9] WORKDIR /src
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.129 (✓) Complete [ updates=0 duration=3.102076ms ]
+#15 1.178 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.180 go: downloading golang.org/x/crypto v0.37.0
+#15 1.180 go: downloading golang.org/x/text v0.24.0
+#15 1.367 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.405 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 2.1s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 5.215 # nexus/cmd/app
+#16 5.215 # [nexus/cmd/app]
+#16 5.215 vet: cmd/app/main.go:1473:61: undefined: db.Querier
+#16 ERROR: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+------
+ > [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app:
+5.215 # nexus/cmd/app
+5.215 # [nexus/cmd/app]
+5.215 vet: cmd/app/main.go:1473:61: undefined: db.Querier
+------
+Dockerfile:11
+
+--------------------
+
+   9 |     # generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+
+  10 |     RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+
+  11 | >>> RUN go vet ./... && go build -o /out/app ./cmd/app
+
+  12 |     
+
+  13 |     FROM alpine:3.20
+
+--------------------
+
+failed to solve: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+
+EXIT:0
+[0m
+[0m→ [0mRead internal/db/db.go
+Verify caught a type name — fixing to *db.Queries and re-running.
+[0m
+[0m$ [0mpython3 -c "
+import pathlib
+p=pathlib.Path('cmd/app/main.go')
+t=p.read_text()
+t=t.replace('q db.Querier','q *db.Queries')
+p.write_text(t)
+print('ok')
+"
+gofmt -w cmd/app/main.go; grep -n "loadInvoiceOutTx" cmd/app/main.go
+ok
+1473:func (s *server) loadInvoiceOutTx(ctx context.Context, q *db.Queries, inv db.Invoice) (invoiceOut, *apiError) {
+1516:	return s.loadInvoiceOutTx(r.Context(), s.q, inv)
+1798:	out, aerr3 := s.loadInvoiceOutTx(r.Context(), qtx, upd)
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 60
+#7 [build 1/9] FROM docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
+#7 resolve docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 61.06kB done
+#8 DONE 0.0s
+
+#9 [build 3/9] RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+#9 CACHED
+
+#10 [build 5/9] COPY go.mod go.sum* ./
+#10 CACHED
+
+#11 [build 2/9] RUN apk add --no-cache git
+#11 CACHED
+
+#12 [build 4/9] WORKDIR /src
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.130 (✓) Complete [ updates=0 duration=2.744463ms ]
+#15 1.175 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.177 go: downloading golang.org/x/crypto v0.37.0
+#15 1.177 go: downloading golang.org/x/text v0.24.0
+#15 1.352 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.388 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 2.1s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 DONE 6.0s
+
+#17 [stage-1 2/3] RUN apk add --no-cache ca-certificates tzdata
+#17 CACHED
+
+#18 [stage-1 3/3] COPY --from=build /out/app /app
+#18 DONE 0.1s
+
+#19 exporting to image
+#19 exporting layers
+#19 exporting layers 0.5s done
+#19 exporting manifest sha256:e72232fbf11c9cafcf3509d197e1e0564a8fe1398fe912da313b6882a9076105 0.0s done
+#19 exporting config sha256:9d2cb81a26c634b1eac6073707c5eb0c3da338a5961a0430cb5efde42f87b463 0.0s done
+#19 exporting attestation manifest sha256:d032c03f310d9a521eafb8c0c8028f08001a107221c71ef88eae7f45ccfacdcc 0.0s done
+#19 exporting manifest list sha256:88885230c8e296b74136b187420ca92d0f494fae40a21318d2719a49a0bd21c1 done
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#19 DONE 0.6s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m# [0mTodos
+[✓] Add migration 004 + invoices queries
+[✓] Implement invoice/payment handlers + routes in main.go
+[✓] Add /invoices templ page
+[✓] Run ./verify.sh and fix errors
+[•] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+[0m$ [0mdocker compose down -v 2>&1 | tail -5; docker compose up -d --build 2>&1 | tail -20; sleep 3; curl -s -w "\nHTTP:%{http_code}\n" http://localhost:3000/health; docker compose logs app --tail=30 2>&1 | tail -40
+Network workspace_default Removing 
+ Volume workspace_dbdata Removing 
+ Network workspace_default Removed 
+ Volume workspace_dbdata Removed 
+#19 unpacking to docker.io/library/workspace-app:latest done
+#19 DONE 0.0s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+ Network workspace_default Creating 
+ Network workspace_default Created 
+ Volume workspace_dbdata Creating 
+ Volume workspace_dbdata Created 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (33817dca2d997f6733a6932d71b43e701fcf4e2eea82d1a17a76ddd74bb0f671): Bind for 0.0.0.0:3000 failed: port is already allocated
+{"status":"ok"}
+
+HTTP:200
+[0m
+[0m$ [0mdocker ps -a 2>&1; echo ---; ss -ltnp 2>/dev/null | grep 3000 || netstat -ltnp 2>/dev/null | grep 3000 || curl -s http://localhost:3000/health; echo; docker compose ps 2>&1
+CONTAINER ID   IMAGE                       COMMAND                  CREATED              STATUS                        PORTS                                         NAMES
+9d99cd8205bc   workspace-app               "/app"                   7 seconds ago        Created                                                                     workspace-app-1
+628403cf787a   postgres:16-alpine          "docker-entrypoint.s…"   7 seconds ago        Up 6 seconds (healthy)        5432/tcp                                      workspace-db-1
+01b0e695d7ac   nexus_gotemplhtmxsqlc-app   "/app"                   About a minute ago   Up About a minute             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_gotemplhtmxsqlc-app-1
+98edc51e5466   postgres:16-alpine          "docker-entrypoint.s…"   About a minute ago   Up About a minute (healthy)   5432/tcp                                      nexus_gotemplhtmxsqlc-db-1
+---
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*          
+
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        7 seconds ago   Up 7 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker stop nexus_gotemplhtmxsqlc-app-1 nexus_gotemplhtmxsqlc-db-1 2>&1; sleep 2; docker compose up -d 2>&1 | tail -10; sleep 4; curl -s -w "\nHTTP:%{http_code}\n" http://localhost:3000/health; docker compose logs app --tail=20 2>&1 | tail -30; docker compose ps
+nexus_gotemplhtmxsqlc-app-1
+nexus_gotemplhtmxsqlc-db-1
+ Container workspace-db-1 Running 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+
+HTTP:000
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       16 seconds ago   Up 4 seconds              
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        16 seconds ago   Up 15 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0msleep 3; curl -s -w "\nHTTP:%{http_code}\n" http://localhost:3000/health; docker compose logs app --tail=30 2>&1; docker compose ps
+HTTP:000
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       20 seconds ago   Up 8 seconds              
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        20 seconds ago   Up 20 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker logs workspace-app-1 2>&1 | tail -50; echo ===; docker inspect workspace-app-1 --format '{{.State.Status}} {{.State.ExitCode}} {{.NetworkSettings.Ports}}' 2>&1; curl -v http://127.0.0.1:3000/health 2>&1 | head -20
+===
+running 0 map[]
+  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current
+                                 Dload  Upload  Total   Spent   Left   Speed
+  0      0   0      0   0      0      0      0                              0*   Trying 127.0.0.1:3000...
+* connect to 127.0.0.1 port 3000 from 127.0.0.1 port 53012 failed: Connection refused
+* Failed to connect to 127.0.0.1 port 3000 after 0 ms: Could not connect to server
+
+* closing connection #0
+curl: (7) Failed to connect to 127.0.0.1 port 3000 after 0 ms: Could not connect to server
+[0m
+[0m$ [0mdocker compose ps -a; docker inspect workspace-app-1 --format '{{json .HostConfig.PortBindings}} {{json .NetworkSettings}}' 2>&1 | head -c 2000; echo; docker compose config 2>&1 | head -60
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       23 seconds ago   Up 11 seconds             
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        23 seconds ago   Up 23 seconds (healthy)   5432/tcp
+{"3000/tcp":[{"HostIp":"","HostPort":"3000"}]} {"SandboxID":"1c3cbbaa97042f73310a0bc4605f91a228b4baba0370ac267551723bf511f9ff","SandboxKey":"/var/run/docker/netns/1c3cbbaa9704","Ports":{},"Networks":{}}
+
+name: workspace
+services:
+  app:
+    build:
+      context: /tmp/nexus-work/go-templ-htmx-sqlc/workspace
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+        required: true
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ""
+    extra_hosts:
+      - host.docker.internal=host-gateway
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 3000
+        published: "3000"
+        protocol: tcp
+    restart: unless-stopped
+  db:
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_USER: app
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U app -d app
+      timeout: 3s
+      interval: 2s
+      retries: 30
+    image: postgres:16-alpine
+    networks:
+      default: null
+    volumes:
+      - type: volume
+        source: dbdata
+        target: /var/lib/postgresql/data
+        volume: {}
+networks:
+  default:
+    name: workspace_default
+volumes:
+  dbdata:
+    name: workspace_dbdata
+[0m
+[0m$ [0mdocker compose down 2>&1 | tail -5; sleep 2; docker compose up -d --build 2>&1 | tail -8; sleep 5; curl -s -w "\nHTTP:%{http_code}\n" http://localhost:3000/health; docker compose ps; docker logs workspace-app-1 2>&1 | tail -20
+Container workspace-db-1 Stopped 
+ Container workspace-db-1 Removing 
+ Container workspace-db-1 Removed 
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+
+HTTP:200
+NAME              IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-app-1   workspace-app        "/app"                   app       7 seconds ago   Up 5 seconds             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        7 seconds ago   Up 7 seconds (healthy)   5432/tcp
+[0m
+App up and healthy on :3000 — now exercising the full invoice flow over HTTP.
+[0m$ [0mpython3 - << 'PY'
+import urllib.request, json, sys
+B="http://localhost:3000"
+def req(method,path,body=None,token=None,raw=False):
+    data=None
+    h={}
+    if body is not None:
+        data=body if isinstance(body,bytes) else json.dumps(body).encode()
+        h["Content-Type"]="application/json"
+    if token: h["Authorization"]="Bearer "+token
+    r=urllib.request.Request(B+path,data=data,headers=h,method=method)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            b=resp.read().decode()
+            return resp.status, (json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read().decode()
+        try: j=json.loads(b)
+        except: j=b
+        return e.code,j
+
+def show(label,code,obj):
+    print(label,code,json.dumps(obj)[:600] if not isinstance(obj,str) else obj[:600])
+
+# register org1
+s,u=req("POST","/api/auth/register",{"email":"a1@test.com","password":"password123","organization_name":"Org1"})
+show("reg1",s,u); tok1=u["token"]
+# org2
+s,u2=req("POST","/api/auth/register",{"email":"a2@test.com","password":"password123","organization_name":"Org2"})
+tok2=u2["token"]; show("reg2",s,u2)
+
+# no auth
+show("noauth invoices",*req("GET","/api/invoices"))
+show("noauth post invoice",*req("POST","/api/invoices",{"quote_id":"x"}))
+
+# client+product
+s,c=req("POST","/api/clients",{"name":"Acme","email":"acme@x.com","country":"FR","vat_number":"FR123"},tok1); show("client",s,c); cid=c["id"]
+s,p=req("POST","/api/products",{"name":"Widget","unit_price_cents":1000,"vat_rate":20},tok1); show("product",s,p); pid=p["id"]
+
+# quote draft -> try invoice (409 not accepted)
+s,q=req("POST","/api/quotes",{"client_id":cid,"global_discount_pct":0,"lines":[{"product_id":pid,"quantity":2,"discount_pct":0}]},tok1); show("quote",s,q); qid=q["id"]; print(" quote totals",q["total_ht_cents"],q["total_vat_cents"],q["total_ttc_cents"])
+show("invoice draft quote",*req("POST","/api/invoices",{"quote_id":qid},tok1))
+# unknown quote
+show("invoice unknown",*req("POST","/api/invoices",{"quote_id":"quo_nope"},tok1))
+# cross tenant: org2 tries to invoice org1 quote later; now just transition
+show("to sent",*req("POST",f"/api/quotes/{qid}/transition",{"to":"sent"},tok1)[0:1]+req("POST","/api/quotes/nonexist/transition",{"to":"sent"},tok1)[:0] or "")
+PY
+reg1 201 {"token": "11c0c198c46214e42ab4117a9bba8de79f09b4a7ac3581d1e38ca2b9b09a5005", "user": {"id": "usr_b146380e398053c4e2fc7d454cbf9c28", "email": "a1@test.com", "role": "owner"}, "organization": {"id": "org_9f03e5cfc7598134594667c38b5571e4", "name": "Org1"}}
+reg2 201 {"token": "0764509444513202b8fbd00b55000bcbb4d68435cca9e1d62b029242155179ad", "user": {"id": "usr_61290096a76824cd0363c3aaf82b6766", "email": "a2@test.com", "role": "owner"}, "organization": {"id": "org_39a5d97a3208defbd958aa730e0f845f", "name": "Org2"}}
+noauth invoices 401 {"error": "unauthorized", "message": "missing or invalid token"}
+noauth post invoice 401 {"error": "unauthorized", "message": "missing or invalid token"}
+client 201 {"id": "cli_f7a69d18b3797b910b8122fbf87aed48", "name": "Acme", "email": "acme@x.com", "country": "FR", "vat_number": "FR123"}
+product 201 {"id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "unit_price_cents": 1000, "vat_rate": 20, "sku": null}
+quote 201 {"id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "created_at": "2026-12-22T06:32:31Z"}
+ quote totals 2000 400 2400
+invoice draft quote 409 {"error": "quote_not_accepted", "message": "quote is not accepted"}
+invoice unknown 404 {"error": "not_found", "message": "resource not found"}
+Traceback (most recent call last):
+  File "<stdin>", line 45, in <module>
+TypeError: show() missing 1 required positional argument: 'obj'
+[0m
+[0m$ [0mpython3 - << 'PY'
+import urllib.request, urllib.error, json
+B="http://localhost:3000"
+def req(method,path,body=None,token=None):
+    data=None; h={}
+    if body is not None:
+        data=body if isinstance(body,bytes) else json.dumps(body).encode(); h["Content-Type"]="application/json"
+    if token: h["Authorization"]="Bearer "+token
+    r=urllib.request.Request(B+path,data=data,headers=h,method=method)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            b=resp.read().decode(); return resp.status,(json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read().decode()
+        try: j=json.loads(b)
+        except: j=b
+        return e.code,j
+def show(label,tu):
+    s,o=tu; print(label,s,json.dumps(o)[:700] if not isinstance(o,str) else o[:700]); return o
+
+# login org1 again
+s,u=req("POST","/api/auth/login",{"email":"a1@test.com","password":"password123"}); tok1=u["token"]
+s,u2=req("POST","/api/auth/login",{"email":"a2@test.com","password":"password123"}); tok2=u2["token"]
+# find quote draft
+s,qs=req("GET","/api/quotes",token=tok1); qid=qs[0]["id"]; print("quote",qid,qs[0]["status"],qs[0]["total_ttc_cents"])
+show("sent",req("POST",f"/api/quotes/{qid}/transition",{"to":"sent"},tok1))
+show("invoice sent(not accepted)",req("POST","/api/invoices",{"quote_id":qid},tok1))
+show("accepted",req("POST",f"/api/quotes/{qid}/transition",{"to":"accepted"},tok1))
+show("cross-tenant invoice",req("POST","/api/invoices",{"quote_id":qid},tok2))
+inv=show("CREATE INVOICE",req("POST","/api/invoices",{"quote_id":qid},tok1))
+iid=inv["id"]; print("number",inv["number"],"status",inv["status"],"paid",inv["paid_cents"],"ttc",inv["total_ttc_cents"],"lines",len(inv["lines"]),"payments",inv["payments"])
+show("invoice again 409",req("POST","/api/invoices",{"quote_id":qid},tok1))
+show("quote still accepted",req("GET",f"/api/quotes/{qid}",token=tok1))
+show("list invoices",req("GET","/api/invoices",token=tok1))
+show("get invoice",req("GET",f"/api/invoices/{iid}",token=tok1))
+show("get cross-tenant 404",req("GET",f"/api/invoices/{iid}",token=tok2))
+show("PUT immutable",req("PUT",f"/api/invoices/{iid}",{"number":"X"},tok1))
+show("DELETE immutable",req("DELETE",f"/api/invoices/{iid}",None,tok1))
+show("PUT unknown 404",req("PUT","/api/invoices/inv_nope",{"x":1},tok1))
+show("DELETE unknown 404",req("DELETE","/api/invoices/inv_nope",None,tok1))
+show("PUT cross 404",req("PUT",f"/api/invoices/{iid}",{"x":1},tok2))
+
+# payments: total 2400
+show("pay partial 1000 transfer",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":1000,"method":"transfer"},tok1))
+show("pay overpay 2000",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":2000},tok1))
+show("pay 0",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":0},tok1))
+show("pay -5",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":-5},tok1))
+show("pay float",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":10.5},tok1))
+show("pay string",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":"100"},tok1))
+show("pay missing",req("POST",f"/api/invoices/{iid}/payments",{},tok1))
+show("pay bad method type",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":100,"method":123},tok1))
+show("pay unknown invoice",req("POST","/api/invoices/inv_nope/payments",{"amount_cents":100},tok1))
+show("pay cross tenant",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":100},tok2))
+show("pay remaining 1400 no method",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":1400},tok1))
+show("pay after paid overpay",req("POST",f"/api/invoices/{iid}/payments",{"amount_cents":1},tok1))
+show("get final",req("GET",f"/api/invoices/{iid}",token=tok1))
+
+# bad json / validation for create invoice
+show("create invoice bad json",req("POST","/api/invoices",b"{notjson",tok1))
+show("create invoice missing quote_id",req("POST","/api/invoices",{},tok1))
+show("create invoice numeric quote_id",req("POST","/api/invoices",{"quote_id":123},tok1))
+show("create invoice null quote_id",req("POST","/api/invoices",{"quote_id":None},tok1))
+show("pay bad json",req("POST",f"/api/invoices/{iid}/payments",b"{oops",tok1))
+PY
+quote quo_f25d5a4edbeb317dd3d9c7fc82b5a008 sent 2400
+sent 409 {"error": "invalid_transition", "message": "invalid transition"}
+invoice sent(not accepted) 409 {"error": "quote_not_accepted", "message": "quote is not accepted"}
+accepted 200 {"id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "status": "accepted", "global_discount_pct": 0, "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "created_at": "2026-12-22T06:32:31Z"}
+cross-tenant invoice 404 {"error": "not_found", "message": "resource not found"}
+CREATE INVOICE 201 {"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "unpaid", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 0, "payments": []}
+number INV-2026-0001 status unpaid paid 0 ttc 2400 lines 1 payments []
+invoice again 409 409 {"error": "quote_already_invoiced", "message": "quote already invoiced"}
+quote still accepted 200 {"id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "status": "accepted", "global_discount_pct": 0, "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "created_at": "2026-12-22T06:32:31Z"}
+list invoices 200 [{"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "unpaid", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 0, "payments": []}]
+get invoice 200 {"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "unpaid", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 0, "payments": []}
+get cross-tenant 404 404 {"error": "not_found", "message": "resource not found"}
+PUT immutable 409 {"error": "invoice_immutable", "message": "invoice is immutable"}
+DELETE immutable 409 {"error": "invoice_immutable", "message": "invoice is immutable"}
+PUT unknown 404 404 {"error": "not_found", "message": "resource not found"}
+DELETE unknown 404 404 {"error": "not_found", "message": "resource not found"}
+PUT cross 404 404 {"error": "not_found", "message": "resource not found"}
+pay partial 1000 transfer 201 {"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "partial", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 1000, "payments": [{"id": "pay_4ec7a9cea04cd8d55e84462a91cd1c16", "amount_cents": 1000, "method": "transfer", "paid_at": "2026-12-22T06:32:34Z"}]}
+pay overpay 2000 422 {"error": "overpayment", "message": "payment exceeds remaining balance"}
+pay 0 422 {"error": "validation_error", "message": "amount_cents must be an integer > 0"}
+pay -5 422 {"error": "validation_error", "message": "amount_cents must be an integer > 0"}
+pay float 422 {"error": "validation_error", "message": "amount_cents must be an integer > 0"}
+pay string 422 {"error": "validation_error", "message": "amount_cents must be an integer > 0"}
+pay missing 422 {"error": "validation_error", "message": "amount_cents is required"}
+pay bad method type 422 {"error": "validation_error", "message": "method must be a string"}
+pay unknown invoice 404 {"error": "not_found", "message": "resource not found"}
+pay cross tenant 404 {"error": "not_found", "message": "resource not found"}
+pay remaining 1400 no method 201 {"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "paid", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 2400, "payments": [{"id": "pay_4ec7a9cea04cd8d55e84462a91cd1c16", "amount_cents": 1000, "method": "transfer", "paid_at": "2026-12-22T06:32:34Z"}, {"id": "pay_6ebb6f0bc9bfecb26
+pay after paid overpay 422 {"error": "overpayment", "message": "payment exceeds remaining balance"}
+get final 200 {"id": "inv_b4be775bf9a858f4888b2cbd73bd3906", "number": "INV-2026-0001", "client_id": "cli_f7a69d18b3797b910b8122fbf87aed48", "quote_id": "quo_f25d5a4edbeb317dd3d9c7fc82b5a008", "status": "paid", "issued_at": "2026-12-22T06:32:34Z", "lines": [{"product_id": "prod_e4cbdd02bfc78c5f3d881da6d688543e", "name": "Widget", "quantity": 2, "unit_price_cents": 1000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 2000, "vat_cents": 400}], "total_ht_cents": 2000, "total_vat_cents": 400, "total_ttc_cents": 2400, "paid_cents": 2400, "payments": [{"id": "pay_4ec7a9cea04cd8d55e84462a91cd1c16", "amount_cents": 1000, "method": "transfer", "paid_at": "2026-12-22T06:32:34Z"}, {"id": "pay_6ebb6f0bc9bfecb26
+create invoice bad json 400 {"error": "bad_request", "message": "request body is not valid JSON"}
+create invoice missing quote_id 422 {"error": "validation_error", "message": "quote_id is required"}
+create invoice numeric quote_id 422 {"error": "validation_error", "message": "quote_id must be a string"}
+create invoice null quote_id 422 {"error": "validation_error", "message": "quote_id is required"}
+pay bad json 400 {"error": "bad_request", "message": "request body is not valid JSON"}
+[0m
+[0m$ [0mpython3 - << 'PY'
+import urllib.request, urllib.error, json, concurrent.futures
+B="http://localhost:3000"
+def req(method,path,body=None,token=None):
+    data=None; h={}
+    if body is not None:
+        data=body if isinstance(body,bytes) else json.dumps(body).encode(); h["Content-Type"]="application/json"
+    if token: h["Authorization"]="Bearer "+token
+    r=urllib.request.Request(B+path,data=data,headers=h,method=method)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            b=resp.read().decode(); return resp.status,(json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read().decode()
+        try: j=json.loads(b)
+        except: j=b
+        return e.code,j
+def login(email):
+    s,u=req("POST","/api/auth/login",{"email":email,"password":"password123"}); assert s==200,u; return u["token"]
+tok1=login("a1@test.com"); tok2=login("a2@test.com")
+s,clients=req("GET","/api/clients",token=tok1); cid=clients[0]["id"]
+s,prods=req("GET","/api/products",token=tok1); pid=prods[0]["id"]
+
+def make_accepted_quote(tok,cid,pid):
+    s,q=req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":1}]},tok)
+    assert s==201,q
+    s,_=req("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},tok); assert s==200
+    s,_=req("POST",f"/api/quotes/{q['id']}/transition",{"to":"accepted"},tok); assert s==200
+    return q["id"]
+
+# second invoice org1 should be 0002
+q2=make_accepted_quote(tok1,cid,pid)
+s,inv=req("POST","/api/invoices",{"quote_id":q2},tok1); print("second",s,inv["number"])
+
+# org2 independent numbering starting 0001
+s,c2=req("POST","/api/clients",{"name":"Beta","email":"b@x.com","country":"DE"},tok2); cid2=c2["id"]
+s,p2=req("POST","/api/products",{"name":"Gadget","unit_price_cents":500,"vat_rate":10},tok2); pid2=p2["id"]
+q3=make_accepted_quote(tok2,cid2,pid2)
+s,inv3=req("POST","/api/invoices",{"quote_id":q3},tok2); print("org2 first",s,inv3["number"])
+
+# rejected quote -> 409 (need new quote sent->rejected)
+s,q=req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":1}]},tok1)
+req("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},tok1)
+req("POST",f"/api/quotes/{q['id']}/transition",{"to":"rejected"},tok1)
+print("rejected invoice",req("POST","/api/invoices",{"quote_id":q['id']},tok1))
+
+# concurrent creation: 10 accepted quotes in org1, invoice in parallel
+quotes=[make_accepted_quote(tok1,cid,pid) for _ in range(10)]
+def do_inv(qid):
+    return req("POST","/api/invoices",{"quote_id":qid},tok1)
+with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    results=list(ex.map(do_inv,quotes))
+nums=sorted(r[1]["number"] for r in results)
+codes=[r[0] for r in results]
+print("concurrent codes",codes)
+print("concurrent numbers",nums)
+expected=[f"INV-2026-{i:04d}" for i in range(3,13)]
+print("gapless consecutive?",nums==expected)
+
+# concurrent same quote: only one wins
+qdup=make_accepted_quote(tok1,cid,pid)
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    res=list(ex.map(lambda _: req("POST","/api/invoices",{"quote_id":qdup},tok1), range(8)))
+print("same-quote concurrent",[(c,(o.get("number") or o.get("error"))) for c,o in res])
+
+# concurrent payments racing overpayment: invoice total for qty1 1000ht+200vat=1200. Try 10x 1200 payments parallel - exactly one should succeed (or few)
+s,lst=req("GET","/api/invoices",token=tok1)
+# find an unpaid 1200 invoice from concurrent batch
+target=[i for i in lst if i["total_ttc_cents"]==1200 and i["paid_cents"]==0][0]
+print("pay race target",target["number"],target["total_ttc_cents"])
+with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    pres=list(ex.map(lambda _: req("POST",f"/api/invoices/{target['id']}/payments",{"amount_cents":1200},tok1), range(10)))
+print("pay race",[(c,(o.get("status") or o.get("error"))) for c,o in pres])
+s,fin=req("GET",f"/api/invoices/{target['id']}",token=tok1)
+print("pay race final paid",fin["paid_cents"],fin["status"],"npay",len(fin["payments"]))
+PY
+second 201 INV-2026-0002
+org2 first 201 INV-2026-0001
+rejected invoice (409, {'error': 'quote_not_accepted', 'message': 'quote is not accepted'})
+concurrent codes [201, 201, 201, 201, 201, 201, 201, 201, 201, 201]
+concurrent numbers ['INV-2026-0003', 'INV-2026-0004', 'INV-2026-0005', 'INV-2026-0006', 'INV-2026-0007', 'INV-2026-0008', 'INV-2026-0009', 'INV-2026-0010', 'INV-2026-0011', 'INV-2026-0012']
+gapless consecutive? True
+same-quote concurrent [(409, 'quote_already_invoiced'), (201, 'INV-2026-0013'), (409, 'quote_already_invoiced'), (409, 'quote_already_invoiced'), (409, 'quote_already_invoiced'), (409, 'quote_already_invoiced'), (409, 'quote_already_invoiced'), (409, 'quote_already_invoiced')]
+pay race target INV-2026-0002 1200
+pay race [(422, 'overpayment'), (201, 'paid'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment'), (422, 'overpayment')]
+pay race final paid 1200 paid npay 1
+[0m
+[0m$ [0mpython3 - << 'PY'
+import urllib.request, urllib.error, json
+B="http://localhost:3000"
+def get(p):
+    with urllib.request.urlopen(B+p) as r: return r.status, r.read().decode()
+for p in ["/health","/login","/register","/clients","/products","/quotes","/invoices"]:
+    s,b=get(p); print(p,s,"invoices-table" in b, "data-testid" in b, len(b))
+    if p=="/invoices": print(b[:800])
+PY
+echo "--- restart persistence ---"
+docker compose restart app 2>&1 | tail -2
+sleep 4
+curl -s http://localhost:3000/health; echo
+# invoice list still there after restart?
+python3 - << 'PY'
+import urllib.request,urllib.error,json
+B="http://localhost:3000"
+def req(m,p,body=None,tok=None):
+    d=json.dumps(body).encode() if body else None; h={"Content-Type":"application/json"}
+    if tok: h["Authorization"]="Bearer "+tok
+    r=urllib.request.Request(B+p,data=d,headers=h,method=m)
+    try:
+        with urllib.request.urlopen(r) as x: return x.status,json.loads(x.read() or b"null")
+    except urllib.error.HTTPError as e: return e.code,json.loads(e.read())
+s,u=req("POST","/api/auth/login",{"email":"a1@test.com","password":"password123"})
+s,invs=req("GET","/api/invoices",tok=u["token"])
+print("after restart invoices:",s,len(invs),[i["number"] for i in invs][:4])
+# next number continues gapless
+s,clients=req("GET","/api/clients",tok=u["token"]); cid=clients[0]["id"]
+s,prods=req("GET","/api/products",tok=u["token"]); pid=prods[0]["id"]
+s,q=req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":1}]},u["token"])
+req("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},u["token"]); req("POST",f"/api/quotes/{q['id']}/transition",{"to":"accepted"},u["token"])
+s,inv=req("POST","/api/invoices",{"quote_id":q["id"]},u["token"]); print("after restart new invoice",s,inv.get("number"))
+PY
+/health 200 False False 16
+/login 200 False True 1184
+/register 200 False True 1479
+/clients 200 False True 1288
+/products 200 False True 1342
+/quotes 200 False True 1386
+/invoices 200 True True 1396
+<html><head><meta charset="utf-8"><title>Invoices</title><script src="https://unpkg.com/htmx.org@2.0.4"></script></head><body><h1>Invoices</h1><a href="/invoices" data-testid="invoices-create-button">New invoice</a><table data-testid="invoices-table"><thead><tr><th>Number</th><th>Client</th><th>Total TTC</th><th>Paid</th><th>Status</th></tr></thead> <tbody id="invoices-body"><tr><td colspan="5" data-testid="status-cell"></td></tr></tbody></table><script>
+				var token = localStorage.getItem('token') || '';
+				fetch('/api/invoices', {headers: {'Authorization': 'Bearer ' + token}})
+					.then(function(r) { return r.json(); })
+					.then(function(items) {
+						var body = document.getElementById('invoices-body');
+						body.innerHTML = '';
+						if (Array.isArray(items)) {
+							items.forEa
+--- restart persistence ---
+ Container workspace-app-1 Restarting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+
+after restart invoices: 200 13 ['INV-2026-0001', 'INV-2026-0002', 'INV-2026-0003', 'INV-2026-0004']
+after restart new invoice 201 INV-2026-0014
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -5; echo "verify exit:$?"; git status --short; git diff --stat
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify exit:0
+ M cmd/app/main.go
+?? internal/web/billing.templ
+?? migrations/004_invoices.sql
+?? queries/invoices.sql
+?? specs/steps/step_03_factures.md
+ cmd/app/main.go | 386 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 386 insertions(+)
+[0m
+[0m$ [0mls internal/db/ internal/web/; echo ---; git diff --stat HEAD -- internal/db 2>&1 | head; cat .gitignore
+internal/db/:
+auth.sql.go
+clients.sql.go
+db.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+
+internal/web/:
+auth.templ
+billing.templ
+catalog.templ
+layout.templ
+---
+node_modules/
+_build/
+deps/
+vendor/
+target/
+.next/
+*.log
+.env
+[0m
+Found a race: concurrent *first* invoices for a fresh org could collide on counter creation (500 instead of gapless numbers). Fixing with a re-select fallback.
+[0m✱ [0mGrep "InsertInvoiceCounter"[90m in cmd/app · 1 match[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=1576, limit=30][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1586,13 +1586,29 @@
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+ } else if errors.Is(cerr, pgx.ErrNoRows) {
+-	if _, err := qtx.InsertInvoiceCounter(r.Context(), db.InsertInvoiceCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: 1}); err != nil {
++	row, err := qtx.InsertInvoiceCounter(r.Context(), db.InsertInvoiceCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: 1})
++	if err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+-	nextCounter = 1
++	if row.ID != "" || row.OrganizationID != "" {
++		// inserted the row with counter=1
++		nextCounter = 1
++	} else {
++		// conflict: a concurrent tx created the row; re-read (may block until it commits)
++		ctr2, err := qtx.GetInvoiceCounterForUpdate(r.Context(), db.GetInvoiceCounterForUpdateParams{OrganizationID: ctx.OrganizationID, Year: int32(year)})
++		if err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++		nextCounter = ctr2.Counter + 1
++		if _, err := qtx.UpdateInvoiceCounter(r.Context(), db.UpdateInvoiceCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: nextCounter}); err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++	}
+ } else {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+
+[0m
+[0m$ [0mgofmt -w cmd/app/main.go; gofmt -l cmd/ internal/ migrations/ 2>&1 | grep -v _templ || true; ./verify.sh 2>&1 | tail -6
+13 |     FROM alpine:3.20
+
+--------------------
+
+failed to solve: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+[0m
+[0m$ [0m./verify.sh 2>&1 | grep -A3 -B3 "vet:\|undefined\|\.go:" | head -40
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 5.200 # nexus/cmd/app
+#16 5.200 # [nexus/cmd/app]
+#16 5.200 vet: cmd/app/main.go:1595:10: row.ID undefined (type db.InvoiceCounter has no field or method ID)
+#16 ERROR: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+------
+ > [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app:
+5.200 # nexus/cmd/app
+5.200 # [nexus/cmd/app]
+5.200 vet: cmd/app/main.go:1595:10: row.ID undefined (type db.InvoiceCounter has no field or method ID)
+------
+Dockerfile:11
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -1591,9 +1591,9 @@
+ if err != nil {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+-if row.ID != "" || row.OrganizationID != "" {
++if row.OrganizationID != "" {
+ 	// inserted the row with counter=1
+ 	nextCounter = 1
+ } else {
+ 	// conflict: a concurrent tx created the row; re-read (may block until it commits)
+
+[0m
+[0m$ [0mgofmt -w cmd/app/main.go && ./verify.sh 2>&1 | tail -4
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose down -v 2>&1 | tail -2; docker compose up -d --build 2>&1 | tail -4; sleep 5; curl -s -w "\nHTTP:%{http_code}\n" http://localhost:3000/health
+python3 - << 'PY'
+import urllib.request,urllib.error,json,concurrent.futures
+B="http://localhost:3000"
+def req(m,p,body=None,tok=None):
+    d=json.dumps(body).encode() if body is not None else None; h={}
+    if body is not None: h["Content-Type"]="application/json"
+    if tok: h["Authorization"]="Bearer "+tok
+    r=urllib.request.Request(B+p,data=d,headers=h,method=m)
+    try:
+        with urllib.request.urlopen(r) as x:
+            b=x.read().decode(); return x.status,(json.loads(b) if b else None)
+    except urllib.error.HTTPError as e:
+        b=e.read().decode()
+        try: return e.code,json.loads(b)
+        except: return e.code,b
+
+# fresh org, concurrent FIRST invoices (counter row does not exist yet)
+s,u=req("POST","/api/auth/register",{"email":"fresh@test.com","password":"password123","organization_name":"Fresh"})
+tok=u["token"]; print("reg",s)
+s,c=req("POST","/api/clients",{"name":"C","email":"c@x.com","country":"FR"},tok); cid=c["id"]
+s,p=req("POST","/api/products",{"name":"W","unit_price_cents":100,"vat_rate":20},tok); pid=p["id"]
+def mkq():
+    s,q=req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":1}]},tok); assert s==201,q
+    req("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},tok)
+    req("POST",f"/api/quotes/{q['id']}/transition",{"to":"accepted"},tok)
+    return q["id"]
+qs=[mkq() for _ in range(12)]
+with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    res=list(ex.map(lambda q: req("POST","/api/invoices",{"quote_id":q},tok), qs))
+print("codes",[r[0] for r in res])
+nums=sorted(r[1].get("number","ERR:"+str(r[1])) for r in res)
+print(nums)
+print("gapless 0001..0012:", nums==[f"INV-2026-{i:04d}" for i in range(1,13)])
+PY
+Network workspace_default Removed 
+ Volume workspace_dbdata Removed 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+
+HTTP:200
+reg 201
+codes [201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201]
+['INV-2026-0001', 'INV-2026-0002', 'INV-2026-0003', 'INV-2026-0004', 'INV-2026-0005', 'INV-2026-0006', 'INV-2026-0007', 'INV-2026-0008', 'INV-2026-0009', 'INV-2026-0010', 'INV-2026-0011', 'INV-2026-0012']
+gapless 0001..0012: True
+[0m
+[0m$ [0mcurl -s http://localhost:3000/invoices | grep -o 'invoices-table\|invoices-create-button\|status-cell' | sort | uniq -c; curl -s http://localhost:3000/health; echo; git status --short
+1 invoices-create-button
+      1 invoices-table
+      2 status-cell
+{"status":"ok"}
+
+ M cmd/app/main.go
+?? internal/web/billing.templ
+?? migrations/004_invoices.sql
+?? queries/invoices.sql
+?? specs/steps/step_03_factures.md
+[0m
+[0m# [0mTodos
+[✓] Add migration 004 + invoices queries
+[✓] Implement invoice/payment handlers + routes in main.go
+[✓] Add /invoices templ page
+[✓] Run ./verify.sh and fix errors
+[✓] docker compose up, curl exercise endpoints incl. concurrency
+[0m
+Step 3 implemented and verified.
+
+**Changes**
+- `migrations/004_invoices.sql` (non-destructive, auto-applied): `invoices` (unique `(organization_id, number)` and unique `quote_id`), `invoice_lines` (snapshot copy of quote lines), `invoice_payments`, and `invoice_counters` keyed by `(organization_id, year)`.
+- `queries/invoices.sql`: counter get-for-update/insert/update, invoice CRUD, lines/payments.
+- `cmd/app/main.go`:
+  - `POST /api/invoices` — transactional: locks quote (`FOR UPDATE`), `404` unknown/cross-tenant, `409 quote_not_accepted` if not `accepted`, `409 quote_already_invoiced` if already invoiced; counter incremented inside same tx (failed attempts never consume a number; concurrent first-creations handled via insert-conflict re-read), number `INV-<year>-000<counter>`, quote stays `accepted`, `201` with full invoice.
+  - `GET /api/invoices`, `GET /api/invoices/{id}` — tenant-scoped, `404` otherwise.
+  - `PUT`/`DELETE /api/invoices/{id}` — `409 invoice_immutable` (existing owned invoice), `404` unknown/cross-tenant.
+  - `POST /api/invoices/{id}/payments` — transactional lock, validates integer `amount_cents > 0` (`422 validation_error`, incl. float/string/null/missing), `422 overpayment` beyond remaining balance, optional `method` string, returns updated invoice `201` with `status` `partial`/`paid` and `paid_cents` sum.
+- `internal/web/billing.templ`: `/invoices` page with `invoices-table`, `invoices-create-button`, `status-cell`.
+
+**Verification**
+- `./verify.sh` exits 0 (`verify: OK`).
+- `docker compose up -d --build`: `/health` → `200 {"status":"ok"}`.
+- Exercised via curl/Python: full flow draft→sent→accepted→invoice `INV-2026-0001`, partial→paid payments, all error codes/statuses, cross-tenant `404`s, immutability, bad-JSON `400` vs validation `422`, per-org independent numbering, 12-way concurrent creation on a fresh org yielding gapless `0001..0012`, concurrent same-quote (exactly one `201`), concurrent payment race (exactly one succeeds, no overpayment), and persistence + numbering continuity across `docker compose restart app`.

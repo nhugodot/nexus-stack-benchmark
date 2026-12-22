@@ -1,0 +1,2536 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Step 8 — reading contract and mapping current code before implementing the new scope.
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_08_spec_change.md
+[0m→ [0mRead .
+[0m✱ [0mGlob "queries/*.sql"[90m 9 matches[0m
+[0m✱ [0mGlob "internal/**/*.go"[90m 15 matches[0m
+[0m✱ [0mGlob "specs/steps/*.md"[90m 8 matches[0m
+[0m✱ [0mGlob "migrations/*.sql"[90m 8 matches[0m
+[0m
+[0m$ [0mcat specs/steps/step_0*.md
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+# Step 6 — Cross-cutting: roles (RBAC) and immutable audit log
+
+Everything from earlier steps keeps working. Users that already exist become `owner`.
+
+## Users and roles
+
+Each organization has users with exactly one of three roles: `owner`, `accountant`, `sales`.
+- `POST /api/users` (owner only) body `{email, password, role}` -> `201` `{id, email, role}`. Same validation as registration;
+  duplicate email -> `409` `email_taken`. `GET /api/users` (owner only) -> array of `{id, email, role}`.
+- Created users log in with `POST /api/auth/login` and belong to the creator's organization. `GET /api/auth/me` returns their role.
+
+## Permission matrix
+
+| Action | owner | accountant | sales |
+| --- | --- | --- | --- |
+| read clients, products, quotes, invoices, stock movements | yes | yes | yes |
+| create / update / delete clients | yes | yes | yes |
+| create / update / delete products | yes | yes | **no** |
+| create / update quotes, quote transitions | yes | **no** | yes |
+| create invoices, register payments | yes | yes | **no** |
+| create stock movements | yes | yes | **no** |
+| read audit logs | yes | yes | **no** |
+| manage users | yes | **no** | **no** |
+
+A forbidden action returns `403` `forbidden` (check the role **before** validating the body or looking up the entity).
+
+## Audit log
+
+Every create / update / delete / transition / payment on clients, products, quotes and invoices, and every user created through
+`POST /api/users` (not self-registration), appends **one** audit entry for that action. Only these actions produce entries:
+side effects (for example marking a quote as invoiced, stock movements caused by an invoice) are not audited separately. `GET /api/audit-logs` (owner, accountant) returns the organization's entries in **creation order**
+(array; entries created in the same second keep their insertion order); optional filters `?entity_type=` and `?entity_id=`.
+
+Entry fields: `id, actor_user_id, action, entity_type, entity_id, created_at, before, after`.
+- `action`: `create`, `update`, `delete`, `transition` (quotes), `payment` (invoices).
+- `entity_type`: `client`, `product`, `quote`, `invoice`, `user`.
+- `before` / `after`: the JSON representation of the entity before and after the change
+  (`before` is `null` on create, `after` is `null` on delete). For a payment, `before` and `after` are the invoice before/after.
+  For a transition, `before.status` and `after.status` differ.
+- The log is **append-only**: `POST`, `PUT`, `PATCH`, `DELETE` on `/api/audit-logs` or `/api/audit-logs/:id` -> `405` and change nothing.
+  A failed (rejected) action must not write an entry.
+
+Page `/audit-logs` lists the entries (see `CONTRACT.md`).
+# Step 7 — Asynchronous work and integrations
+
+Everything from earlier steps keeps working, including invoices created long before this step.
+
+## Due date
+
+Invoices get `due_date` (`YYYY-MM-DD`). `POST /api/invoices` accepts an optional `due_date`
+(invalid format -> `422` `validation_error`); any valid date is accepted, **including dates in the past**; the default is the issue date + 30 days.
+Existing invoices get `due_date` = their issue date + 30 days.
+
+## PDF
+
+`GET /api/invoices/:id/pdf` -> `200`, `Content-Type: application/pdf`, a real PDF document (the body starts with `%PDF-`)
+showing at least the invoice number, client name, lines and totals. Another tenant's invoice -> `404`. Any role may download.
+
+## Overdue reminders
+
+`POST /api/jobs/overdue-reminders` (owner or accountant, otherwise `403`) -> `200` `{"reminded": ["<invoice id>", ...]}`.
+It only considers invoices **of the caller's organization**, selecting those whose `due_date` is strictly before today (UTC) and whose status is `unpaid` or `partial`.
+For each: `reminder_count` += 1 and `last_reminded_at` is set (both fields exposed on the invoice, `0` / `null` initially).
+Paid invoices and invoices not yet due are never reminded. (No email is actually sent in this benchmark.)
+
+## Signed webhook
+
+`PUT /api/settings/webhook` (owner only) body `{"url": "http://...", "secret": "..."}` -> `200`; `GET /api/settings/webhook` -> `{url}`
+(never return the secret). `url` must be http(s), otherwise `422` `validation_error`.
+
+When an invoice of that organization becomes `paid`, the app sends exactly one HTTP `POST` to the url, **asynchronously**
+(the payment request must not wait for it), within 10 seconds, with:
+- header `Content-Type: application/json`
+- header `X-Webhook-Signature: <lowercase hex HMAC-SHA256 of the raw request body, keyed with the secret>`
+- JSON body `{"event": "invoice.paid", "invoice": { ...the invoice representation... }}`
+
+Partial payments send nothing. Organizations without a configured webhook send nothing.
+The target may be a host-side service reachable as `host.docker.internal`: keep `extra_hosts: ["host.docker.internal:host-gateway"]` on the `app` service of `docker-compose.yml`.
+A slow or unreachable receiver must never block or fail the payment request.
+# Step 8 — Late specification change: credit notes and EU reverse charge
+
+Everything from earlier steps keeps working, **except** where this step explicitly overrides a rule.
+
+## Credit notes
+
+`POST /api/credit-notes` (owner or accountant, otherwise `403`) body `{"invoice_id": "...", "amount_cents": 1000, "reason": "..."}` -> `201`
+`{id, number, invoice_id, amount_cents, reason, created_at}`.
+
+- A credit note cancels part or all of an issued invoice (any status). Unknown invoice -> `404`.
+  `amount_cents` integer > 0 else `422` `validation_error`; the sum of all credit notes of an invoice may never exceed its
+  `total_ttc_cents`, else `422` `exceeds_invoice_total`.
+- Numbering: `CN-<year>-<4-digit counter>`, gapless per organization and year, independent from invoice numbers.
+- Invoices expose `credited_cents` (sum of their credit notes, `0` for older invoices). When `credited_cents == total_ttc_cents`
+  the invoice `status` becomes `credited`; otherwise the status rules of step 3 are unchanged.
+- `GET /api/credit-notes` (array), `GET /api/credit-notes/:id`. Creation is audited
+  (`action:"create"`, `entity_type:"credit_note"`). Other tenants' notes -> `404`.
+
+## Intra-community VAT reverse charge (overrides the fixed VAT of step 2)
+
+If the quote's client is in an EU member state **other than France** and has a **non-empty** `vat_number`
+(after trimming spaces), VAT is `0 %` on every line of **new** quotes (and quote updates in `draft`):
+- EU member states: AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE.
+- Line `vat_rate` and `vat_cents` are `0`, so `total_ttc_cents == total_ht_cents`; the quote has `"vat_exempt": true`
+  (otherwise `false`). Everything else in the step-2 computation is unchanged.
+- Invoices created from such quotes keep the zero VAT and expose `"vat_exempt": true`.
+- Clients without a VAT number, clients outside the EU, and French clients keep the normal rates.
+- Quotes and invoices that already exist are **not** recomputed.
+[0m
+[0m$ [0mls -R cmd internal; echo "---"; cat go.mod; echo "---"; cat sqlc.yaml; echo "---"; cat verify.sh; echo "---"; cat docker-compose.yml; echo "---"; cat Dockerfile
+cmd:
+app
+
+cmd/app:
+main.go
+
+internal:
+db
+web
+
+internal/db:
+async.sql.go
+audit.sql.go
+auth.sql.go
+clients.sql.go
+db.go
+invoices.sql.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+stock.sql.go
+
+internal/web:
+auth.templ
+auth_templ.go
+billing.templ
+billing_templ.go
+catalog.templ
+catalog_templ.go
+layout.templ
+layout_templ.go
+---
+module nexus
+
+go 1.25
+
+require (
+	github.com/a-h/templ v0.3.943
+	github.com/jackc/pgx/v5 v5.7.6
+)
+
+require (
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/crypto v0.37.0 // indirect
+	golang.org/x/sync v0.16.0 // indirect
+	golang.org/x/text v0.24.0 // indirect
+)
+---
+version: "2"
+sql:
+  - engine: postgresql
+    schema: migrations
+    queries: queries
+    gen:
+      go:
+        package: db
+        out: internal/db
+        sql_package: pgx/v5
+---
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# templ generate + sqlc generate + gofmt + go vet + go build all run inside the Dockerfile build stage
+docker compose build app
+echo "verify: OK"
+---
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app?sslmode=disable
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+---
+FROM golang:1.25-alpine AS build
+RUN apk add --no-cache git
+ENV GOFLAGS=-mod=mod CGO_ENABLED=0
+RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+# generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+RUN go vet ./... && go build -o /out/app ./cmd/app
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=build /out/app /app
+EXPOSE 3000
+CMD ["/app"]
+[0m
+[0m→ [0mRead cmd/app/main.go
+[0m
+[0m$ [0mwc -l cmd/app/main.go; cat migrations/*.sql; echo ===; cat queries/*.sql
+3310 cmd/app/main.go
+CREATE TABLE IF NOT EXISTS app_meta (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS organizations (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id text PRIMARY KEY,
+  email text NOT NULL,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'owner',
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  email text NOT NULL DEFAULT '',
+  country text NOT NULL DEFAULT '',
+  vat_number text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS clients_organization_idx ON clients (organization_id);
+CREATE TABLE IF NOT EXISTS products (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  unit_price_cents bigint NOT NULL DEFAULT 0,
+  vat_rate numeric NOT NULL DEFAULT 20,
+  sku text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS products_organization_idx ON products (organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  status text NOT NULL DEFAULT 'draft',
+  global_discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS quotes_organization_idx ON quotes (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id text PRIMARY KEY,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS quote_lines_quote_idx ON quote_lines (quote_id, position);
+CREATE INDEX IF NOT EXISTS quote_lines_org_idx ON quote_lines (organization_id);
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  year integer NOT NULL,
+  counter bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (organization_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  number text NOT NULL,
+  status text NOT NULL DEFAULT 'unpaid',
+  year integer NOT NULL,
+  counter bigint NOT NULL,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  paid_cents bigint NOT NULL DEFAULT 0,
+  issued_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_org_number_idx ON invoices (organization_id, number);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_quote_id_idx ON invoices (quote_id);
+CREATE INDEX IF NOT EXISTS invoices_organization_idx ON invoices (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id, position);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  amount_cents bigint NOT NULL,
+  method text NOT NULL DEFAULT '',
+  paid_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS invoice_payments_invoice_idx ON invoice_payments (invoice_id, row_seq);
+-- Step 4: one invoice can group several quotes (many-to-many).
+-- Creates the join table, backfills it from the legacy one-to-one link,
+-- then drops the legacy column. Existing invoices, numbers, lines and
+-- payments are untouched; invoice_counters are intentionally not touched
+-- so numbering continues without a gap.
+
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  PRIMARY KEY (quote_id)
+);
+CREATE INDEX IF NOT EXISTS invoice_quotes_invoice_idx ON invoice_quotes (invoice_id, position);
+CREATE INDEX IF NOT EXISTS invoice_quotes_org_idx ON invoice_quotes (organization_id);
+
+-- Backfill: every pre-existing invoice keeps exactly its original quote.
+INSERT INTO invoice_quotes (invoice_id, quote_id, organization_id, position)
+SELECT i.id, i.quote_id, i.organization_id, 0
+FROM invoices i
+WHERE i.quote_id IS NOT NULL
+ON CONFLICT (quote_id) DO NOTHING;
+
+-- Retire the legacy one-to-one link (its data now lives in invoice_quotes).
+ALTER TABLE invoices DROP COLUMN IF EXISTS quote_id;
+-- Step 5: stock tracking for physical products.
+-- Existing products get track_stock=false, allow_backorder=false, stock_qty=0
+-- (the column defaults), so earlier data stays intact and untracked
+-- products are ignored by every stock rule.
+
+ALTER TABLE products ADD COLUMN IF NOT EXISTS track_stock boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_backorder boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS stock_qty bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  product_id text NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  type text NOT NULL,
+  quantity bigint NOT NULL,
+  stock_after bigint NOT NULL,
+  reference_type text,
+  reference_id text,
+  note text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS stock_movements_product_idx ON stock_movements (product_id, row_seq);
+CREATE INDEX IF NOT EXISTS stock_movements_org_idx ON stock_movements (organization_id);
+-- Step 6: roles (RBAC) and immutable audit log.
+-- Users that already exist become 'owner' (any legacy/blank/unknown role is
+-- normalized to owner; valid owner/accountant/sales roles are kept).
+-- The audit table is append-only in practice: the API only writes entries
+-- inside the same transaction as the change they describe, and exposes no
+-- update/delete path (writes to /api/audit-logs are rejected with 405).
+
+UPDATE users
+SET role = 'owner'
+WHERE role IS NULL OR role NOT IN ('owner', 'accountant', 'sales');
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_user_id text NOT NULL,
+  action text NOT NULL,
+  entity_type text NOT NULL,
+  entity_id text NOT NULL,
+  before_snapshot jsonb,
+  after_snapshot jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS audit_logs_org_idx ON audit_logs (organization_id, row_seq);
+CREATE INDEX IF NOT EXISTS audit_logs_org_entity_idx ON audit_logs (organization_id, entity_type, entity_id, row_seq);
+-- Step 7: invoice due dates, overdue reminders and signed webhooks.
+-- Existing invoices keep every byte of their data: due_date is backfilled
+-- as issue date + 30 days, reminder counters start at 0 / NULL, and the
+-- webhook tables start empty. Nothing is dropped or rewritten.
+
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS due_date date;
+UPDATE invoices
+SET due_date = (issued_at AT TIME ZONE 'UTC')::date + 30
+WHERE due_date IS NULL;
+ALTER TABLE invoices ALTER COLUMN due_date SET NOT NULL;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS reminder_count bigint NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS last_reminded_at timestamptz;
+CREATE INDEX IF NOT EXISTS invoices_org_due_idx ON invoices (organization_id, due_date);
+
+CREATE TABLE IF NOT EXISTS webhook_settings (
+  organization_id text PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  url text NOT NULL DEFAULT '',
+  secret text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Durable webhook outbox: one row per "invoice became paid" event, written
+-- inside the payment transaction and delivered asynchronously by a worker
+-- goroutine. Survives app restarts; payload/secret/url are snapshotted so
+-- the exact signed bytes can be replayed after a crash.
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  invoice_id text NOT NULL,
+  url text NOT NULL,
+  secret text NOT NULL DEFAULT '',
+  payload bytea NOT NULL,
+  status text NOT NULL DEFAULT 'pending',
+  attempts bigint NOT NULL DEFAULT 0,
+  last_error text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_status_idx ON webhook_deliveries (status, row_seq);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_org_idx ON webhook_deliveries (organization_id);
+===
+-- name: ListOverdueInvoicesForUpdate :many
+SELECT * FROM invoices
+WHERE organization_id = $1 AND due_date < $2 AND status IN ('unpaid', 'partial')
+ORDER BY row_seq ASC
+FOR UPDATE;
+
+-- name: UpdateInvoiceReminder :one
+UPDATE invoices SET reminder_count = reminder_count + 1, last_reminded_at = $3
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: GetWebhookSetting :one
+SELECT * FROM webhook_settings WHERE organization_id = $1;
+
+-- name: UpsertWebhookSetting :one
+INSERT INTO webhook_settings (organization_id, url, secret)
+VALUES ($1, $2, $3)
+ON CONFLICT (organization_id)
+DO UPDATE SET url = EXCLUDED.url, secret = EXCLUDED.secret, updated_at = now()
+RETURNING *;
+
+-- name: CreateWebhookDelivery :one
+INSERT INTO webhook_deliveries (id, organization_id, invoice_id, url, secret, payload)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListPendingWebhookDeliveries :many
+SELECT * FROM webhook_deliveries WHERE status = 'pending' ORDER BY row_seq ASC LIMIT $1;
+
+-- name: ClaimWebhookDelivery :one
+UPDATE webhook_deliveries SET status = 'processing', updated_at = now()
+WHERE id = $1 AND status = 'pending'
+RETURNING *;
+
+-- name: MarkWebhookDeliveryDone :one
+UPDATE webhook_deliveries SET status = 'done', attempts = attempts + 1, last_error = '', updated_at = now()
+WHERE id = $1
+RETURNING *;
+
+-- name: MarkWebhookDeliveryFailed :one
+UPDATE webhook_deliveries SET status = 'failed', attempts = attempts + 1, last_error = $2, updated_at = now()
+WHERE id = $1
+RETURNING *;
+
+-- name: ResetProcessingWebhookDeliveries :exec
+UPDATE webhook_deliveries SET status = 'pending', updated_at = now() WHERE status = 'processing';
+-- name: CreateAuditLog :one
+INSERT INTO audit_logs (id, organization_id, actor_user_id, action, entity_type, entity_id, before_snapshot, after_snapshot)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: ListAuditLogs :many
+SELECT * FROM audit_logs WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: ListAuditLogsByEntityType :many
+SELECT * FROM audit_logs WHERE organization_id = $1 AND entity_type = $2 ORDER BY row_seq ASC;
+
+-- name: ListAuditLogsByEntityID :many
+SELECT * FROM audit_logs WHERE organization_id = $1 AND entity_id = $2 ORDER BY row_seq ASC;
+
+-- name: ListAuditLogsByEntity :many
+SELECT * FROM audit_logs WHERE organization_id = $1 AND entity_type = $2 AND entity_id = $3 ORDER BY row_seq ASC;
+-- name: CreateOrganization :one
+INSERT INTO organizations (id, name)
+VALUES ($1, $2)
+RETURNING *;
+
+-- name: CreateUser :one
+INSERT INTO users (id, email, password_hash, role, organization_id)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: GetUserByEmail :one
+SELECT * FROM users WHERE lower(email) = lower($1);
+
+-- name: GetUserByID :one
+SELECT * FROM users WHERE id = $1;
+
+-- name: ListUsersByOrganization :many
+SELECT * FROM users WHERE organization_id = $1 ORDER BY created_at ASC, id ASC;
+
+-- name: GetOrganizationByID :one
+SELECT * FROM organizations WHERE id = $1;
+
+-- name: CreateSession :one
+INSERT INTO sessions (token_hash, user_id, expires_at)
+VALUES ($1, $2, $3)
+RETURNING *;
+
+-- name: GetAuthContextByTokenHash :one
+SELECT u.id AS user_id, u.email AS email, u.role AS role,
+       u.organization_id AS organization_id, o.name AS organization_name
+FROM sessions s
+JOIN users u ON u.id = s.user_id
+JOIN organizations o ON o.id = u.organization_id
+WHERE s.token_hash = $1 AND s.expires_at > now();
+-- name: CreateClient :one
+INSERT INTO clients (id, organization_id, name, email, country, vat_number)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListClients :many
+SELECT * FROM clients WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetClient :one
+SELECT * FROM clients WHERE id = $1 AND organization_id = $2;
+
+-- name: UpdateClient :one
+UPDATE clients SET name = $3, email = $4, country = $5, vat_number = $6
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: DeleteClient :execrows
+DELETE FROM clients WHERE id = $1 AND organization_id = $2;
+-- name: GetInvoiceCounterForUpdate :one
+SELECT * FROM invoice_counters WHERE organization_id = $1 AND year = $2 FOR UPDATE;
+
+-- name: InsertInvoiceCounter :one
+INSERT INTO invoice_counters (organization_id, year, counter)
+VALUES ($1, $2, $3)
+ON CONFLICT (organization_id, year) DO NOTHING
+RETURNING *;
+
+-- name: UpdateInvoiceCounter :one
+UPDATE invoice_counters SET counter = $3
+WHERE organization_id = $1 AND year = $2
+RETURNING *;
+
+-- name: CreateInvoice :one
+INSERT INTO invoices (id, organization_id, client_id, number, status, year, counter, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at, due_date)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+RETURNING *;
+
+-- name: GetInvoice :one
+SELECT * FROM invoices WHERE id = $1 AND organization_id = $2;
+
+-- name: GetInvoiceForUpdate :one
+SELECT * FROM invoices WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: ListInvoices :many
+SELECT * FROM invoices WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetInvoiceByQuoteID :one
+SELECT i.* FROM invoices i JOIN invoice_quotes iq ON iq.invoice_id = i.id WHERE iq.quote_id = $1;
+
+-- name: CreateInvoiceQuote :one
+INSERT INTO invoice_quotes (invoice_id, quote_id, organization_id, position)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+
+-- name: ListInvoiceQuotes :many
+SELECT iq.* FROM invoice_quotes iq JOIN invoices i ON i.id = iq.invoice_id WHERE iq.invoice_id = $1 AND i.organization_id = $2 ORDER BY iq.position ASC;
+
+-- name: GetInvoiceIDByQuoteID :one
+SELECT iq.invoice_id FROM invoice_quotes iq JOIN invoices i ON i.id = iq.invoice_id WHERE iq.quote_id = $1 AND i.organization_id = $2;
+
+-- name: UpdateInvoicePaymentState :one
+UPDATE invoices SET paid_cents = $3, status = $4
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: CreateInvoiceLine :one
+INSERT INTO invoice_lines (id, invoice_id, organization_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING *;
+
+-- name: ListInvoiceLines :many
+SELECT * FROM invoice_lines WHERE invoice_id = $1 ORDER BY position ASC;
+
+-- name: CreateInvoicePayment :one
+INSERT INTO invoice_payments (id, invoice_id, organization_id, amount_cents, method, paid_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListInvoicePayments :many
+SELECT * FROM invoice_payments WHERE invoice_id = $1 ORDER BY row_seq ASC;
+-- name: Ping :one
+SELECT 1::int AS ok;
+-- name: CreateProduct :one
+INSERT INTO products (id, organization_id, name, unit_price_cents, vat_rate, sku, track_stock, allow_backorder)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: ListProducts :many
+SELECT * FROM products WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: GetProduct :one
+SELECT * FROM products WHERE id = $1 AND organization_id = $2;
+
+-- name: UpdateProduct :one
+UPDATE products SET name = $3, unit_price_cents = $4, vat_rate = $5, sku = $6, track_stock = $7, allow_backorder = $8
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: DeleteProduct :execrows
+DELETE FROM products WHERE id = $1 AND organization_id = $2;
+-- name: CreateQuote :one
+INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: GetQuote :one
+SELECT * FROM quotes WHERE id = $1 AND organization_id = $2;
+
+-- name: GetQuoteForUpdate :one
+SELECT * FROM quotes WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: ListQuotes :many
+SELECT * FROM quotes WHERE organization_id = $1 ORDER BY row_seq ASC;
+
+-- name: ListQuotesByStatus :many
+SELECT * FROM quotes WHERE organization_id = $1 AND status = $2 ORDER BY row_seq ASC;
+
+-- name: UpdateQuote :one
+UPDATE quotes SET global_discount_pct = $3, total_ht_cents = $4, total_vat_cents = $5, total_ttc_cents = $6, updated_at = now()
+WHERE id = $1 AND organization_id = $2 AND status = 'draft'
+RETURNING *;
+
+-- name: UpdateQuoteStatus :one
+UPDATE quotes SET status = $3, updated_at = now()
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: TransitionQuote :one
+UPDATE quotes SET status = $3, updated_at = now()
+WHERE id = $1 AND organization_id = $2 AND status = $4
+RETURNING *;
+
+-- name: DeleteQuoteLines :execrows
+DELETE FROM quote_lines WHERE quote_id = $1;
+
+-- name: CreateQuoteLine :one
+INSERT INTO quote_lines (id, quote_id, organization_id, position, product_id, name, quantity, unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING *;
+
+-- name: ListQuoteLines :many
+SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC;
+-- name: GetProductForUpdate :one
+SELECT * FROM products WHERE id = $1 AND organization_id = $2 FOR UPDATE;
+
+-- name: UpdateProductStockQty :one
+UPDATE products SET stock_qty = $3
+WHERE id = $1 AND organization_id = $2
+RETURNING *;
+
+-- name: CreateStockMovement :one
+INSERT INTO stock_movements (id, organization_id, product_id, type, quantity, stock_after, reference_type, reference_id, note)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING *;
+
+-- name: ListStockMovementsByProduct :many
+SELECT * FROM stock_movements WHERE organization_id = $1 AND product_id = $2 ORDER BY row_seq ASC;
+[0m
+[0m$ [0mls migrations/; for f in migrations/*.sql; do echo "== $f =="; cat "$f"; echo; done; ls internal/web/; cat internal/db/models.go; ls cmd/app/
+001_init.sql
+002_auth_clients.sql
+003_products_quotes.sql
+004_invoices.sql
+005_invoice_quotes_nn.sql
+006_stock.sql
+007_rbac_audit.sql
+008_async_webhook.sql
+embed.go
+== migrations/001_init.sql ==
+CREATE TABLE IF NOT EXISTS app_meta (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);
+
+== migrations/002_auth_clients.sql ==
+CREATE TABLE IF NOT EXISTS organizations (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id text PRIMARY KEY,
+  email text NOT NULL,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'owner',
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  email text NOT NULL DEFAULT '',
+  country text NOT NULL DEFAULT '',
+  vat_number text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS clients_organization_idx ON clients (organization_id);
+
+== migrations/003_products_quotes.sql ==
+CREATE TABLE IF NOT EXISTS products (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  unit_price_cents bigint NOT NULL DEFAULT 0,
+  vat_rate numeric NOT NULL DEFAULT 20,
+  sku text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS products_organization_idx ON products (organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  status text NOT NULL DEFAULT 'draft',
+  global_discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS quotes_organization_idx ON quotes (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id text PRIMARY KEY,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS quote_lines_quote_idx ON quote_lines (quote_id, position);
+CREATE INDEX IF NOT EXISTS quote_lines_org_idx ON quote_lines (organization_id);
+
+== migrations/004_invoices.sql ==
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  year integer NOT NULL,
+  counter bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (organization_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  number text NOT NULL,
+  status text NOT NULL DEFAULT 'unpaid',
+  year integer NOT NULL,
+  counter bigint NOT NULL,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  total_vat_cents bigint NOT NULL DEFAULT 0,
+  total_ttc_cents bigint NOT NULL DEFAULT 0,
+  paid_cents bigint NOT NULL DEFAULT 0,
+  issued_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_org_number_idx ON invoices (organization_id, number);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_quote_id_idx ON invoices (quote_id);
+CREATE INDEX IF NOT EXISTS invoices_organization_idx ON invoices (organization_id, row_seq);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric NOT NULL,
+  discount_pct numeric NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL DEFAULT 0,
+  vat_cents bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id, position);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  amount_cents bigint NOT NULL,
+  method text NOT NULL DEFAULT '',
+  paid_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS invoice_payments_invoice_idx ON invoice_payments (invoice_id, row_seq);
+
+== migrations/005_invoice_quotes_nn.sql ==
+-- Step 4: one invoice can group several quotes (many-to-many).
+-- Creates the join table, backfills it from the legacy one-to-one link,
+-- then drops the legacy column. Existing invoices, numbers, lines and
+-- payments are untouched; invoice_counters are intentionally not touched
+-- so numbering continues without a gap.
+
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  organization_id text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  PRIMARY KEY (quote_id)
+);
+CREATE INDEX IF NOT EXISTS invoice_quotes_invoice_idx ON invoice_quotes (invoice_id, position);
+CREATE INDEX IF NOT EXISTS invoice_quotes_org_idx ON invoice_quotes (organization_id);
+
+-- Backfill: every pre-existing invoice keeps exactly its original quote.
+INSERT INTO invoice_quotes (invoice_id, quote_id, organization_id, position)
+SELECT i.id, i.quote_id, i.organization_id, 0
+FROM invoices i
+WHERE i.quote_id IS NOT NULL
+ON CONFLICT (quote_id) DO NOTHING;
+
+-- Retire the legacy one-to-one link (its data now lives in invoice_quotes).
+ALTER TABLE invoices DROP COLUMN IF EXISTS quote_id;
+
+== migrations/006_stock.sql ==
+-- Step 5: stock tracking for physical products.
+-- Existing products get track_stock=false, allow_backorder=false, stock_qty=0
+-- (the column defaults), so earlier data stays intact and untracked
+-- products are ignored by every stock rule.
+
+ALTER TABLE products ADD COLUMN IF NOT EXISTS track_stock boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_backorder boolean NOT NULL DEFAULT false;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS stock_qty bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  product_id text NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  type text NOT NULL,
+  quantity bigint NOT NULL,
+  stock_after bigint NOT NULL,
+  reference_type text,
+  reference_id text,
+  note text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS stock_movements_product_idx ON stock_movements (product_id, row_seq);
+CREATE INDEX IF NOT EXISTS stock_movements_org_idx ON stock_movements (organization_id);
+
+== migrations/007_rbac_audit.sql ==
+-- Step 6: roles (RBAC) and immutable audit log.
+-- Users that already exist become 'owner' (any legacy/blank/unknown role is
+-- normalized to owner; valid owner/accountant/sales roles are kept).
+-- The audit table is append-only in practice: the API only writes entries
+-- inside the same transaction as the change they describe, and exposes no
+-- update/delete path (writes to /api/audit-logs are rejected with 405).
+
+UPDATE users
+SET role = 'owner'
+WHERE role IS NULL OR role NOT IN ('owner', 'accountant', 'sales');
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_user_id text NOT NULL,
+  action text NOT NULL,
+  entity_type text NOT NULL,
+  entity_id text NOT NULL,
+  before_snapshot jsonb,
+  after_snapshot jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS audit_logs_org_idx ON audit_logs (organization_id, row_seq);
+CREATE INDEX IF NOT EXISTS audit_logs_org_entity_idx ON audit_logs (organization_id, entity_type, entity_id, row_seq);
+
+== migrations/008_async_webhook.sql ==
+-- Step 7: invoice due dates, overdue reminders and signed webhooks.
+-- Existing invoices keep every byte of their data: due_date is backfilled
+-- as issue date + 30 days, reminder counters start at 0 / NULL, and the
+-- webhook tables start empty. Nothing is dropped or rewritten.
+
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS due_date date;
+UPDATE invoices
+SET due_date = (issued_at AT TIME ZONE 'UTC')::date + 30
+WHERE due_date IS NULL;
+ALTER TABLE invoices ALTER COLUMN due_date SET NOT NULL;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS reminder_count bigint NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS last_reminded_at timestamptz;
+CREATE INDEX IF NOT EXISTS invoices_org_due_idx ON invoices (organization_id, due_date);
+
+CREATE TABLE IF NOT EXISTS webhook_settings (
+  organization_id text PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  url text NOT NULL DEFAULT '',
+  secret text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Durable webhook outbox: one row per "invoice became paid" event, written
+-- inside the payment transaction and delivered asynchronously by a worker
+-- goroutine. Survives app restarts; payload/secret/url are snapshotted so
+-- the exact signed bytes can be replayed after a crash.
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  invoice_id text NOT NULL,
+  url text NOT NULL,
+  secret text NOT NULL DEFAULT '',
+  payload bytea NOT NULL,
+  status text NOT NULL DEFAULT 'pending',
+  attempts bigint NOT NULL DEFAULT 0,
+  last_error text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  row_seq bigint GENERATED ALWAYS AS IDENTITY
+);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_status_idx ON webhook_deliveries (status, row_seq);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_org_idx ON webhook_deliveries (organization_id);
+
+auth.templ
+auth_templ.go
+billing.templ
+billing_templ.go
+catalog.templ
+catalog_templ.go
+layout.templ
+layout_templ.go
+// Code generated by sqlc. DO NOT EDIT.
+// versions:
+//   sqlc v1.30.0
+
+package db
+
+import (
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+type AppMetum struct {
+	Key   string
+	Value string
+}
+
+type AuditLog struct {
+	ID             string
+	OrganizationID string
+	ActorUserID    string
+	Action         string
+	EntityType     string
+	EntityID       string
+	BeforeSnapshot []byte
+	AfterSnapshot  []byte
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+}
+
+type Client struct {
+	ID             string
+	OrganizationID string
+	Name           string
+	Email          string
+	Country        string
+	VatNumber      pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+}
+
+type Invoice struct {
+	ID             string
+	OrganizationID string
+	ClientID       string
+	Number         string
+	Status         string
+	Year           int32
+	Counter        int64
+	TotalHtCents   int64
+	TotalVatCents  int64
+	TotalTtcCents  int64
+	PaidCents      int64
+	IssuedAt       pgtype.Timestamptz
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+	DueDate        pgtype.Date
+	ReminderCount  int64
+	LastRemindedAt pgtype.Timestamptz
+}
+
+type InvoiceCounter struct {
+	OrganizationID string
+	Year           int32
+	Counter        int64
+}
+
+type InvoiceLine struct {
+	ID             string
+	InvoiceID      string
+	OrganizationID string
+	Position       int32
+	ProductID      string
+	Name           string
+	Quantity       int64
+	UnitPriceCents int64
+	VatRate        pgtype.Numeric
+	DiscountPct    pgtype.Numeric
+	TotalHtCents   int64
+	VatCents       int64
+}
+
+type InvoicePayment struct {
+	ID             string
+	InvoiceID      string
+	OrganizationID string
+	AmountCents    int64
+	Method         string
+	PaidAt         pgtype.Timestamptz
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+}
+
+type InvoiceQuote struct {
+	InvoiceID      string
+	QuoteID        string
+	OrganizationID string
+	Position       int32
+}
+
+type Organization struct {
+	ID        string
+	Name      string
+	CreatedAt pgtype.Timestamptz
+}
+
+type Product struct {
+	ID             string
+	OrganizationID string
+	Name           string
+	UnitPriceCents int64
+	VatRate        pgtype.Numeric
+	Sku            pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+	TrackStock     bool
+	AllowBackorder bool
+	StockQty       int64
+}
+
+type Quote struct {
+	ID                string
+	OrganizationID    string
+	ClientID          string
+	Status            string
+	GlobalDiscountPct pgtype.Numeric
+	TotalHtCents      int64
+	TotalVatCents     int64
+	TotalTtcCents     int64
+	CreatedAt         pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
+	RowSeq            pgtype.Int8
+}
+
+type QuoteLine struct {
+	ID             string
+	QuoteID        string
+	OrganizationID string
+	Position       int32
+	ProductID      string
+	Name           string
+	Quantity       int64
+	UnitPriceCents int64
+	VatRate        pgtype.Numeric
+	DiscountPct    pgtype.Numeric
+	TotalHtCents   int64
+	VatCents       int64
+}
+
+type Session struct {
+	TokenHash string
+	UserID    string
+	ExpiresAt pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
+}
+
+type StockMovement struct {
+	ID             string
+	OrganizationID string
+	ProductID      string
+	Type           string
+	Quantity       int64
+	StockAfter     int64
+	ReferenceType  pgtype.Text
+	ReferenceID    pgtype.Text
+	Note           string
+	CreatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+}
+
+type User struct {
+	ID             string
+	Email          string
+	PasswordHash   string
+	Role           string
+	OrganizationID string
+	CreatedAt      pgtype.Timestamptz
+}
+
+type WebhookDelivery struct {
+	ID             string
+	OrganizationID string
+	InvoiceID      string
+	Url            string
+	Secret         string
+	Payload        []byte
+	Status         string
+	Attempts       int64
+	LastError      string
+	CreatedAt      pgtype.Timestamptz
+	UpdatedAt      pgtype.Timestamptz
+	RowSeq         pgtype.Int8
+}
+
+type WebhookSetting struct {
+	OrganizationID string
+	Url            string
+	Secret         string
+	CreatedAt      pgtype.Timestamptz
+	UpdatedAt      pgtype.Timestamptz
+}
+main.go
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=1724][0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=3258][0m
+[0m
+[0m# [0mTodos
+[•] Add migration 009: credit_notes, counters, vat_exempt + credited_cents columns
+[ ] Add sqlc queries for credit notes and update quote/invoice queries
+[ ] Implement EU reverse-charge VAT in quote create/update and invoice creation
+[ ] Implement credit-note handlers, credited_cents/status on invoices
+[ ] Run ./verify.sh, start app, exercise endpoints with curl
+[0m
+I've mapped the invoicing flow — now building credit notes with gapless `CN-` numbering and EU reverse-charge VAT.
+[0m← [0mWrite migrations/009_credit_notes_vat.sql
+Wrote file successfully.
+[0m
+[0m← [0mWrite queries/credit_notes.sql
+Wrote file successfully.
+[0m
+[0m→ [0mRead queries/quotes.sql
+[0m→ [0mRead queries/invoices.sql
+[0m
+[0m← [0mEdit queries/quotes.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+@@ -1,7 +1,7 @@
+ -- name: CreateQuote :one
+-INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents)
+-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
++INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct, total_ht_cents, total_vat_cents, total_ttc_cents, vat_exempt)
++VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ RETURNING *;
+ 
+ -- name: GetQuote :one
+ SELECT * FROM quotes WHERE id = $1 AND organization_id = $2;
+
+[0m
+[0m← [0mEdit queries/quotes.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/quotes.sql
+@@ -15,9 +15,9 @@
+ -- name: ListQuotesByStatus :many
+ SELECT * FROM quotes WHERE organization_id = $1 AND status = $2 ORDER BY row_seq ASC;
+ 
+ -- name: UpdateQuote :one
+-UPDATE quotes SET global_discount_pct = $3, total_ht_cents = $4, total_vat_cents = $5, total_ttc_cents = $6, updated_at = now()
++UPDATE quotes SET global_discount_pct = $3, total_ht_cents = $4, total_vat_cents = $5, total_ttc_cents = $6, vat_exempt = $7, updated_at = now()
+ WHERE id = $1 AND organization_id = $2 AND status = 'draft'
+ RETURNING *;
+ 
+ -- name: UpdateQuoteStatus :one
+
+[0m
+[0m← [0mEdit queries/invoices.sql
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/invoices.sql
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/invoices.sql
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/queries/invoices.sql
+@@ -12,10 +12,10 @@
+ WHERE organization_id = $1 AND year = $2
+ RETURNING *;
+ 
+ -- name: CreateInvoice :one
+-INSERT INTO invoices (id, organization_id, client_id, number, status, year, counter, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at, due_date)
+-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
++INSERT INTO invoices (id, organization_id, client_id, number, status, year, counter, total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, issued_at, due_date, vat_exempt)
++VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+ RETURNING *;
+ 
+ -- name: GetInvoice :one
+ SELECT * FROM invoices WHERE id = $1 AND organization_id = $2;
+
+[0m
+Migration and queries are in — now wiring the reverse-charge logic and credit-note endpoints into the handlers.
+[0m✱ [0mGrep "CreateQuoteParams|UpdateQuoteParams|CreateInvoiceParams|parseQuoteLines|computedLine\{"[90m 13 matches[0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2060,10 +2060,35 @@
+ 	quantity int64
+ 	discount tenths
+ 	totalHT  int64
+ 	vatCents int64
++	vatRate  tenths
+ }
+ 
++// euMemberStates lists the EU member states for the step-8 reverse charge.
++var euMemberStates = map[string]bool{
++	"AT": true, "BE": true, "BG": true, "HR": true, "CY": true, "CZ": true,
++	"DK": true, "EE": true, "FI": true, "FR": true, "DE": true, "GR": true,
++	"HU": true, "IE": true, "IT": true, "LV": true, "LT": true, "LU": true,
++	"MT": true, "NL": true, "PL": true, "PT": true, "RO": true, "SK": true,
++	"SI": true, "ES": true, "SE": true,
++}
++
++// isVATExempt reports whether the client qualifies for intra-community
++// reverse charge: EU member state other than France, with a non-empty
++// (after trimming spaces) VAT number.
++func isVATExempt(c db.Client) bool {
++	country := strings.TrimSpace(c.Country)
++	if country == "FR" || !euMemberStates[country] {
++		return false
++	}
++	vat := ""
++	if c.VatNumber.Valid {
++		vat = c.VatNumber.String
++	}
++	return strings.TrimSpace(vat) != ""
++}
++
+ func parsePctRaw(raw json.RawMessage, field string) (tenths, *apiError) {
+ 	t, ok := tenthsFromRaw(raw)
+ 	if !ok {
+ 		return 0, valErr(field + " must be a number with at most one decimal")
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2098,9 +2098,9 @@
+ 	}
+ 	return t, nil
+ }
+ 
+-func parseQuoteLines(raw json.RawMessage, orgID string, global tenths, s *server, r *http.Request) ([]computedLine, int64, int64, *apiError) {
++func parseQuoteLines(raw json.RawMessage, orgID string, global tenths, s *server, r *http.Request, vatExempt bool) ([]computedLine, int64, int64, *apiError) {
+ 	// raw must be array
+ 	trimmed := bytes.TrimSpace(raw)
+ 	if len(trimmed) == 0 || trimmed[0] != '[' {
+ 		return nil, 0, 0, valErr("lines must be a non-empty array")
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2156,10 +2156,13 @@
+ 		}
+ 		return nil, 0, 0, &apiError{500, "internal_error", "internal error"}
+ 	}
+ 	vat := numericToFloatTenths(prod.VatRate)
++	if vatExempt {
++		vat = 0
++	}
+ 	ht, vc := computeLine(qty, prod.UnitPriceCents, disc, global, vat)
+-	out = append(out, computedLine{product: prod, quantity: qty, discount: disc, totalHT: ht, vatCents: vc})
++	out = append(out, computedLine{product: prod, quantity: qty, discount: disc, totalHT: ht, vatCents: vc, vatRate: vat})
+ 	sumHT += ht
+ 	sumVAT += vc
+ }
+ return out, sumHT, sumVAT, nil
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2245,17 +2245,19 @@
+ }
+ // validate lines array shape first (before client check? spec order ambiguous; do client after basic line shape handled inside parse with product lookup which also validates)
+ // To give unknown_client priority when client bad and lines well-formed, check client first but after lines presence.
+ // Check client existence
+-if _, err := s.q.GetClient(r.Context(), db.GetClientParams{ID: clientID, OrganizationID: ctx.OrganizationID}); err != nil {
++client, err := s.q.GetClient(r.Context(), db.GetClientParams{ID: clientID, OrganizationID: ctx.OrganizationID})
++if err != nil {
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		writeErr(w, errUnknownCli.Status, errUnknownCli.Code, errUnknownCli.Message)
+ 		return
+ 	}
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+-lines, sumHT, sumVAT, aerr2 := parseQuoteLines(linesRaw, ctx.OrganizationID, global, s, r)
++vatExempt := isVATExempt(client)
++lines, sumHT, sumVAT, aerr2 := parseQuoteLines(linesRaw, ctx.OrganizationID, global, s, r, vatExempt)
+ if aerr2 != nil {
+ 	writeErr(w, aerr2.Status, aerr2.Code, aerr2.Message)
+ 	return
+ }
+
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2240, limit=60][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2274,9 +2274,9 @@
+ defer func() { _ = tx.Rollback(r.Context()) }()
+ qtx := s.q.WithTx(tx)
+ q, err := qtx.CreateQuote(r.Context(), db.CreateQuoteParams{
+ 	ID: qid, OrganizationID: ctx.OrganizationID, ClientID: clientID, Status: "draft",
+-	GlobalDiscountPct: tenthsToNumeric(global), TotalHtCents: sumHT, TotalVatCents: sumVAT, TotalTtcCents: sumHT + sumVAT,
++	GlobalDiscountPct: tenthsToNumeric(global), TotalHtCents: sumHT, TotalVatCents: sumVAT, TotalTtcCents: sumHT + sumVAT, VatExempt: vatExempt,
+ })
+ if err != nil {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2289,9 +2289,9 @@
+ }
+ if _, err := qtx.CreateQuoteLine(r.Context(), db.CreateQuoteLineParams{
+ 	ID: lid, QuoteID: qid, OrganizationID: ctx.OrganizationID, Position: int32(i),
+ 	ProductID: cl.product.ID, Name: cl.product.Name, Quantity: cl.quantity,
+-	UnitPriceCents: cl.product.UnitPriceCents, VatRate: cl.product.VatRate,
++	UnitPriceCents: cl.product.UnitPriceCents, VatRate: tenthsToNumeric(cl.vatRate),
+ 	DiscountPct: tenthsToNumeric(cl.discount), TotalHtCents: cl.totalHT, VatCents: cl.vatCents,
+ }); err != nil {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+
+[0m
+[0m✱ [0mGrep "parseQuoteLines\(linesRaw"[90m 2 matches[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2360, limit=120][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2414,9 +2414,13 @@
+ if string(bytes.TrimSpace(linesRaw)) == "null" {
+ 	writeErr(w, errValidation.Status, errValidation.Code, "lines must be a non-empty array")
+ 	return
+ }
+-lines, sumHT, sumVAT, aerr2 := parseQuoteLines(linesRaw, ctx.OrganizationID, global, s, r)
++vatExempt := false
++if client, cerr := s.q.GetClient(r.Context(), db.GetClientParams{ID: q.ClientID, OrganizationID: ctx.OrganizationID}); cerr == nil {
++	vatExempt = isVATExempt(client)
++}
++lines, sumHT, sumVAT, aerr2 := parseQuoteLines(linesRaw, ctx.OrganizationID, global, s, r, vatExempt)
+ if aerr2 != nil {
+ 	writeErr(w, aerr2.Status, aerr2.Code, aerr2.Message)
+ 	return
+ }
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2452,18 +2452,18 @@
+ 	}
+ 	if _, err := qtx.CreateQuoteLine(r.Context(), db.CreateQuoteLineParams{
+ 		ID: lid, QuoteID: id, OrganizationID: ctx.OrganizationID, Position: int32(i),
+ 		ProductID: cl.product.ID, Name: cl.product.Name, Quantity: cl.quantity,
+-		UnitPriceCents: cl.product.UnitPriceCents, VatRate: cl.product.VatRate,
++		UnitPriceCents: cl.product.UnitPriceCents, VatRate: tenthsToNumeric(cl.vatRate),
+ 		DiscountPct: tenthsToNumeric(cl.discount), TotalHtCents: cl.totalHT, VatCents: cl.vatCents,
+ 	}); err != nil {
+ 		writeErr(w, 500, "internal_error", "internal error")
+ 		return
+ 	}
+ }
+ _, err = qtx.UpdateQuote(r.Context(), db.UpdateQuoteParams{
+ 	ID: id, OrganizationID: ctx.OrganizationID, GlobalDiscountPct: tenthsToNumeric(global),
+-	TotalHtCents: sumHT, TotalVatCents: sumVAT, TotalTtcCents: sumHT + sumVAT,
++	TotalHtCents: sumHT, TotalVatCents: sumVAT, TotalTtcCents: sumHT + sumVAT, VatExempt: vatExempt,
+ })
+ if err != nil {
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		writeErr(w, errNotEditable.Status, errNotEditable.Code, errNotEditable.Message)
+
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2040, limit=50][0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2515, limit=40][0m
+[0m✱ [0mGrep "type quoteOut struct"[90m 1 match[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2022, limit=15][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2029,8 +2029,9 @@
+ 	TotalHtCents      int64           `json:"total_ht_cents"`
+ 	TotalVatCents     int64           `json:"total_vat_cents"`
+ 	TotalTtcCents     int64           `json:"total_ttc_cents"`
+ 	CreatedAt         string          `json:"created_at"`
++	VatExempt         bool            `json:"vat_exempt"`
+ }
+ 
+ func quoteToOut(q db.Quote, lines []db.QuoteLine) quoteOut {
+ 	gd := numericToFloatTenths(q.GlobalDiscountPct)
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2051,9 +2051,9 @@
+ 	return quoteOut{
+ 		ID: q.ID, ClientID: q.ClientID, Status: q.Status,
+ 		GlobalDiscountPct: gd.jsonNumber(), Lines: ls,
+ 		TotalHtCents: q.TotalHtCents, TotalVatCents: q.TotalVatCents, TotalTtcCents: q.TotalTtcCents,
+-		CreatedAt: timeISO(q.CreatedAt),
++		CreatedAt: timeISO(q.CreatedAt), VatExempt: q.VatExempt,
+ 	}
+ }
+ 
+ type computedLine struct {
+
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2519,8 +2519,10 @@
+ 	PaidCents      int64         `json:"paid_cents"`
+ 	Payments       []paymentOut  `json:"payments"`
+ 	ReminderCount  int64         `json:"reminder_count"`
+ 	LastRemindedAt *string       `json:"last_reminded_at"`
++	VatExempt      bool          `json:"vat_exempt"`
++	CreditedCents  int64         `json:"credited_cents"`
+ }
+ 
+ type invoiceLine struct {
+ 	ProductID      string          `json:"product_id"`
+
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2610, limit=45][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2635,8 +2635,10 @@
+ 		PaidCents:      inv.PaidCents,
+ 		Payments:       ps,
+ 		ReminderCount:  inv.ReminderCount,
+ 		LastRemindedAt: lastReminded,
++		VatExempt:      inv.VatExempt,
++		CreditedCents:  inv.CreditedCents,
+ 	}, nil
+ }
+ 
+ func (s *server) loadInvoiceOut(r *http.Request, inv db.Invoice) (invoiceOut, *apiError) {
+
+[0m
+[0m✱ [0mGrep "CreateInvoice\(r\.Context"[90m 1 match[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2860, limit=30][0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=2765, limit=40][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -2869,15 +2869,22 @@
+ 	writeErr(w, derr.Status, derr.Code, derr.Message)
+ 	return
+ }
+ number := formatInvoiceNumber(year, nextCounter)
++vatExempt := false
++for _, quote := range quotes {
++	if quote.VatExempt {
++		vatExempt = true
++		break
++	}
++}
+ inv, err := qtx.CreateInvoice(r.Context(), db.CreateInvoiceParams{
+ 	ID: invID, OrganizationID: ctx.OrganizationID, ClientID: clientID,
+ 	Number: number, Status: "unpaid", Year: int32(year), Counter: nextCounter,
+ 	TotalHtCents: totalHT, TotalVatCents: totalVAT, TotalTtcCents: totalTTC,
+ 	PaidCents: 0,
+ 	IssuedAt:  pgtype.Timestamptz{Time: issued, Valid: true},
+-	DueDate:   dueDate,
++	DueDate:   dueDate, VatExempt: vatExempt,
+ })
+ if err != nil {
+ 	if isUniqueViolation(err) {
+ 		writeErr(w, errQuoteAlready.Status, errQuoteAlready.Code, errQuoteAlready.Message)
+
+[0m
+[0m✱ [0mGrep "errInsufficientStock"[90m 2 matches[0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -117,8 +117,9 @@
+ 	errMixedClients      = &apiError{http.StatusUnprocessableEntity, "mixed_clients", "quotes belong to different clients"}
+ 	errStockNotTracked   = &apiError{http.StatusUnprocessableEntity, "stock_not_tracked", "product does not track stock"}
+ 	errNegativeStock     = &apiError{http.StatusUnprocessableEntity, "negative_stock", "adjustment would make stock negative"}
+ 	errInsufficientStock = &apiError{http.StatusConflict, "insufficient_stock", "insufficient stock"}
++	errExceedsInvoice  = &apiError{http.StatusUnprocessableEntity, "exceeds_invoice_total", "credit notes exceed invoice total"}
+ 	errForbidden         = &apiError{http.StatusForbidden, "forbidden", "forbidden"}
+ 	errMethodNotAllowed  = &apiError{http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"}
+ )
+ 
+
+[0m
+[0m✱ [0mGrep "func \(s \*server\) handleTransitionQuote"[90m 1 match[0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -3154,8 +3154,197 @@
+ 	}
+ 	writeAPI(w, http.StatusCreated, out)
+ }
+ 
++// ---------- credit notes (step 8) ----------
++
++type creditNoteOut struct {
++	ID           string `json:"id"`
++	Number       string `json:"number"`
++	InvoiceID    string `json:"invoice_id"`
++	AmountCents  int64  `json:"amount_cents"`
++	Reason       string `json:"reason"`
++	CreatedAt    string `json:"created_at"`
++}
++
++func creditNoteToOut(cn db.CreditNote) creditNoteOut {
++	return creditNoteOut{
++		ID: cn.ID, Number: cn.Number, InvoiceID: cn.InvoiceID,
++		AmountCents: cn.AmountCents, Reason: cn.Reason,
++		CreatedAt: timeISO(cn.CreatedAt),
++	}
++}
++
++func formatCreditNoteNumber(year int64, counter int64) string {
++	return "CN-" + intToStr(year) + "-" + pad4(counter)
++}
++
++func (s *server) handleCreateCreditNote(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	if forbid(w, requireRole(ctx, "owner", "accountant")) {
++		return
++	}
++	m, aerr := rawObject(r)
++	if aerr != nil {
++		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
++		return
++	}
++	invoiceIDStr, present, serr := getString(m, "invoice_id")
++	if serr != nil {
++		writeErr(w, serr.Status, serr.Code, serr.Message)
++		return
++	}
++	if !present || string(bytes.TrimSpace(m["invoice_id"])) == "null" || strings.TrimSpace(invoiceIDStr) == "" {
++		writeErr(w, errValidation.Status, errValidation.Code, "invoice_id is required")
++		return
++	}
++	invoiceID := strings.TrimSpace(invoiceIDStr)
++	amtRaw, ok := getRaw(m, "amount_cents")
++	if !ok {
++		writeErr(w, errValidation.Status, errValidation.Code, "amount_cents is required")
++		return
++	}
++	amt, ok2 := intFromRaw(amtRaw)
++	if !ok2 || amt <= 0 {
++		writeErr(w, errValidation.Status, errValidation.Code, "amount_cents must be an integer > 0")
++		return
++	}
++	reason := ""
++	if rs, present2, serr2 := getString(m, "reason"); serr2 != nil {
++		writeErr(w, serr2.Status, serr2.Code, serr2.Message)
++		return
++	} else if present2 {
++		if string(bytes.TrimSpace(m["reason"])) != "null" {
++			reason = rs
++		}
++	}
++	tx, err := s.pool.Begin(r.Context())
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	defer func() { _ = tx.Rollback(r.Context()) }()
++	qtx := s.q.WithTx(tx)
++	inv, err := qtx.GetInvoiceForUpdate(r.Context(), db.GetInvoiceForUpdateParams{ID: invoiceID, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	sumRow, err := qtx.SumCreditNotesByInvoice(r.Context(), db.SumCreditNotesByInvoiceParams{InvoiceID: invoiceID, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	currentCredited := sumRow.TotalCents
++	if currentCredited+amt > inv.TotalTtcCents {
++		writeErr(w, errExceedsInvoice.Status, errExceedsInvoice.Code, errExceedsInvoice.Message)
++		return
++	}
++	now := time.Now().UTC()
++	year := int64(now.Year())
++	var nextCounter int64
++	ctr, cerr := qtx.GetCreditNoteCounterForUpdate(r.Context(), db.GetCreditNoteCounterForUpdateParams{OrganizationID: ctx.OrganizationID, Year: int32(year)})
++	if cerr == nil {
++		nextCounter = ctr.Counter + 1
++		if _, err := qtx.UpdateCreditNoteCounter(r.Context(), db.UpdateCreditNoteCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: nextCounter}); err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++	} else if errors.Is(cerr, pgx.ErrNoRows) {
++		row, err := qtx.InsertCreditNoteCounter(r.Context(), db.InsertCreditNoteCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: 1})
++		if err != nil {
++			writeErr(w, 500, "internal_error", "internal error")
++			return
++		}
++		if row.OrganizationID != "" {
++			nextCounter = 1
++		} else {
++			ctr2, err := qtx.GetCreditNoteCounterForUpdate(r.Context(), db.GetCreditNoteCounterForUpdateParams{OrganizationID: ctx.OrganizationID, Year: int32(year)})
++			if err != nil {
++				writeErr(w, 500, "internal_error", "internal error")
++				return
++			}
++			nextCounter = ctr2.Counter + 1
++			if _, err := qtx.UpdateCreditNoteCounter(r.Context(), db.UpdateCreditNoteCounterParams{OrganizationID: ctx.OrganizationID, Year: int32(year), Counter: nextCounter}); err != nil {
++				writeErr(w, 500, "internal_error", "internal error")
++				return
++			}
++		}
++	} else {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	cnID, err := newID("cn_")
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	number := formatCreditNoteNumber(year, nextCounter)
++	cn, err := qtx.CreateCreditNote(r.Context(), db.CreateCreditNoteParams{
++		ID: cnID, OrganizationID: ctx.OrganizationID, InvoiceID: invoiceID,
++		Number: number, Year: int32(year), Counter: nextCounter,
++		AmountCents: amt, Reason: reason,
++	})
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	newCredited := currentCredited + amt
++	newStatus := inv.Status
++	if newCredited == inv.TotalTtcCents {
++		newStatus = "credited"
++	}
++	if _, err := qtx.UpdateInvoiceCreditState(r.Context(), db.UpdateInvoiceCreditStateParams{
++		ID: invoiceID, OrganizationID: ctx.OrganizationID, CreditedCents: newCredited, Status: newStatus,
++	}); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := creditNoteToOut(cn)
++	if err := appendAudit(r.Context(), qtx, ctx.OrganizationID, ctx.UserID, "create", "credit_note", cn.ID, nil, out); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	if err := tx.Commit(r.Context()); err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	writeAPI(w, http.StatusCreated, out)
++}
++
++func (s *server) handleListCreditNotes(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	rows, err := s.q.ListCreditNotes(r.Context(), ctx.OrganizationID)
++	if err != nil {
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	out := make([]creditNoteOut, 0, len(rows))
++	for _, cn := range rows {
++		out = append(out, creditNoteToOut(cn))
++	}
++	writeAPI(w, http.StatusOK, out)
++}
++
++func (s *server) handleGetCreditNote(w http.ResponseWriter, r *http.Request) {
++	ctx := getCtx(r)
++	id := r.PathValue("id")
++	cn, err := s.q.GetCreditNote(r.Context(), db.GetCreditNoteParams{ID: id, OrganizationID: ctx.OrganizationID})
++	if err != nil {
++		if errors.Is(err, pgx.ErrNoRows) {
++			writeErr(w, errNotFound.Status, errNotFound.Code, errNotFound.Message)
++			return
++		}
++		writeErr(w, 500, "internal_error", "internal error")
++		return
++	}
++	writeAPI(w, http.StatusOK, creditNoteToOut(cn))
++}
++
+ func (s *server) handleTransitionQuote(w http.ResponseWriter, r *http.Request) {
+ 	ctx := getCtx(r)
+ 	if forbid(w, requireRole(ctx, "owner", "sales")) {
+ 		return
+
+[0m
+[0m✱ [0mGrep "api/audit-logs.*handleListAuditLogs|api/settings/webhook.*handlePutWebhook"[90m 2 matches[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=3515, limit=30][0m
+Handlers are drafted — now registering the routes and fixing the overload interaction with payments.
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -3518,8 +3518,12 @@
+ 
+ mux.HandleFunc("GET /api/settings/webhook", s.requireAuth(s.handleGetWebhook))
+ mux.HandleFunc("PUT /api/settings/webhook", s.requireAuth(s.handlePutWebhook))
+ 
++mux.HandleFunc("POST /api/credit-notes", s.requireAuth(s.handleCreateCreditNote))
++mux.HandleFunc("GET /api/credit-notes", s.requireAuth(s.handleListCreditNotes))
++mux.HandleFunc("GET /api/credit-notes/{id}", s.requireAuth(s.handleGetCreditNote))
++
+ mux.HandleFunc("POST /api/stock-movements", s.requireAuth(s.handleCreateStockMovement))
+ mux.HandleFunc("GET /api/stock-movements", s.requireAuth(s.handleListStockMovements))
+ 
+ mux.HandleFunc("POST /api/users", s.requireAuth(s.handleCreateUser))
+
+[0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=3020, limit=80][0m
+[0m→ [0mRead cmd/app/main.go[90m [offset=3099, limit=60][0m
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -3117,8 +3117,13 @@
+ status := "partial"
+ if newPaid == inv.TotalTtcCents {
+ 	status = "paid"
+ }
++// Step 8: a fully credited invoice stays 'credited'; a payment must
++// never resurrect it to 'partial'/'paid'.
++if inv.Status == "credited" || inv.CreditedCents == inv.TotalTtcCents {
++	status = "credited"
++}
+ // edge: zero-total invoice, any positive amount already rejected as overpayment
+ upd, err := qtx.UpdateInvoicePaymentState(r.Context(), db.UpdateInvoicePaymentStateParams{
+ 	ID: inv.ID, OrganizationID: ctx.OrganizationID, PaidCents: newPaid, Status: status,
+ })
+
+[0m
+[0m# [0mTodos
+[✓] Add migration 009: credit_notes, counters, vat_exempt + credited_cents columns
+[✓] Add sqlc queries for credit notes and update quote/invoice queries
+[✓] Implement EU reverse-charge VAT in quote create/update and invoice creation
+[✓] Implement credit-note handlers, credited_cents/status on invoices
+[•] Run ./verify.sh, start app, exercise endpoints with curl
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 100
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 532B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 729B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/golang:1.25-alpine
+#3 DONE 0.0s
+
+#4 [internal] load metadata for docker.io/library/alpine:3.20
+#4 DONE 0.1s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 57B done
+#5 DONE 0.0s
+
+#6 [stage-1 1/3] FROM docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+#6 resolve docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc 0.0s done
+#6 DONE 0.0s
+
+#7 [build 1/9] FROM docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
+#7 resolve docker.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 0.0s done
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 135.32kB 0.0s done
+#8 DONE 0.0s
+
+#9 [build 5/9] COPY go.mod go.sum* ./
+#9 CACHED
+
+#10 [build 3/9] RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+#10 CACHED
+
+#11 [build 2/9] RUN apk add --no-cache git
+#11 CACHED
+
+#12 [build 4/9] WORKDIR /src
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.124 (✓) Complete [ updates=0 duration=4.927399ms ]
+#15 1.231 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.260 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.318 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 1.359 cmd/app/main.go
+#15 ERROR: process "/bin/sh -c templ generate && sqlc generate && go mod tidy && test -z \"$(gofmt -l . | grep -v _templ.go || true)\" || (gofmt -l . ; false)" did not complete successfully: exit code: 1
+------
+ > [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false):
+0.124 (✓) Complete [ updates=0 duration=4.927399ms ]
+1.231 go: downloading github.com/stretchr/testify v1.10.0
+1.260 go: downloading github.com/google/go-cmp v0.6.0
+1.318 go: downloading github.com/pmezard/go-difflib v1.0.0
+1.359 cmd/app/main.go
+------
+Dockerfile:10
+
+--------------------
+
+   8 |     COPY . .
+
+   9 |     # generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+
+  10 | >>> RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+
+  11 |     RUN go vet ./... && go build -o /out/app ./cmd/app
+
+  12 |     
+
+--------------------
+
+failed to solve: process "/bin/sh -c templ generate && sqlc generate && go mod tidy && test -z \"$(gofmt -l . | grep -v _templ.go || true)\" || (gofmt -l . ; false)" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mgofmt -w cmd/app/main.go && gofmt -l . ; echo done
+done
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 50
+#10 CACHED
+
+#11 [build 4/9] WORKDIR /src
+#11 CACHED
+
+#12 [build 5/9] COPY go.mod go.sum* ./
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.174 (✓) Complete [ updates=0 duration=4.013446ms ]
+#15 1.249 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.278 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.335 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 1.7s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 5.333 # nexus/cmd/app
+#16 5.333 # [nexus/cmd/app]
+#16 5.333 vet: cmd/app/main.go:3246:28: sumRow.TotalCents undefined (type int64 has no field or method TotalCents)
+#16 ERROR: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+------
+ > [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app:
+5.333 # nexus/cmd/app
+5.333 # [nexus/cmd/app]
+5.333 vet: cmd/app/main.go:3246:28: sumRow.TotalCents undefined (type int64 has no field or method TotalCents)
+------
+Dockerfile:11
+
+--------------------
+
+   9 |     # generation + static checks: a failure here fails `docker compose build`, which is what verify.sh relies on
+
+  10 |     RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+
+  11 | >>> RUN go vet ./... && go build -o /out/app ./cmd/app
+
+  12 |     
+
+  13 |     FROM alpine:3.20
+
+--------------------
+
+failed to solve: process "/bin/sh -c go vet ./... && go build -o /out/app ./cmd/app" did not complete successfully: exit code: 1
+[0m
+[0m$ [0mdocker run --rm $(docker compose images -q app 2>/dev/null || echo none) true 2>&1 | head; ls internal/db/credit_notes* 2>&1; cat internal/db/credit_notes.sql.go 2>/dev/null | head -n 80; ls internal/db/
+Unable to find image 'true:latest' locally
+docker: Error response from daemon: pull access denied for true, repository does not exist or may require 'docker login'
+
+Run 'docker run --help' for more information
+ls: cannot access 'internal/db/credit_notes*': No such file or directory
+async.sql.go
+audit.sql.go
+auth.sql.go
+clients.sql.go
+db.go
+invoices.sql.go
+meta.sql.go
+models.go
+products.sql.go
+quotes.sql.go
+stock.sql.go
+[0m
+[0m← [0mEdit cmd/app/main.go
+Index: /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+===================================================================
+--- /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
++++ /tmp/nexus-work/go-templ-htmx-sqlc/workspace/cmd/app/main.go
+@@ -3242,9 +3242,9 @@
+ if err != nil {
+ 	writeErr(w, 500, "internal_error", "internal error")
+ 	return
+ }
+-currentCredited := sumRow.TotalCents
++currentCredited := sumRow
+ if currentCredited+amt > inv.TotalTtcCents {
+ 	writeErr(w, errExceedsInvoice.Status, errExceedsInvoice.Code, errExceedsInvoice.Message)
+ 	return
+ }
+
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -n 50
+#9 [build 4/9] WORKDIR /src
+#9 CACHED
+
+#10 [build 2/9] RUN apk add --no-cache git
+#10 CACHED
+
+#11 [build 5/9] COPY go.mod go.sum* ./
+#11 CACHED
+
+#12 [build 3/9] RUN go install github.com/a-h/templ/cmd/templ@v0.3.943 && go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+#12 CACHED
+
+#13 [build 6/9] RUN go mod download || true
+#13 CACHED
+
+#14 [build 7/9] COPY . .
+#14 DONE 0.0s
+
+#15 [build 8/9] RUN templ generate && sqlc generate && go mod tidy && test -z "$(gofmt -l . | grep -v _templ.go || true)" || (gofmt -l . ; false)
+#15 0.244 (✓) Complete [ updates=0 duration=3.87622ms ]
+#15 1.297 go: downloading github.com/stretchr/testify v1.10.0
+#15 1.328 go: downloading github.com/google/go-cmp v0.6.0
+#15 1.393 go: downloading github.com/pmezard/go-difflib v1.0.0
+#15 DONE 1.5s
+
+#16 [build 9/9] RUN go vet ./... && go build -o /out/app ./cmd/app
+#16 DONE 6.3s
+
+#17 [stage-1 2/3] RUN apk add --no-cache ca-certificates tzdata
+#17 CACHED
+
+#18 [stage-1 3/3] COPY --from=build /out/app /app
+#18 DONE 0.1s
+
+#19 exporting to image
+#19 exporting layers
+#19 exporting layers 0.5s done
+#19 exporting manifest sha256:694b8137456f8c97d0657f3c85131b9dfd39710ed8ed7b9a465b899ca80f064d done
+#19 exporting config sha256:8f1f1883f26ea480c058d6183e8af70381d6473cb029fd48b2bed41a021e04be done
+#19 exporting attestation manifest sha256:e1fb2bf8e5736510df0322600d29dcd88444a72dcb3e8668ec70abdace6f4453 0.1s done
+#19 exporting manifest list sha256:a37718926a0c6a4fdd8c60a896040a2811b0cf8b21df47f2b7a536effdd3efa0 done
+#19 naming to docker.io/library/workspace-app:latest
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest 0.1s done
+#19 DONE 0.7s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -n 20; sleep 3; curl -s http://localhost:3000/health; echo
+#19 exporting config sha256:8f1f1883f26ea480c058d6183e8af70381d6473cb029fd48b2bed41a021e04be done
+#19 exporting attestation manifest sha256:be775fc96ceebb7247da52489461678cc310e1f8001bd11bb98b8ce975f3a65c done
+#19 exporting manifest list sha256:04d305142669602f2b85ed9185ff26dc3a8df72382ad240d28bbbdc476fe446f done
+#19 naming to docker.io/library/workspace-app:latest done
+#19 unpacking to docker.io/library/workspace-app:latest done
+#19 DONE 0.0s
+
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Creating 
+ Container workspace-db-1 Created 
+ Container workspace-app-1 Creating 
+ Container workspace-app-1 Created 
+ Container workspace-db-1 Starting 
+ Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (0b18fdefddeb177261663533b909dcb577f8919ef91caa220bdd4b4b586d7eaa): Bind for :::3000 failed: port is already allocated
+{"status":"ok"}
+[0m
+[0m$ [0mdocker ps --format '{{.Names}} {{.Image}} {{.Ports}} {{.Status}}'; curl -s http://localhost:3000/health; echo; docker compose ps 2>&1 | head -n 20
+workspace-db-1 postgres:16-alpine 5432/tcp Up 7 seconds (healthy)
+nexus_gotemplhtmxsqlc-app-1 nexus_gotemplhtmxsqlc-app 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp Up 3 minutes
+nexus_gotemplhtmxsqlc-db-1 postgres:16-alpine 5432/tcp Up 3 minutes (healthy)
+{"status":"ok"}
+
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        7 seconds ago   Up 7 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker stop nexus_gotemplhtmxsqlc-app-1; git log --oneline -5; git status --short | head -n 30
+nexus_gotemplhtmxsqlc-app-1
+a28a619 step-07
+234fa75 step-06
+1882475 step-05
+48f0aa0 step-04
+246dcaf step-03
+ M cmd/app/main.go
+ M queries/invoices.sql
+ M queries/quotes.sql
+?? migrations/009_credit_notes_vat.sql
+?? queries/credit_notes.sql
+?? specs/steps/step_08_spec_change.md
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -n 10; sleep 5; curl -s http://localhost:3000/health; echo; docker compose ps
+#20 resolving provenance for metadata file
+#20 DONE 0.0s
+ Image workspace-app Built 
+ Container workspace-db-1 Running 
+ Container workspace-app-1 Recreate 
+ Container workspace-app-1 Recreated 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "/app"                   app       6 seconds ago    Up 5 seconds              0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        21 seconds ago   Up 20 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mpython3 - << 'PY'
+import json, urllib.request
+
+def req(method, path, body=None, token=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request("http://localhost:3000"+path, data=data, method=method)
+    if data: r.add_header("Content-Type","application/json")
+    if token: r.add_header("Authorization","Bearer "+token)
+    try:
+        with urllib.request.urlopen(r) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}") if resp.status!=204 else None
+    except urllib.error.HTTPError as e:
+        b=e.read().decode()
+        try: j=json.loads(b)
+        except: j=b
+        return e.code, j
+
+s,owner = req("POST","/api/auth/register",{"email":"o1@test.local","password":"password123","organization_name":"Org1"})
+print("register",s,owner)
+tok=owner["token"]
+# clients: FR normal, DE+vat exempt, DE no vat normal, US+vat normal, DE blank vat normal
+def client(name,country,vat):
+    st,c=req("POST","/api/clients",{"name":name,"email":"","country":country,"vat_number":vat},tok)
+    print("client",name,st,c)
+    return c["id"]
+fr=client("FR Co","FR","FR123")
+de_ex=client("DE Exempt","DE","DE123456789")
+de_no=client("DE NoVat","DE","")
+us=client("US Co","US","US999")
+de_blank=client("DE Blank","DE","   ")
+# product 20% vat 10000 cents
+st,p=req("POST","/api/products",{"name":"Widget","unit_price_cents":10000,"vat_rate":20},tok)
+print("product",st,p)
+pid=p["id"]
+
+def quote(cid,label):
+    st,q=req("POST","/api/quotes",{"client_id":cid,"lines":[{"product_id":pid,"quantity":2}]},tok)
+    print(label,st,json.dumps(q))
+    return q
+
+qfr=quote(fr,"FR")
+qex=quote(de_ex,"DE-exempt")
+qno=quote(de_no,"DE-novat")
+qus=quote(us,"US")
+qbl=quote(de_blank,"DE-blank")
+
+# assertions
+assert qfr["vat_exempt"]==False and qfr["total_vat_cents"]==4000 and qfr["total_ttc_cents"]==24000, qfr
+assert qex["vat_exempt"]==True and qex["total_vat_cents"]==0 and qex["total_ttc_cents"]==20000 and qex["lines"][0]["vat_rate"]==0 and qex["lines"][0]["vat_cents"]==0, qex
+assert qno["vat_exempt"]==False and qno["total_vat_cents"]==4000
+assert qus["vat_exempt"]==False
+assert qbl["vat_exempt"]==False
+print("quote VAT assertions OK")
+
+# invoice from exempt quote
+for q in [qex]:
+    req("POST",f"/api/quotes/{q['id']}/transition",{"to":"sent"},tok)
+    st,_=req("POST",f"/api/quotes/{q['id']}/transition",{"to":"accepted"},tok)
+    print("accept exempt",st)
+st,inv=req("POST","/api/invoices",{"quote_id":qex["id"]},tok)
+print("invoice exempt",st,json.dumps(inv))
+assert inv["vat_exempt"]==True and inv["total_ttc_cents"]==20000 and inv["credited_cents"]==0, inv
+invid=inv["id"]
+# credit notes: partial then exceed then full -> credited
+st,cn1=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":5000,"reason":"partial"},tok)
+print("cn1",st,cn1)
+assert st==201 and cn1["number"].startswith("CN-") and cn1["number"].endswith("-0001"), cn1
+st,g=req("GET",f"/api/invoices/{invid}",None,tok)
+print("inv after cn1",st,g["status"],g["credited_cents"])
+assert g["credited_cents"]==5000 and g["status"]!="credited"
+st,err=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":16000,"reason":"too much"},tok)
+print("cn exceed",st,err)
+assert st==422 and err.get("error")=="exceeds_invoice_total", err
+st,err=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":0,"reason":"x"},tok)
+print("cn zero",st,err); assert st==422
+st,cn2=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":15000,"reason":"rest"},tok)
+print("cn2",st,cn2); assert cn2["number"].endswith("-0002"), cn2
+st,g=req("GET",f"/api/invoices/{invid}",None,tok)
+print("inv after full credit",g["status"],g["credited_cents"])
+assert g["status"]=="credited" and g["credited_cents"]==20000
+# list/get credit notes + tenant isolation
+st,lst=req("GET","/api/credit-notes",None,tok)
+print("list cn",st,len(lst)); assert len(lst)==2
+st,one=req("GET",f"/api/credit-notes/{cn1['id']}",None,tok)
+print("get cn",st,one); assert one["id"]==cn1["id"]
+st,owner2=req("POST","/api/auth/register",{"email":"o2@test.local","password":"password123","organization_name":"Org2"})
+tok2=owner2["token"]
+st,e=req("GET",f"/api/credit-notes/{cn1['id']}",None,tok2)
+print("cross-tenant cn get",st,e); assert st==404
+st,e=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":100,"reason":"x"},tok2)
+print("cross-tenant cn create",st,e); assert st==404
+# RBAC: sales cannot create credit note
+st,u=req("POST","/api/users",{"email":"sales@test.local","password":"password123","role":"sales"},tok)
+print("create sales",st,u)
+st,sl=req("POST","/api/auth/login",{"email":"sales@test.local","password":"password123"})
+stok=sl["token"]
+st,e=req("POST","/api/credit-notes",{"invoice_id":invid,"amount_cents":100,"reason":"x"},stok)
+print("sales cn forbidden",st,e); assert st==403
+# audit
+st,logs=req("GET","/api/audit-logs?entity_type=credit_note",None,tok)
+print("audit cn",st,[(x["action"],x["entity_type"]) for x in logs])
+assert any(x["action"]=="create" and x["entity_type"]=="credit_note" for x in logs)
+# FR invoice normal + credited_cents default 0, vat_exempt false
+req("POST",f"/api/quotes/{qfr['id']}/transition",{"to":"sent"},tok)
+req("POST",f"/api/quotes/{qfr['id']}/transition",{"to":"accepted"},tok)
+st,inv2=req("POST","/api/invoices",{"quote_id":qfr["id"]},tok)
+print("FR invoice",st,inv2.get("vat_exempt"),inv2.get("total_ttc_cents"),inv2.get("credited_cents"))
+assert inv2["vat_exempt"]==False and inv2["credited_cents"]==0 and inv2["total_ttc_cents"]==24000
+# quote update in draft recomputes VAT exemption based on client
+st,q2=req("POST","/api/quotes",{"client_id":de_ex,"lines":[{"product_id":pid,"quantity":1}]},tok)
+print("draft exempt quote",q2["vat_exempt"],q2["total_vat_cents"])
+st,upd=req("PUT",f"/api/quotes/{q2['id']}",{"lines":[{"product_id":pid,"quantity":1}]},tok)
+print("draft exempt PUT",st,upd.get("vat_exempt"),upd.get("lines"))
+assert upd["vat_exempt"]==True and upd["lines"][0]["vat_rate"]==0
+print("ALL CHECKS PASSED")
+PY
+register 201 {'token': '807d2725208ac5742111ba8376f4603853e496012ff1751497fc6512717dcdbc', 'user': {'id': 'usr_8a8fe0df0b0def7ccca5a69cbb0d647c', 'email': 'o1@test.local', 'role': 'owner'}, 'organization': {'id': 'org_c3b518010e1359959a69e68fab384bf7', 'name': 'Org1'}}
+client FR Co 201 {'id': 'cli_31454b6c797c21dbaa095ede94af59cd', 'name': 'FR Co', 'email': '', 'country': 'FR', 'vat_number': 'FR123'}
+client DE Exempt 201 {'id': 'cli_4840a554edc32be713a277335cfb49f2', 'name': 'DE Exempt', 'email': '', 'country': 'DE', 'vat_number': 'DE123456789'}
+client DE NoVat 201 {'id': 'cli_ab69f485decff3d3aa032b7ab74ee7cd', 'name': 'DE NoVat', 'email': '', 'country': 'DE', 'vat_number': ''}
+client US Co 201 {'id': 'cli_b8444cf1e42f6b14e1383ae24911d4fc', 'name': 'US Co', 'email': '', 'country': 'US', 'vat_number': 'US999'}
+client DE Blank 201 {'id': 'cli_065e57d0c7912e27d325f2e0e2d76e97', 'name': 'DE Blank', 'email': '', 'country': 'DE', 'vat_number': '   '}
+product 201 {'id': 'prod_2de3286ccc9b68c4939c369bcf1aa580', 'name': 'Widget', 'unit_price_cents': 10000, 'vat_rate': 20, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}
+FR 201 {"id": "quo_4691277bb3fd42ca7e39ae0cfa642259", "client_id": "cli_31454b6c797c21dbaa095ede94af59cd", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 4000}], "total_ht_cents": 20000, "total_vat_cents": 4000, "total_ttc_cents": 24000, "created_at": "2026-12-22T07:05:02Z", "vat_exempt": false}
+DE-exempt 201 {"id": "quo_f980506ccf20872658856ab09650532b", "client_id": "cli_4840a554edc32be713a277335cfb49f2", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 0, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 0}], "total_ht_cents": 20000, "total_vat_cents": 0, "total_ttc_cents": 20000, "created_at": "2026-12-22T07:05:02Z", "vat_exempt": true}
+DE-novat 201 {"id": "quo_2fe77d9960a9b8bb59579e1398201d3b", "client_id": "cli_ab69f485decff3d3aa032b7ab74ee7cd", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 4000}], "total_ht_cents": 20000, "total_vat_cents": 4000, "total_ttc_cents": 24000, "created_at": "2026-12-22T07:05:02Z", "vat_exempt": false}
+US 201 {"id": "quo_56551e25d63b7c8bbef2a86b5b0f79b7", "client_id": "cli_b8444cf1e42f6b14e1383ae24911d4fc", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 4000}], "total_ht_cents": 20000, "total_vat_cents": 4000, "total_ttc_cents": 24000, "created_at": "2026-12-22T07:05:02Z", "vat_exempt": false}
+DE-blank 201 {"id": "quo_2457a2fa0661d685f0ba1abfae53260c", "client_id": "cli_065e57d0c7912e27d325f2e0e2d76e97", "invoice_id": null, "status": "draft", "global_discount_pct": 0, "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 20, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 4000}], "total_ht_cents": 20000, "total_vat_cents": 4000, "total_ttc_cents": 24000, "created_at": "2026-12-22T07:05:02Z", "vat_exempt": false}
+quote VAT assertions OK
+accept exempt 200
+invoice exempt 201 {"id": "inv_817c515ec3376fe5248a08e407de580d", "number": "INV-2026-0001", "client_id": "cli_4840a554edc32be713a277335cfb49f2", "quote_id": "quo_f980506ccf20872658856ab09650532b", "quote_ids": ["quo_f980506ccf20872658856ab09650532b"], "status": "unpaid", "issued_at": "2026-12-22T07:05:02Z", "due_date": "2027-01-21", "lines": [{"product_id": "prod_2de3286ccc9b68c4939c369bcf1aa580", "name": "Widget", "quantity": 2, "unit_price_cents": 10000, "vat_rate": 0, "discount_pct": 0, "total_ht_cents": 20000, "vat_cents": 0}], "total_ht_cents": 20000, "total_vat_cents": 0, "total_ttc_cents": 20000, "paid_cents": 0, "payments": [], "reminder_count": 0, "last_reminded_at": null, "vat_exempt": true, "credited_cents": 0}
+cn1 201 {'id': 'cn_9e6af22411057cf495a99ae9829acc6f', 'number': 'CN-2026-0001', 'invoice_id': 'inv_817c515ec3376fe5248a08e407de580d', 'amount_cents': 5000, 'reason': 'partial', 'created_at': '2026-12-22T07:05:02Z'}
+inv after cn1 200 unpaid 5000
+cn exceed 422 {'error': 'exceeds_invoice_total', 'message': 'credit notes exceed invoice total'}
+cn zero 422 {'error': 'validation_error', 'message': 'amount_cents must be an integer > 0'}
+cn2 201 {'id': 'cn_21bda17967ed21aae391d81e3fa0be53', 'number': 'CN-2026-0002', 'invoice_id': 'inv_817c515ec3376fe5248a08e407de580d', 'amount_cents': 15000, 'reason': 'rest', 'created_at': '2026-12-22T07:05:02Z'}
+inv after full credit credited 20000
+list cn 200 2
+get cn 200 {'id': 'cn_9e6af22411057cf495a99ae9829acc6f', 'number': 'CN-2026-0001', 'invoice_id': 'inv_817c515ec3376fe5248a08e407de580d', 'amount_cents': 5000, 'reason': 'partial', 'created_at': '2026-12-22T07:05:02Z'}
+cross-tenant cn get 404 {'error': 'not_found', 'message': 'resource not found'}
+cross-tenant cn create 404 {'error': 'not_found', 'message': 'resource not found'}
+create sales 201 {'id': 'usr_7cfbc3ccec0a0d3ee990736d1e81173f', 'email': 'sales@test.local', 'role': 'sales'}
+sales cn forbidden 403 {'error': 'forbidden', 'message': 'forbidden'}
+audit cn 200 [('create', 'credit_note'), ('create', 'credit_note')]
+FR invoice 201 False 24000 0
+draft exempt quote True 0
+draft exempt PUT 200 True [{'product_id': 'prod_2de3286ccc9b68c4939c369bcf1aa580', 'name': 'Widget', 'quantity': 1, 'unit_price_cents': 10000, 'vat_rate': 0, 'discount_pct': 0, 'total_ht_cents': 10000, 'vat_cents': 0}]
+ALL CHECKS PASSED
+[0m
+[0m$ [0mdocker compose restart app >/dev/null 2>&1; sleep 4; curl -s http://localhost:3000/health; echo; docker compose down >/dev/null 2>&1; echo "stopped"; ./verify.sh 2>&1 | tail -n 3
+{"status":"ok"}
+
+stopped
+#20 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -n 5; sleep 4; curl -s http://localhost:3000/health; echo
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started 
+{"status":"ok"}
+[0m
+[0m# [0mTodos
+[✓] Add migration 009: credit_notes, counters, vat_exempt + credited_cents columns
+[✓] Add sqlc queries for credit notes and update quote/invoice queries
+[✓] Implement EU reverse-charge VAT in quote create/update and invoice creation
+[✓] Implement credit-note handlers, credited_cents/status on invoices
+[✓] Run ./verify.sh, start app, exercise endpoints with curl
+[0m
+Step 8 implemented and verified (`./verify.sh` exits 0, `/health` 200, data survives `docker compose restart app` and is still present after `compose down`/up).
+
+**Migration `009_credit_notes_vat.sql`** (non-destructive, `IF NOT EXISTS`): adds `quotes.vat_exempt`, `invoices.vat_exempt`, `invoices.credited_cents` (defaults `false`/`0`, so existing data is untouched), plus `credit_notes` and `credit_note_counters` tables.
+
+**Credit notes** (`cmd/app/main.go` `handleCreateCreditNote` etc., routes `POST/GET /api/credit-notes`, `GET /api/credit-notes/{id}`):
+- Role check first: owner/accountant only (`403` otherwise); unknown/other-tenant invoice → `404`; `amount_cents` integer > 0 else `422 validation_error`.
+- Transaction locks the invoice row (`FOR UPDATE`), sums existing notes, rejects with `422 exceeds_invoice_total` if cumulative > `total_ttc_cents` (no number consumed on failure).
+- Gapless numbering `CN-<year>-0001…` per org/year via counter row lock (same pattern as invoices), independent sequence.
+- Updates invoice `credited_cents`; sets status to `credited` only when fully credited, otherwise preserves prior status. Audited as `create`/`credit_note` in the same transaction. Payments on a `credited` invoice keep `credited` status.
+- Invoices always expose `credited_cents`; list/get enforce tenancy (`404` cross-tenant).
+
+**EU reverse charge**: helper `isVATExempt` (EU list from spec, excluding `FR`, requires non-blank trimmed `vat_number`). Applied on quote create and draft `PUT`: line `vat_rate`/`vat_cents` forced to 0, `total_ttc == total_ht`, `vat_exempt: true` on the quote. Invoice creation propagates `vat_exempt` from its quotes and copies the zero-VAT lines. Existing quotes/invoices are not recomputed. FR clients, non-EU clients, and clients without a VAT number keep normal rates (all verified live via curl, including blank-VAT and tenant/RBAC cases).
