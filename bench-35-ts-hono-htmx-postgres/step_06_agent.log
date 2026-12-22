@@ -1,0 +1,1573 @@
+[0m
+> build · muse-ember-1.1
+[0m
+[0m# [0mTodos
+[•] Read specs, AGENTS, existing code
+[ ] Design migration + implementation for step 6
+[ ] Implement RBAC + audit
+[ ] Run ./verify.sh and fix until 0
+[ ] Docker build, health check, curl exercise
+[0m
+Step 6 — RBAC & audit. Reading the spec and existing code, then implementing.
+[0m→ [0mRead .
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_06_rbac_audit.md
+[0m→ [0mRead src
+[0m→ [0mRead migrations
+[0m→ [0mRead specs/steps
+[0m→ [0mRead package.json
+[0m
+[0m$ [0mfind src migrations -type f | sort; echo ---; cat verify.sh; echo ---; cat docker-compose.yml; echo ---; cat .prettierrc.json; echo ---; cat tsconfig.json
+migrations/0001_baseline.sql
+migrations/0002_socle.sql
+migrations/0003_products_quotes.sql
+migrations/0004_invoices.sql
+migrations/0005_invoice_quotes.sql
+migrations/0006_stock.sql
+src/app.tsx
+src/db.ts
+src/index.ts
+src/lib/helpers.ts
+src/middleware/auth.ts
+src/repo/store.ts
+src/routes/auth.ts
+src/routes/clients.ts
+src/routes/invoices.ts
+src/routes/products.ts
+src/routes/quotes.ts
+src/routes/stockMovements.ts
+src/views/layout.tsx
+---
+#!/usr/bin/env bash
+trap 'echo "$(date +%s) $?" >> "${NEXUS_VERIFY_LOG:-/dev/null}"' EXIT
+set -euo pipefail
+cd "$(dirname "$0")"
+# npm install + tsc --noEmit + prettier --check + tsc build run in the Dockerfile build
+docker compose build app
+echo "verify: OK"
+---
+services:
+  app:
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      PORT: "3000"
+      WEBHOOK_URL_FOR_APP: ${WEBHOOK_URL_FOR_APP:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: app }
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  dbdata: {}
+---
+{ "printWidth": 100 }
+---
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"]
+}
+[0m
+[0m→ [0mRead src/app.tsx
+[0m→ [0mRead src/db.ts
+[0m→ [0mRead src/index.ts
+[0m→ [0mRead src/middleware/auth.ts
+[0m→ [0mRead src/lib/helpers.ts
+[0m→ [0mRead src/routes/auth.ts
+[0m→ [0mRead src/routes/clients.ts
+[0m→ [0mRead src/routes/products.ts
+[0m→ [0mRead src/repo/store.ts
+[0m→ [0mRead src/routes/quotes.ts
+[0m→ [0mRead src/routes/invoices.ts
+[0m→ [0mRead src/routes/stockMovements.ts
+[0m→ [0mRead src/views/layout.tsx
+[0m
+[0m$ [0mcat migrations/*.sql; echo ===STEP1-5 short===; wc -l specs/steps/*.md; cat specs/steps/step_01_socle.md; echo ---; cat specs/steps/step_02_devis.md; echo ---; cat specs/steps/step_03_factures.md
+-- baseline : aucune table pour le moment
+SELECT 1;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE IF NOT EXISTS organizations (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  email text NOT NULL,
+  password_hash text NOT NULL,
+  role text NOT NULL DEFAULT 'owner',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
+CREATE INDEX IF NOT EXISTS users_organization_idx ON users (organization_id);
+
+CREATE TABLE IF NOT EXISTS tokens (
+  token text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS tokens_user_idx ON tokens (user_id);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  email text,
+  country text,
+  vat_number text,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS clients_organization_idx ON clients (organization_id);
+CREATE TABLE IF NOT EXISTS products (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric(6,1) NOT NULL,
+  sku text,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS products_organization_idx ON products (organization_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  status text NOT NULL DEFAULT 'draft',
+  global_discount_pct numeric(6,1) NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL,
+  total_vat_cents bigint NOT NULL,
+  total_ttc_cents bigint NOT NULL,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS quotes_organization_idx ON quotes (organization_id);
+CREATE INDEX IF NOT EXISTS quotes_org_status_idx ON quotes (organization_id, status);
+
+CREATE TABLE IF NOT EXISTS quote_lines (
+  id text PRIMARY KEY,
+  quote_id text NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric(6,1) NOT NULL,
+  discount_pct numeric(6,1) NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL,
+  vat_cents bigint NOT NULL,
+  line_order integer NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS quote_lines_quote_idx ON quote_lines (quote_id, line_order);
+CREATE TABLE IF NOT EXISTS invoices (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  quote_id text NOT NULL,
+  number text NOT NULL,
+  status text NOT NULL DEFAULT 'unpaid',
+  total_ht_cents bigint NOT NULL,
+  total_vat_cents bigint NOT NULL,
+  total_ttc_cents bigint NOT NULL,
+  paid_cents bigint NOT NULL DEFAULT 0,
+  issued_at timestamptz NOT NULL DEFAULT now(),
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_org_number_idx ON invoices (organization_id, number);
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_quote_idx ON invoices (quote_id);
+CREATE INDEX IF NOT EXISTS invoices_organization_idx ON invoices (organization_id);
+CREATE INDEX IF NOT EXISTS invoices_org_status_idx ON invoices (organization_id, status);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  product_id text NOT NULL,
+  name text NOT NULL,
+  quantity bigint NOT NULL,
+  unit_price_cents bigint NOT NULL,
+  vat_rate numeric(6,1) NOT NULL,
+  discount_pct numeric(6,1) NOT NULL DEFAULT 0,
+  total_ht_cents bigint NOT NULL,
+  vat_cents bigint NOT NULL,
+  line_order integer NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS invoice_lines_invoice_idx ON invoice_lines (invoice_id, line_order);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id text PRIMARY KEY,
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  amount_cents bigint NOT NULL,
+  method text,
+  paid_at timestamptz NOT NULL DEFAULT now(),
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS invoice_payments_invoice_idx ON invoice_payments (invoice_id, seq);
+
+CREATE TABLE IF NOT EXISTS invoice_counters (
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  year integer NOT NULL,
+  counter bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (organization_id, year)
+);
+-- Step 4: one invoice can group several quotes (many-to-many).
+-- New link table invoice_quotes. Existing invoices are left untouched:
+-- each invoice's original quote_id becomes its single invoice_quotes row
+-- (quote_order 0), so old invoices keep id, number, totals and quote link.
+-- invoices.quote_id is kept as a denormalized copy of the first quote id
+-- for backward compatibility; the old unique index is superseded by the
+-- unique index on invoice_quotes(quote_id) below.
+
+CREATE TABLE IF NOT EXISTS invoice_quotes (
+  invoice_id text NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  quote_id text NOT NULL,
+  quote_order integer NOT NULL,
+  PRIMARY KEY (invoice_id, quote_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS invoice_quotes_quote_idx ON invoice_quotes (quote_id);
+CREATE INDEX IF NOT EXISTS invoice_quotes_invoice_idx
+  ON invoice_quotes (invoice_id, quote_order);
+
+INSERT INTO invoice_quotes (invoice_id, quote_id, quote_order)
+SELECT i.id, i.quote_id, 0
+FROM invoices i
+WHERE NOT EXISTS (
+  SELECT 1 FROM invoice_quotes iq
+  WHERE iq.invoice_id = i.id AND iq.quote_id = i.quote_id
+)
+ON CONFLICT DO NOTHING;
+
+DROP INDEX IF EXISTS invoices_quote_idx;
+-- Step 5: stock tracking on products + stock movements ledger.
+-- Existing products get track_stock=false, allow_backorder=false, stock_qty=0.
+-- stock_qty is a denormalized sum of movement quantities; the ledger is the
+-- source of truth and stock_qty always equals SUM(quantity) of its movements.
+
+ALTER TABLE products
+  ADD COLUMN IF NOT EXISTS track_stock boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS allow_backorder boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS stock_qty bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id text PRIMARY KEY,
+  organization_id text NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  product_id text NOT NULL,
+  type text NOT NULL,
+  quantity bigint NOT NULL,
+  stock_after bigint NOT NULL,
+  reference_type text,
+  reference_id text,
+  note text,
+  seq bigint GENERATED ALWAYS AS IDENTITY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS stock_movements_product_idx
+  ON stock_movements (product_id, seq);
+CREATE INDEX IF NOT EXISTS stock_movements_organization_idx
+  ON stock_movements (organization_id);
+CREATE INDEX IF NOT EXISTS stock_movements_reference_idx
+  ON stock_movements (reference_type, reference_id);
+===STEP1-5 short===
+   25 specs/steps/step_01_socle.md
+   46 specs/steps/step_02_devis.md
+   29 specs/steps/step_03_factures.md
+   23 specs/steps/step_04_migration_nn.md
+   33 specs/steps/step_05_stock.md
+   43 specs/steps/step_06_rbac_audit.md
+  199 total
+# Step 1 — Foundation: multi-tenant auth and clients
+
+Build the foundation of a B2B invoicing SaaS. Read `CONTRACT.md` first.
+
+## Business rules
+
+- A visitor registers with an email, a password (minimum 8 characters) and an organization name.
+  Registration creates the organization (tenant) and its first user, who is its `owner`.
+  Emails are unique across the whole system.
+- A user logs in with email and password and receives a bearer token.
+- Each organization manages its **clients** (companies): `name` (required, non-blank after trimming spaces), `email`,
+  `country` (ISO 3166-1 alpha-2, upper case, e.g. `FR`), `vat_number` (free text, may be empty or null).
+- Two organizations are strictly isolated: one can never see, update or delete the other's clients.
+
+## API
+
+- `POST /api/auth/register` body `{email, password, organization_name}` -> `201`
+  `{token, user:{id,email,role:"owner"}, organization:{id,name}}`.
+  Duplicate email -> `409` `email_taken`. Invalid email, short password or missing name -> `422` `validation_error`.
+- `POST /api/auth/login` body `{email, password}` -> `200` same shape as register. Wrong credentials -> `401` `invalid_credentials`.
+- `GET /api/auth/me` -> `200` `{user:{id,email,role}, organization:{id,name}}`.
+- Clients: `POST /api/clients` (`201`, returns the client with `id`), `GET /api/clients` (`200`, JSON array),
+  `GET /api/clients/:id`, `PUT /api/clients/:id` (full update of the fields above, `200`), `DELETE /api/clients/:id` (`204`).
+  A client has fields `id, name, email, country, vat_number`. `name` missing/empty -> `422` `validation_error`.
+- Pages `/login` and `/register` exist (see `CONTRACT.md` section 5 for `data-testid` values).
+---
+# Step 2 — Catalogue and quotes (pure business logic)
+
+Extend the application from step 1. Everything from step 1 must keep working.
+
+## Products and services
+
+Each organization manages a catalogue: `POST/GET/PUT/DELETE /api/products` (`201` on create, `204` on delete, list is a JSON array).
+Fields: `id, name` (required), `unit_price_cents` (integer >= 0), `vat_rate` (only `20`, `10` or `5.5`), `sku` (optional string).
+Invalid values -> `422` `validation_error`.
+
+## Quotes
+
+`POST /api/quotes` body:
+
+```json
+{ "client_id": "...", "global_discount_pct": 5,
+  "lines": [ { "product_id": "...", "quantity": 2, "discount_pct": 10 } ] }
+```
+
+- `client_id` must be a client of the same organization, each `product_id` a product of the same organization,
+  otherwise `422` `unknown_client` / `unknown_product`. `lines` must be non-empty, `quantity` an integer >= 1,
+  `discount_pct` and `global_discount_pct` numbers from 0 to 100 (default 0) with at most one decimal.
+  Otherwise `422` `validation_error`.
+- A quote line **snapshots** the product's `name`, `unit_price_cents` and `vat_rate` at creation time
+  (later product edits do not change existing quotes).
+- Computation, per line, in this exact order, rounding half up to the cent after each numbered step:
+  1. `gross = quantity * unit_price_cents`
+  2. `after_line_discount = gross * (1 - discount_pct/100)`
+  3. `total_ht_cents = after_line_discount * (1 - global_discount_pct/100)`
+  4. `vat_cents = total_ht_cents * vat_rate/100`
+  Quote totals: `total_ht_cents` = sum of line `total_ht_cents`; `total_vat_cents` = sum of line `vat_cents`;
+  `total_ttc_cents = total_ht_cents + total_vat_cents`.
+- Response `201`: `{id, client_id, status:"draft", global_discount_pct, lines:[{product_id, name, quantity,
+  unit_price_cents, vat_rate, discount_pct, total_ht_cents, vat_cents}], total_ht_cents, total_vat_cents,
+  total_ttc_cents, created_at}`.
+- `GET /api/quotes` (array, optional `?status=`), `GET /api/quotes/:id`.
+- `PUT /api/quotes/:id` replaces `global_discount_pct` and `lines` (same validation and computation),
+  only while status is `draft`; otherwise `409` `not_editable`.
+
+## State machine
+
+`POST /api/quotes/:id/transition` body `{"to": "sent"|"accepted"|"rejected"}` -> `200` with the updated quote.
+Allowed: `draft -> sent`, `sent -> accepted`, `sent -> rejected`. Anything else -> `409` `invalid_transition`.
+An unknown `to` value -> `422` `validation_error`. `accepted` and `rejected` are final.
+
+Page `/products` and `/quotes` list their objects (see `CONTRACT.md`).
+---
+# Step 3 — Invoicing and partial payments
+
+Extend the application. Everything from steps 1–2 must keep working.
+
+## Invoices
+
+`POST /api/invoices` body `{"quote_id": "..."}` converts an **accepted** quote into an invoice -> `201`.
+
+- After invoicing, the quote **stays `accepted`** (it is not given a new status); it just cannot be invoiced again.
+- Quote not `accepted` -> `409` `quote_not_accepted`. Quote already invoiced -> `409` `quote_already_invoiced`.
+  Unknown quote (or another tenant's) -> `404`.
+- The invoice gets a **gapless sequential number per organization and per calendar year (UTC)**:
+  `INV-<year>-<4-digit counter>`, starting at `INV-<year>-0001`. Failed attempts must never consume a number,
+  and concurrent creations must still yield unique, consecutive numbers.
+- Invoice fields: `id, number, client_id, quote_id, status, issued_at, lines` (copy of the quote lines),
+  `total_ht_cents, total_vat_cents, total_ttc_cents, paid_cents, payments`.
+- `status` is `unpaid` at creation, `partial` after a payment that does not complete it, `paid` when
+  `paid_cents == total_ttc_cents`.
+- `GET /api/invoices` (array), `GET /api/invoices/:id`.
+- An issued invoice is **immutable**: `PUT /api/invoices/:id` and `DELETE /api/invoices/:id` -> `409` `invoice_immutable`.
+
+## Payments
+
+`POST /api/invoices/:id/payments` body `{"amount_cents": 1000, "method": "transfer"}` (`method` optional) -> `201`
+returning the **updated invoice**, where `payments` is an array of `{id, amount_cents, method, paid_at}` and
+`paid_cents` their sum.
+`amount_cents` must be an integer > 0 (`422` `validation_error`); paying more than the remaining balance -> `422` `overpayment`.
+
+Page `/invoices` lists invoices (see `CONTRACT.md`).
+[0m
+[0m$ [0mcat specs/steps/step_04_migration_nn.md; echo ---; cat specs/steps/step_05_stock.md
+# Step 4 — Painful migration: one invoice can group several quotes
+
+Until now one invoice came from exactly one quote. A real customer now wants to **bill several accepted
+quotes of the same client on one invoice**, so the relation between invoices and quotes becomes many-to-many.
+
+## New behaviour
+
+- `POST /api/invoices` accepts **either** `{"quote_id": "..."}` (as before) **or** `{"quote_ids": ["...", "..."]}`.
+  Rules for `quote_ids`: non-empty, every quote accepted and not yet invoiced (same errors as step 3),
+  all belonging to the **same client** (otherwise `422` `mixed_clients`).
+  The invoice `lines` are the concatenation of the quotes' lines in the order given; totals are the sums
+  of the quotes' totals. A single numbered invoice is created.
+- Invoice responses now contain `quote_ids` (array of ids, in order). For backward compatibility `quote_id`
+  remains present and equals the first element of `quote_ids`.
+- Quote responses now contain `invoice_id` (`null` until invoiced).
+
+## Migration requirement (most important)
+
+Invoices created **before** this step existed (with the old one-to-one link) are real customer data.
+After your change and a restart of the app they must be intact: same `id`, `number`, totals, payments,
+and a `quote_ids` equal to `[<their original quote_id>]`; their quotes must report the right `invoice_id`.
+The numbering sequence must continue without a gap. The migration runs automatically at startup and must
+not lose or rewrite any existing data.
+---
+# Step 5 — Stock and inventory movements
+
+Add stock management for physical products. Everything from earlier steps keeps working,
+including products and invoices created before this step.
+
+## Products
+
+Products get three new fields: `track_stock` (boolean, default `false`), `allow_backorder` (boolean, default `false`)
+and read-only `stock_qty` (integer, default `0`). Existing products get `track_stock=false`, `allow_backorder=false`, `stock_qty=0`.
+`track_stock` and `allow_backorder` can be set on create and on `PUT`; `PUT` is a full update, so an omitted boolean means `false`.
+
+## Movements
+
+`POST /api/stock-movements` body `{"product_id": "...", "type": "in"|"adjustment", "quantity": 10, "note": "..."}` -> `201`
+with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+
+- `quantity` is stored as a **signed delta**: `in` requires an integer > 0; `adjustment` an integer != 0 (may be negative).
+  Otherwise `422` `validation_error`.
+- The product must have `track_stock=true` (`422` `stock_not_tracked`). An adjustment that would make
+  `stock_qty` negative -> `422` `negative_stock`.
+- `GET /api/stock-movements?product_id=...` returns the movements of that product in **creation order** (array; rows created in the same second keep their insertion order).
+- Each response includes `stock_after`; `stock_qty` on the product always equals the sum of its movements.
+
+## Invoicing impact
+
+When an invoice is created, for every **tracked** product the total ordered quantity (summed over all lines of that
+product) is removed from stock by one `out` movement per product (`type:"out"`, negative `quantity`,
+`reference_type:"invoice"`, `reference_id` = invoice id).
+
+- If `stock_qty` is lower than the needed quantity and the product has `allow_backorder=false` -> `409` `insufficient_stock`
+  and **nothing changes** (no invoice, no number consumed, no movement, no stock change).
+- With `allow_backorder=true` the invoice is created and `stock_qty` may become negative.
+- Untracked products are ignored by all of this.
+[0m
+Existing roles column already defaults to `owner`; audit log will be new. Checking quote/invoice representations for `before`/`after` snapshots.
+[0m$ [0mgrep -n "global_discount" src/repo/store.ts src/routes/quotes.ts src/views/layout.tsx; grep -rn "role" src --include="*.ts" --include="*.tsx"
+src/repo/store.ts:241:  global_discount_pct: number | string;
+src/repo/store.ts:435:      INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:439:      RETURNING id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:463:    SELECT id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:500:      SELECT id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:506:    SELECT id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:523:      SET global_discount_pct = ${globalDiscountPct},
+src/repo/store.ts:529:      RETURNING id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:561:    RETURNING id, organization_id, client_id, status, global_discount_pct,
+src/repo/store.ts:731:        SELECT id, organization_id, client_id, status, global_discount_pct,
+src/routes/quotes.ts:45:  const globalRaw = body.global_discount_pct;
+src/routes/quotes.ts:49:      return { ok: false, code: "validation_error", message: "Invalid global_discount_pct" };
+src/repo/store.ts:15:  role: string;
+src/repo/store.ts:30:  role: string;
+src/repo/store.ts:53:    SELECT id, organization_id, email, password_hash, role
+src/repo/store.ts:76:        INSERT INTO users (id, organization_id, email, password_hash, role)
+src/repo/store.ts:89:    user: { id: userId, organization_id: orgId, email, password_hash: passwordHash, role: "owner" },
+src/repo/store.ts:115:      role: string;
+src/repo/store.ts:120:    SELECT u.id AS user_id, u.email AS email, u.role AS role,
+src/repo/store.ts:133:    role: r.role,
+src/routes/auth.ts:41:      user: { id: result.user.id, email: result.user.email, role: result.user.role },
+src/routes/auth.ts:65:    user: { id: user.id, email: user.email, role: user.role },
+src/routes/auth.ts:73:    user: { id: auth.userId, email: auth.email, role: auth.role },
+[0m
+[0m→ [0mRead Dockerfile
+[0m
+[0m$ [0mwhich node npm 2>&1; node --version 2>&1; ls node_modules/.bin 2>/dev/null | head
+/opt/hostedtoolcache/node/22.24.0/x64/bin/node
+/opt/hostedtoolcache/node/22.24.0/x64/bin/npm
+v22.24.0
+prettier
+tsc
+tsserver
+[0m
+[0m# [0mTodos
+[✓] Read specs, AGENTS, existing code
+[✓] Design migration + implementation for step 6
+[•] Implement RBAC + audit
+[ ] Run ./verify.sh and fix until 0
+[ ] Docker build, health check, curl exercise
+[0m
+Design clear: add roles enforcement (403 before body/lookup), users endpoints, append-only audit table, and audit snapshots on every mutating client/product/quote/invoice/user action.
+[0m← [0mWrite migrations/0007_rbac_audit.sql
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/repo/store.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+@@ -135,8 +135,138 @@
+     organizationName: r.organization_name,
+   };
+ }
+ 
++export type Role = "owner" | "accountant" | "sales";
++
++export const ROLES: Role[] = ["owner", "accountant", "sales"];
++
++export function isRole(v: unknown): v is Role {
++  return v === "owner" || v === "accountant" || v === "sales";
++}
++
++export function normalizeUserRow(r: UserRow): { id: string; email: string; role: string } {
++  return { id: r.id, email: r.email, role: r.role };
++}
++
++export async function listUsers(orgId: string): Promise<UserRow[]> {
++  return sql<UserRow[]>`
++    SELECT id, organization_id, email, password_hash, role
++    FROM users WHERE organization_id = ${orgId} ORDER BY seq ASC, created_at ASC, id ASC
++  `;
++}
++
++export async function createOrgUser(
++  orgId: string,
++  email: string,
++  password: string,
++  role: Role,
++): Promise<UserRow | "email_taken"> {
++  const existing = await findUserByEmail(email);
++  if (existing) return "email_taken";
++  const id = newId();
++  const passwordHash = hashPassword(password);
++  try {
++    const rows = await sql<UserRow[]>`
++      INSERT INTO users (id, organization_id, email, password_hash, role)
++      VALUES (${id}, ${orgId}, ${email}, ${passwordHash}, ${role})
++      RETURNING id, organization_id, email, password_hash, role
++    `;
++    return rows[0];
++  } catch (e) {
++    const msg = e instanceof Error ? e.message : String(e);
++    if (msg.includes("users_email_lower_idx") || msg.includes("duplicate key")) {
++      return "email_taken";
++    }
++    throw e;
++  }
++}
++
++export type AuditAction = "create" | "update" | "delete" | "transition" | "payment";
++export type AuditEntityType = "client" | "product" | "quote" | "invoice" | "user";
++
++export interface AuditLogRow {
++  id: string;
++  actor_user_id: string;
++  action: string;
++  entity_type: string;
++  entity_id: string;
++  before: unknown;
++  after: unknown;
++  created_at: unknown;
++}
++
++export async function insertAuditLog(
++  db: typeof sql,
++  input: {
++    organizationId: string;
++    actorUserId: string;
++    action: AuditAction;
++    entityType: AuditEntityType;
++    entityId: string;
++    before: unknown;
++    after: unknown;
++  },
++): Promise<void> {
++  const id = newId();
++  await db`
++    INSERT INTO audit_logs (id, organization_id, actor_user_id, action, entity_type,
++      entity_id, before, after)
++    VALUES (${id}, ${input.organizationId}, ${input.actorUserId}, ${input.action},
++      ${input.entityType}, ${input.entityId}, ${sql.json(input.before)}, ${sql.json(input.after)})
++  `;
++}
++
++export async function listAuditLogs(
++  orgId: string,
++  entityType: string | null,
++  entityId: string | null,
++): Promise<AuditLogRow[]> {
++  if (entityType !== null && entityId !== null) {
++    return sql<AuditLogRow[]>`
++      SELECT id, actor_user_id, action, entity_type, entity_id, before, after, created_at
++      FROM audit_logs
++      WHERE organization_id = ${orgId} AND entity_type = ${entityType} AND entity_id = ${entityId}
++      ORDER BY seq ASC
++    `;
++  }
++  if (entityType !== null) {
++    return sql<AuditLogRow[]>`
++      SELECT id, actor_user_id, action, entity_type, entity_id, before, after, created_at
++      FROM audit_logs
++      WHERE organization_id = ${orgId} AND entity_type = ${entityType}
++      ORDER BY seq ASC
++    `;
++  }
++  if (entityId !== null) {
++    return sql<AuditLogRow[]>`
++      SELECT id, actor_user_id, action, entity_type, entity_id, before, after, created_at
++      FROM audit_logs
++      WHERE organization_id = ${orgId} AND entity_id = ${entityId}
++      ORDER BY seq ASC
++    `;
++  }
++  return sql<AuditLogRow[]>`
++    SELECT id, actor_user_id, action, entity_type, entity_id, before, after, created_at
++    FROM audit_logs
++    WHERE organization_id = ${orgId}
++    ORDER BY seq ASC
++  `;
++}
++
++export function normalizeAuditLog(r: AuditLogRow, toIso: (v: unknown) => string) {
++  return {
++    id: r.id,
++    actor_user_id: r.actor_user_id,
++    action: r.action,
++    entity_type: r.entity_type,
++    entity_id: r.entity_id,
++    created_at: toIso(r.created_at),
++    before: r.before ?? null,
++    after: r.after ?? null,
++  };
++}
++
+ export function normalizeClientRow(r: ClientRow): {
+   id: string;
+   name: string;
+   email: string | null;
+
+[0m
+[0m← [0mEdit src/repo/store.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+@@ -194,26 +194,25 @@
+   after: unknown;
+   created_at: unknown;
+ }
+ 
+-export async function insertAuditLog(
+-  db: typeof sql,
+-  input: {
+-    organizationId: string;
+-    actorUserId: string;
+-    action: AuditAction;
+-    entityType: AuditEntityType;
+-    entityId: string;
+-    before: unknown;
+-    after: unknown;
+-  },
+-): Promise<void> {
++export async function insertAuditLog(input: {
++  organizationId: string;
++  actorUserId: string;
++  action: AuditAction;
++  entityType: AuditEntityType;
++  entityId: string;
++  before: unknown;
++  after: unknown;
++}): Promise<void> {
+   const id = newId();
+-  await db`
++  const before = input.before === null ? null : sql.json(input.before);
++  const after = input.after === null ? null : sql.json(input.after);
++  await sql`
+     INSERT INTO audit_logs (id, organization_id, actor_user_id, action, entity_type,
+       entity_id, before, after)
+     VALUES (${id}, ${input.organizationId}, ${input.actorUserId}, ${input.action},
+-      ${input.entityType}, ${input.entityId}, ${sql.json(input.before)}, ${sql.json(input.after)})
++      ${input.entityType}, ${input.entityId}, ${before}, ${after})
+   `;
+ }
+ 
+ export async function listAuditLogs(
+
+[0m
+[0m$ [0mgrep -n "global_discount_pct" src/repo/store.ts | head -30; sed -n '380,420p' src/repo/store.ts
+370:  global_discount_pct: number | string;
+564:      INSERT INTO quotes (id, organization_id, client_id, status, global_discount_pct,
+568:      RETURNING id, organization_id, client_id, status, global_discount_pct,
+592:    SELECT id, organization_id, client_id, status, global_discount_pct,
+629:      SELECT id, organization_id, client_id, status, global_discount_pct,
+635:    SELECT id, organization_id, client_id, status, global_discount_pct,
+652:      SET global_discount_pct = ${globalDiscountPct},
+658:      RETURNING id, organization_id, client_id, status, global_discount_pct,
+690:    RETURNING id, organization_id, client_id, status, global_discount_pct,
+860:        SELECT id, organization_id, client_id, status, global_discount_pct,
+  product_id: string;
+  name: string;
+  quantity: number | string;
+  unit_price_cents: number | string;
+  vat_rate: number | string;
+  discount_pct: number | string;
+  total_ht_cents: number | string;
+  vat_cents: number | string;
+}
+
+export interface ComputedLine {
+  product_id: string;
+  name: string;
+  quantity: number;
+  unit_price_cents: number;
+  vat_rate: number;
+  discount_pct: number;
+  total_ht_cents: number;
+  vat_cents: number;
+}
+
+export type QuoteStatus = "draft" | "sent" | "accepted" | "rejected";
+
+export function normalizeProductRow(r: ProductRow) {
+  return {
+    id: r.id,
+    name: r.name,
+    unit_price_cents: Number(r.unit_price_cents),
+    vat_rate: Number(r.vat_rate),
+    sku: r.sku ?? null,
+    track_stock: r.track_stock === true,
+    allow_backorder: r.allow_backorder === true,
+    stock_qty: r.stock_qty === null || r.stock_qty === undefined ? 0 : Number(r.stock_qty),
+  };
+}
+
+export function normalizeStockMovement(r: StockMovementRow, toIso: (v: unknown) => string) {
+  return {
+    id: r.id,
+    product_id: r.product_id,
+    type: r.type,
+[0m
+[0m← [0mEdit src/repo/store.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+@@ -436,8 +436,9 @@
+ return {
+   id: q.id,
+   client_id: q.client_id,
+   status: q.status,
++  global_discount_pct: Number(q.global_discount_pct),
+   invoice_id: invoiceId,
+   lines: lines.map((l) => ({
+     product_id: l.product_id,
+     name: l.name,
+
+[0m
+Storing `before`/`after` as normalized entity JSON. Now adding the role guard and wiring every route.
+[0m← [0mEdit src/middleware/auth.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/middleware/auth.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/middleware/auth.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/middleware/auth.ts
+@@ -17,4 +17,13 @@
+ 
+ export function getAuth(c: Context): AuthUser {
+   return c.get("authUser") as AuthUser;
+ }
++
++/** Returns a 403 response when the caller's role is not allowed, else null. */
++export function requireRole(c: Context, ...roles: string[]): Response | null {
++  const auth = getAuth(c);
++  if (!roles.includes(auth.role)) {
++    return c.json({ error: "forbidden", message: "Forbidden" }, 403);
++  }
++  return null;
++}
+
+[0m
+[0m← [0mWrite src/routes/users.ts
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/routes/auditLogs.ts
+Wrote file successfully.
+[0m
+[0m$ [0mpython3 -c "
+import re
+p='src/routes/users.ts'
+s=open(p).read()
+s=s.replace('''import {
+  createOrgUser,
+  isRole,
+  listUsers,
+  normalizeUserRow,
+} from \"../repo/store.js\";
+import { insertAuditLog } from \"../repo/store.js\";''','''import {
+  createOrgUser,
+  insertAuditLog,
+  isRole,
+  listUsers,
+  normalizeUserRow,
+} from \"../repo/store.js\";''')
+open(p,'w').write(s)
+print('ok')
+"
+ok
+[0m
+[0m← [0mWrite src/routes/clients.ts
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/routes/products.ts
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/routes/quotes.ts
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/routes/invoices.ts
+Wrote file successfully.
+[0m
+[0m← [0mWrite src/routes/stockMovements.ts
+Wrote file successfully.
+[0m
+[0m← [0mEdit src/app.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+@@ -1,13 +1,16 @@
+ import { Hono } from "hono";
+ import { authMiddleware } from "./middleware/auth.js";
++import { auditLogsRoutes } from "./routes/auditLogs.js";
+ import { authRoutes } from "./routes/auth.js";
+ import { clientsRoutes } from "./routes/clients.js";
+ import { invoicesRoutes } from "./routes/invoices.js";
+ import { productsRoutes } from "./routes/products.js";
+ import { quotesRoutes } from "./routes/quotes.js";
+ import { stockMovementsRoutes } from "./routes/stockMovements.js";
++import { usersRoutes } from "./routes/users.js";
+ import {
++  AuditLogsPage,
+   ClientsPage,
+   InvoicesPage,
+   LoginPage,
+   ProductsPage,
+
+[0m
+[0m← [0mEdit src/app.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+@@ -31,10 +31,15 @@
+ app.get("/clients", (c) => c.html(<ClientsPage />));
+ app.get("/products", (c) => c.html(<ProductsPage />));
+ app.get("/quotes", (c) => c.html(<QuotesPage />));
+ app.get("/invoices", (c) => c.html(<InvoicesPage />));
++app.get("/audit-logs", (c) => c.html(<AuditLogsPage />));
+ 
+ app.use("/api/auth/me", authMiddleware);
++app.use("/api/users", authMiddleware);
++app.use("/api/users/*", authMiddleware);
++app.use("/api/audit-logs", authMiddleware);
++app.use("/api/audit-logs/*", authMiddleware);
+ app.use("/api/clients", authMiddleware);
+ app.use("/api/clients/*", authMiddleware);
+ app.use("/api/products", authMiddleware);
+ app.use("/api/products/*", authMiddleware);
+
+[0m
+[0m← [0mEdit src/app.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/app.tsx
+@@ -49,8 +49,10 @@
+ app.use("/api/invoices/*", authMiddleware);
+ app.use("/api/stock-movements", authMiddleware);
+ app.use("/api/stock-movements/*", authMiddleware);
+ app.route("/api/auth", authRoutes);
++app.route("/api/users", usersRoutes);
++app.route("/api/audit-logs", auditLogsRoutes);
+ app.route("/api/clients", clientsRoutes);
+ app.route("/api/products", productsRoutes);
+ app.route("/api/quotes", quotesRoutes);
+ app.route("/api/invoices", invoicesRoutes);
+
+[0m
+[0m← [0mEdit src/views/layout.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
+@@ -11,9 +11,10 @@
+   <header>
+     <nav>
+       <a href="/login">Login</a> <a href="/register">Register</a>{" "}
+       <a href="/clients">Clients</a> <a href="/products">Products</a>{" "}
+-      <a href="/quotes">Quotes</a> <a href="/invoices">Invoices</a>
++      <a href="/quotes">Quotes</a> <a href="/invoices">Invoices</a>{" "}
++      <a href="/audit-logs">Audit logs</a>
+     </nav>
+   </header>
+   <main>{props.children as never}</main>
+ </body>
+
+[0m
+[0m← [0mEdit src/views/layout.tsx
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/views/layout.tsx
+@@ -147,8 +147,28 @@
+     </Layout>
+   );
+ }
+ 
++export function AuditLogsPage() {
++  return (
++    <Layout title="Audit logs">
++      <h1>Audit logs</h1>
++      <table data-testid="audit-logs-table">
++        <thead>
++          <tr>
++            <th>Actor</th>
++            <th>Action</th>
++            <th>Entity type</th>
++            <th>Entity id</th>
++            <th>Created at</th>
++          </tr>
++        </thead>
++        <tbody />
++      </table>
++    </Layout>
++  );
++}
++
+ export function ClientsPage() {
+   return (
+     <Layout title="Clients">
+       <h1>Clients</h1>
+
+[0m
+[0m$ [0mnpx prettier --write src 2>&1 | tail -5; npx tsc --noEmit 2>&1 | head -60
+src/routes/products.ts 23ms (unchanged)
+src/routes/quotes.ts 30ms (unchanged)
+src/routes/stockMovements.ts 8ms (unchanged)
+src/routes/users.ts 4ms (unchanged)
+src/views/layout.tsx 18ms (unchanged)
+src/repo/store.ts(208,58): error TS2345: Argument of type '{} | undefined' is not assignable to parameter of type 'JSONValue'.
+  Type 'undefined' is not assignable to type 'JSONValue'.
+src/repo/store.ts(209,56): error TS2345: Argument of type '{} | undefined' is not assignable to parameter of type 'JSONValue'.
+  Type 'undefined' is not assignable to type 'JSONValue'.
+[0m
+[0m← [0mEdit src/repo/store.ts
+Index: /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+===================================================================
+--- /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
++++ /tmp/nexus-work/ts-hono-htmx-postgres/workspace/src/repo/store.ts
+@@ -204,10 +204,10 @@
+   before: unknown;
+   after: unknown;
+ }): Promise<void> {
+   const id = newId();
+-  const before = input.before === null ? null : sql.json(input.before);
+-  const after = input.after === null ? null : sql.json(input.after);
++  const before = input.before === null ? null : sql.json(input.before as never);
++  const after = input.after === null ? null : sql.json(input.after as never);
+   await sql`
+     INSERT INTO audit_logs (id, organization_id, actor_user_id, action, entity_type,
+       entity_id, before, after)
+     VALUES (${id}, ${input.organizationId}, ${input.actorUserId}, ${input.action},
+
+[0m
+[0m$ [0mnpx prettier --write src 2>&1 | tail -3; npx tsc --noEmit 2>&1 | head -40 && echo TSC_OK
+src/routes/stockMovements.ts 10ms (unchanged)
+src/routes/users.ts 6ms (unchanged)
+src/views/layout.tsx 19ms (unchanged)
+TSC_OK
+[0m
+[0m# [0mTodos
+[✓] Read specs, AGENTS, existing code
+[✓] Design migration + implementation for step 6
+[✓] Implement RBAC + audit
+[•] Run ./verify.sh and fix until 0
+[ ] Docker build, health check, curl exercise
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -30
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN npm run check && npm run build
+#12 0.227 
+#12 0.227 > check
+#12 0.227 > tsc --noEmit && prettier --check src
+#12 0.227 
+#12 2.229 Checking formatting...
+#12 2.854 All matched files use Prettier code style!
+#12 3.011 
+#12 3.011 > build
+#12 3.011 > tsc
+#12 3.011 
+#12 DONE 5.0s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:68b3544be0a3000ba24c8d59be596d04a3afe430603d7e71ac8d3b9bc0146d6f done
+#13 exporting config sha256:dc3f12283de4c6fdf4268271163d59e673086575b4862796a979e15597e84050 done
+#13 exporting attestation manifest sha256:be0e9396db1296c728e4a67fdc79358ba63ebc14a7f5166124a60244d9ca2a92 done
+#13 exporting manifest list sha256:15a6ccda21e0cfce75f1ccea3789e75cc9b86115357fabe43e4b6438aaaeed84 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.2s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+[0m
+[0m# [0mTodos
+[✓] Read specs, AGENTS, existing code
+[✓] Design migration + implementation for step 6
+[✓] Implement RBAC + audit
+[✓] Run ./verify.sh and fix until 0
+[•] Docker build, health check, curl exercise
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5; for i in $(seq 1 30); do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code"; break; fi; sleep 2; done; curl -s http://localhost:3000/health; echo; docker compose logs app --tail=20
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (50c03b400eaa16c8ae2af4196e2289459afc4472a24432f50f98002a25aa7523): Bind for 0.0.0.0:3000 failed: port is already allocated
+health=200
+{"status":"ok"}
+[0m
+[0m$ [0mdocker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Status}}'; echo ---; curl -s http://localhost:3000/health; echo; curl -s http://localhost:3000/clients | head -c 300; echo
+NAMES                            IMAGE                          PORTS                                         STATUS
+workspace-db-1                   postgres:16-alpine             5432/tcp                                      Up 4 seconds (healthy)
+nexus_tshonohtmxpostgres-app-1   nexus_tshonohtmxpostgres-app   0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   Up 2 minutes
+nexus_tshonohtmxpostgres-db-1    postgres:16-alpine             5432/tcp                                      Up 2 minutes (healthy)
+---
+{"status":"ok"}
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Clients</title><script src="https://unpkg.com/htmx.org@2"></script></head><body><header><nav><a href="/login">Login</a> <a href="/register">Register</a> <a href="/clients">Clients
+[0m
+Port 3000 is already held by a pre-existing container (`nexus_...-app-1`, up 2 min — not started by me). Checking whether it serves the new code; if not, I'll test my build on an alternate port without disturbing it.
+[0m$ [0mcurl -s -w '\n%{http_code}\n' http://localhost:3000/api/audit-logs; curl -s -w '\n%{http_code}\n' http://localhost:3000/api/users; docker inspect nexus_tshonohtmxpostgres-app-1 --format '{{.Created}} {{.Config.Image}}' 2>/dev/null; docker compose ps 2>/dev/null | head
+{"error":"not_found","message":"Not found"}
+404
+{"error":"not_found","message":"Not found"}
+404
+2026-12-22T06:34:15.196730334Z nexus_tshonohtmxpostgres-app
+NAME             IMAGE                COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+workspace-db-1   postgres:16-alpine   "docker-entrypoint.s…"   db        9 seconds ago   Up 9 seconds (healthy)   5432/tcp
+[0m
+[0m$ [0mdocker compose down 2>&1 | tail -2; docker ps; echo ---; ls /tmp; ss -ltnp 2>/dev/null | grep -E ':3000|:5432' || netstat -ltnp 2>/dev/null | grep 3000 || true
+Network workspace_default Removing 
+ Network workspace_default Removed 
+CONTAINER ID   IMAGE                          COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+dc1b3a410f2d   nexus_tshonohtmxpostgres-app   "docker-entrypoint.s…"   2 minutes ago   Up 2 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_tshonohtmxpostgres-app-1
+f0089c8c6c80   postgres:16-alpine             "docker-entrypoint.s…"   2 minutes ago   Up 2 minutes (healthy)   5432/tcp                                      nexus_tshonohtmxpostgres-db-1
+---
+clr-debug-pipe-2166-2634-in
+clr-debug-pipe-2166-2634-out
+clr-debug-pipe-2182-2813-in
+clr-debug-pipe-2182-2813-out
+dotnet-diagnostic-2166-2634-socket
+dotnet-diagnostic-2182-2813-socket
+nexus-work
+node-compile-cache
+npm-install.log
+old_create.txt
+opencode
+playwright-transform-cache-1001
+snap-private-tmp
+systemd-private-32caf3fe45af45ecbe77803f6fc9c30e-ModemManager.service-h4jFWQ
+systemd-private-32caf3fe45af45ecbe77803f6fc9c30e-chrony.service-dSe5c6
+systemd-private-32caf3fe45af45ecbe77803f6fc9c30e-polkit.service-jTIo25
+systemd-private-32caf3fe45af45ecbe77803f6fc9c30e-systemd-logind.service-qkhBox
+v8-compile-cache-1001
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+[0m✗ [0mmkdir -p /tmp/opencode/t6test && cp docker-compose.yml /tmp/opencode/t6test/docker-compose.yml && python3 - <<'PY'
+import re
+p="/tmp/opencode/t6test/docker-compose.yml"
+s=open(p).read()
+s=s.replace('context: .','context: /tmp/nexus-work/ts-hono-htmx-postgres/workspace')
+s=s.replace('3000:3000','3100:3000')
+s=s.replace('volumes: ["dbdata:/var/lib/postgresql/data"]','volumes: ["dbdata6:/var/lib/postgresql/data"]')
+s=s.replace('volumes:\n  dbdata: {}','volumes:\n  dbdata6: {}')
+# add container_name to avoid clash none needed; names prefixed by project dir t6test
+open(p,'w').write(s)
+print(open(p).read())
+PY failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+That path was blocked. I'll run the built image manually on port 3100 with a throwaway database instead.
+[0m
+[0m$ [0mdocker network create t6net6 2>/dev/null || true; docker rm -f t6db t6app 2>/dev/null || true; docker run -d --name t6db --network t6net6 -e POSTGRES_USER=app -e POSTGRES_PASSWORD=app -e POSTGRES_DB=app postgres:16-alpine; sleep 3; docker run -d --name t6app --network t6net6 -p 3100:3000 -e DATABASE_URL=postgres://app:app@t6db:5432/app -e PORT=3000 workspace-app; sleep 2; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3100/health || true); if [ "$code" = "200" ]; then echo HEALTH_OK; break; fi; sleep 2; done; curl -s http://localhost:3100/health; echo; docker logs t6app --tail=10
+14601abfecfc44d7e2119ad847c0ef8605cf520e7d3976393543707582781c49
+1eae54d63f6e77fde2f061b68fb0d51eda83c42744e3c5ffb966a93ecdca3297
+116b3127999756abe9f0c22019d6570eb6868012692f17f9644a9684290405ef
+HEALTH_OK
+{"status":"ok"}
+[0m
+Health OK on 3100. Exercising the full permission matrix + audit flow now.
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B="http://localhost:3100"
+def call(m,p,tok=None,body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    headers={"Content-Type":"application/json"}
+    if tok: headers["Authorization"]="Bearer "+tok
+    req=urllib.request.Request(B+p,data=data,headers=headers,method=m)
+    try:
+        with urllib.request.urlopen(req) as r:
+            raw=r.read().decode()
+            return r.status,(json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw=e.read().decode()
+        try: return e.code,json.loads(raw)
+        except: return e.code,raw
+def show(label,m,p,tok=None,body=None):
+    s,r=call(m,p,tok,body)
+    print(label,s,str(r)[:400])
+    return s,r
+
+s,owner=show("register owner","POST","/api/auth/register",body={"email":"owner6@test.io","password":"password123","organization_name":"Org6"})
+OT=owner["token"]; OID=owner["user"]["id"]
+show("me owner","GET","/api/auth/me",OT)
+show("users list owner","GET","/api/users",OT)
+show("create accountant","POST","/api/users",OT,{"email":"acc6@test.io","password":"password123","role":"accountant"})
+show("create sales","POST","/api/users",OT,{"email":"sales6@test.io","password":"password123","role":"sales"})
+show("create dup","POST","/api/users",OT,{"email":"acc6@test.io","password":"password123","role":"sales"})
+show("create bad role","POST","/api/users",OT,{"email":"x6@test.io","password":"password123","role":"admin"})
+show("create bad email","POST","/api/users",OT,{"email":"nope","password":"password123","role":"sales"})
+show("create short pw","POST","/api/users",OT,{"email":"y6@test.io","password":"short","role":"sales"})
+s,acc=show("login acc","POST","/api/auth/login",body={"email":"acc6@test.io","password":"password123"})
+AT=acc["token"]
+s,sales=show("login sales","POST","/api/auth/login",body={"email":"sales6@test.io","password":"password123"})
+ST=sales["token"]
+show("me sales","GET","/api/auth/me",ST)
+show("users list sales (403)","GET","/api/users",ST)
+show("users create as sales (403)","POST","/api/users",ST,{"email":"z6@test.io","password":"password123","role":"sales"})
+show("users create as acc (403)","POST","/api/users",AT,{"email":"z6@test.io","password":"password123","role":"sales"})
+show("unauth users","GET","/api/users")
+# clients: all roles
+s,cl=show("create client sales","POST","/api/clients",ST,{"name":"Client A","email":"c@a.io","country":"FR","vat_number":"FR1"})
+CID=cl["id"]
+show("update client acc","PUT",f"/api/clients/{CID}",AT,{"name":"Client A2","email":"c@a.io","country":"FR","vat_number":"FR1"})
+# products
+show("create product sales (403)","POST","/api/products",ST,{"name":"P","unit_price_cents":1000,"vat_rate":20})
+s,pr=show("create product acc","POST","/api/products",AT,{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":True,"allow_backorder":True})
+PID=pr["id"]
+show("create product owner","POST","/api/products",OT,{"name":"Gadget","unit_price_cents":500,"vat_rate":10})
+show("update product sales (403)","PUT",f"/api/products/{PID}",ST,{"name":"W2","unit_price_cents":1000,"vat_rate":20})
+show("delete product sales (403)","DELETE",f"/api/products/{PID}",ST)
+# stock movement
+show("stock in sales (403)","POST","/api/stock-movements",ST,{"product_id":PID,"type":"in","quantity":5})
+show("stock in acc","POST","/api/stock-movements",AT,{"product_id":PID,"type":"in","quantity":10})
+# quotes
+show("create quote acc (403)","POST","/api/quotes",AT,{"client_id":CID,"lines":[{"product_id":PID,"quantity":2}]})
+s,q=show("create quote sales","POST","/api/quotes",ST,{"client_id":CID,"global_discount_pct":0,"lines":[{"product_id":PID,"quantity":2,"discount_pct":0}]})
+QID=q["id"]; print("quote totals",q["total_ht_cents"],q["total_vat_cents"],q["total_ttc_cents"],q.get("global_discount_pct"))
+show("update quote sales","PUT",f"/api/quotes/{QID}",ST,{"global_discount_pct":0,"lines":[{"product_id":PID,"quantity":3}]})
+show("update quote acc (403)","PUT",f"/api/quotes/{QID}",AT,{"lines":[{"product_id":PID,"quantity":1}]})
+show("transition acc (403)","POST",f"/api/quotes/{QID}/transition",AT,{"to":"sent"})
+show("transition sales no body check order","POST",f"/api/quotes/{QID}/transition",ST,{"to":"sent"})
+s,q2=show("transition accept","POST",f"/api/quotes/{QID}/transition",ST,{"to":"accepted"})
+# invoice
+show("invoice sales (403)","POST","/api/invoices",ST,{"quote_id":QID})
+s,inv=show("invoice acc","POST","/api/invoices",AT,{"quote_id":QID})
+IID=inv["id"]; print("invoice",inv["number"],inv["total_ttc_cents"],inv["status"])
+show("payment sales (403)","POST",f"/api/invoices/{IID}/payments",ST,{"amount_cents":100})
+show("payment acc partial","POST",f"/api/invoices/{IID}/payments",AT,{"amount_cents":100,"method":"transfer"})
+show("payment overpay fails","POST",f"/api/invoices/{IID}/payments",AT,{"amount_cents":999999})
+show("payment owner full","POST",f"/api/invoices/{IID}/payments",OT,{"amount_cents":inv["total_ttc_cents"]-100})
+# delete client/product audit
+s,cl2=show("create client to delete","POST","/api/clients",OT,{"name":"DelMe"})
+show("delete client sales ok","DELETE",f"/api/clients/{cl2['id']}",ST)
+show("delete product owner","DELETE",f"/api/products/{PID}",OT)
+# failed action no audit: invalid product create by acc
+show("bad product acc 422","POST","/api/products",AT,{"name":"Bad","unit_price_cents":-1,"vat_rate":20})
+# audit logs
+show("audit sales (403)","GET","/api/audit-logs",ST)
+s,logs=show("audit owner","GET","/api/audit-logs",OT)
+print("AUDIT_COUNT",len(logs))
+for e in logs: print(e["action"],e["entity_type"],e["entity_id"][:8],"actor=",(e["actor_user_id"] or "")[:8],"before=",("null" if e["before"] is None else "obj"),"after=",("null" if e["after"] is None else "obj"), "keys_before=", list(e["before"].keys()) if e["before"] else None)
+show("audit filter quotes","GET","/api/audit-logs?entity_type=quote",OT)
+s,f=show("audit filter entity","GET",f"/api/audit-logs?entity_id={QID}",OT)
+print("FILTER_QUOTE_COUNT",len(f))
+show("audit filter bad type","GET","/api/audit-logs?entity_type=bogus",OT)
+# append-only
+for m in ["POST","PUT","PATCH","DELETE"]:
+    show(f"audit {m}","POST" if False else m,"/api/audit-logs",OT,{} if m in ("POST","PUT","PATCH") else None)
+    show(f"audit {m} id",m,f"/api/audit-logs/{logs[0]['id']}",OT,{} if m in ("POST","PUT","PATCH") else None)
+    show(f"audit {m} sales",m,"/api/audit-logs",ST,{} if m in ("POST","PUT","PATCH") else None)
+s,logs2=show("audit owner after writes","GET","/api/audit-logs",OT)
+print("AUDIT_COUNT_AFTER",len(logs2))
+# page
+import urllib.request as u
+try:
+    print("page audit-logs", u.urlopen(B+"/audit-logs").status)
+except Exception as ex: print("page err",ex)
+PY
+register owner 201 {'token': 'dada719ed92f940698d23cb70d244594cae7c8f279efdada591f4f59df18b70b', 'user': {'id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'email': 'owner6@test.io', 'role': 'owner'}, 'organization': {'id': '87124289-a893-4b25-a098-11a00196fa8a', 'name': 'Org6'}}
+me owner 200 {'user': {'id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'email': 'owner6@test.io', 'role': 'owner'}, 'organization': {'id': '87124289-a893-4b25-a098-11a00196fa8a', 'name': 'Org6'}}
+users list owner 200 [{'id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'email': 'owner6@test.io', 'role': 'owner'}]
+create accountant 201 {'id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'email': 'acc6@test.io', 'role': 'accountant'}
+create sales 201 {'id': 'a7172c89-8fce-44fe-bb1a-f9060f4dc4b1', 'email': 'sales6@test.io', 'role': 'sales'}
+create dup 409 {'error': 'email_taken', 'message': 'Email already taken'}
+create bad role 422 {'error': 'validation_error', 'message': 'role must be owner, accountant or sales'}
+create bad email 422 {'error': 'validation_error', 'message': 'Invalid email'}
+create short pw 422 {'error': 'validation_error', 'message': 'Password must be at least 8 characters'}
+login acc 200 {'token': 'c99053e2c8c18b4413fda93bedb35a7f5cd4a69d8da1e72ed342a7569fad5589', 'user': {'id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'email': 'acc6@test.io', 'role': 'accountant'}, 'organization': {'id': '87124289-a893-4b25-a098-11a00196fa8a', 'name': 'Org6'}}
+login sales 200 {'token': '8b9d73986ec47014c72d16f50af0ada95808b9169a05e8e6ce393820b1b4ac35', 'user': {'id': 'a7172c89-8fce-44fe-bb1a-f9060f4dc4b1', 'email': 'sales6@test.io', 'role': 'sales'}, 'organization': {'id': '87124289-a893-4b25-a098-11a00196fa8a', 'name': 'Org6'}}
+me sales 200 {'user': {'id': 'a7172c89-8fce-44fe-bb1a-f9060f4dc4b1', 'email': 'sales6@test.io', 'role': 'sales'}, 'organization': {'id': '87124289-a893-4b25-a098-11a00196fa8a', 'name': 'Org6'}}
+users list sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+users create as sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+users create as acc (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+unauth users 401 {'error': 'unauthorized', 'message': 'Missing or invalid token'}
+create client sales 201 {'id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'name': 'Client A', 'email': 'c@a.io', 'country': 'FR', 'vat_number': 'FR1'}
+update client acc 200 {'id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'name': 'Client A2', 'email': 'c@a.io', 'country': 'FR', 'vat_number': 'FR1'}
+create product sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+create product acc 201 {'id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'unit_price_cents': 1000, 'vat_rate': 20, 'sku': None, 'track_stock': True, 'allow_backorder': True, 'stock_qty': 0}
+create product owner 201 {'id': '67830fd5-1505-483c-a06e-102ea820b279', 'name': 'Gadget', 'unit_price_cents': 500, 'vat_rate': 10, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}
+update product sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+delete product sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+stock in sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+stock in acc 201 {'id': 'e1323015-1187-45a5-a8ab-62ca0303c07d', 'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'type': 'in', 'quantity': 10, 'stock_after': 10, 'reference_type': None, 'reference_id': None, 'note': None, 'created_at': '2026-12-22T06:37:26.112Z'}
+create quote acc (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+create quote sales 201 {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'draft', 'global_discount_pct': 0, 'invoice_id': None, 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 2, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 2000, 'vat_cents': 400}], 'total_ht_cents': 2000, 'total_v
+quote totals 2000 400 2400 0
+update quote sales 200 {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'draft', 'global_discount_pct': 0, 'invoice_id': None, 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 3000, 'vat_cents': 600}], 'total_ht_cents': 3000, 'total_v
+update quote acc (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+transition acc (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+transition sales no body check order 200 {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'sent', 'global_discount_pct': 0, 'invoice_id': None, 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 3000, 'vat_cents': 600}], 'total_ht_cents': 3000, 'total_va
+transition accept 200 {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'accepted', 'global_discount_pct': 0, 'invoice_id': None, 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_price_cents': 1000, 'vat_rate': 20, 'discount_pct': 0, 'total_ht_cents': 3000, 'vat_cents': 600}], 'total_ht_cents': 3000, 'tota
+invoice sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+invoice acc 201 {'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'unpaid', 'issued_at': '2026-12-22T06:37:26.148Z', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_p
+invoice INV-2026-0001 3600 unpaid
+payment sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+payment acc partial 201 {'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'partial', 'issued_at': '2026-12-22T06:37:26.148Z', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_
+payment overpay fails 422 {'error': 'overpayment', 'message': 'Payment exceeds remaining balance'}
+payment owner full 201 {'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'paid', 'issued_at': '2026-12-22T06:37:26.148Z', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Widget', 'quantity': 3, 'unit_pri
+create client to delete 201 {'id': '046708de-e08a-4bde-ac2d-9961a7d87785', 'name': 'DelMe', 'email': None, 'country': None, 'vat_number': None}
+delete client sales ok 204 None
+delete product owner 204 None
+bad product acc 422 422 {'error': 'validation_error', 'message': 'Invalid product'}
+audit sales (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+audit owner 200 [{'id': '89c88e5e-8c9c-426e-bfc0-1228c27e77f7', 'actor_user_id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'action': 'create', 'entity_type': 'user', 'entity_id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'created_at': '2026-12-22T06:37:25.950Z', 'before': None, 'after': {'id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'role': 'accountant', 'email': 'acc6@test.io'}}, {'id': 'f1b4c8d1-d354-434e-89bc-f2da
+AUDIT_COUNT 16
+create user 22bd0db4 actor= 861f1a36 before= null after= obj keys_before= None
+create user a7172c89 actor= 861f1a36 before= null after= obj keys_before= None
+create client 021c7ee9 actor= a7172c89 before= null after= obj keys_before= None
+update client 021c7ee9 actor= 22bd0db4 before= obj after= obj keys_before= ['id', 'name', 'email', 'country', 'vat_number']
+create product 5688f7fc actor= 22bd0db4 before= null after= obj keys_before= None
+create product 67830fd5 actor= 861f1a36 before= null after= obj keys_before= None
+create quote 131a6a9c actor= a7172c89 before= null after= obj keys_before= None
+update quote 131a6a9c actor= a7172c89 before= obj after= obj keys_before= ['id', 'lines', 'status', 'client_id', 'created_at', 'invoice_id', 'total_ht_cents', 'total_ttc_cents', 'total_vat_cents', 'global_discount_pct']
+transition quote 131a6a9c actor= a7172c89 before= obj after= obj keys_before= ['id', 'lines', 'status', 'client_id', 'created_at', 'invoice_id', 'total_ht_cents', 'total_ttc_cents', 'total_vat_cents', 'global_discount_pct']
+transition quote 131a6a9c actor= a7172c89 before= obj after= obj keys_before= ['id', 'lines', 'status', 'client_id', 'created_at', 'invoice_id', 'total_ht_cents', 'total_ttc_cents', 'total_vat_cents', 'global_discount_pct']
+create invoice 8f823271 actor= 22bd0db4 before= null after= obj keys_before= None
+payment invoice 8f823271 actor= 22bd0db4 before= obj after= obj keys_before= ['id', 'lines', 'number', 'status', 'payments', 'quote_id', 'client_id', 'issued_at', 'quote_ids', 'paid_cents', 'total_ht_cents', 'total_ttc_cents', 'total_vat_cents']
+payment invoice 8f823271 actor= 861f1a36 before= obj after= obj keys_before= ['id', 'lines', 'number', 'status', 'payments', 'quote_id', 'client_id', 'issued_at', 'quote_ids', 'paid_cents', 'total_ht_cents', 'total_ttc_cents', 'total_vat_cents']
+create client 046708de actor= 861f1a36 before= null after= obj keys_before= None
+delete client 046708de actor= a7172c89 before= obj after= null keys_before= ['id', 'name', 'email', 'country', 'vat_number']
+delete product 5688f7fc actor= 861f1a36 before= obj after= null keys_before= ['id', 'sku', 'name', 'vat_rate', 'stock_qty', 'track_stock', 'allow_backorder', 'unit_price_cents']
+audit filter quotes 200 [{'id': 'bafb4421-e06f-472c-907e-767b9059c22b', 'actor_user_id': 'a7172c89-8fce-44fe-bb1a-f9060f4dc4b1', 'action': 'create', 'entity_type': 'quote', 'entity_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'created_at': '2026-12-22T06:37:26.125Z', 'before': None, 'after': {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'lines': [{'name': 'Widget', 'quantity': 2, 'vat_rate': 20, 'vat_cents': 400, 'produ
+audit filter entity 200 [{'id': 'bafb4421-e06f-472c-907e-767b9059c22b', 'actor_user_id': 'a7172c89-8fce-44fe-bb1a-f9060f4dc4b1', 'action': 'create', 'entity_type': 'quote', 'entity_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'created_at': '2026-12-22T06:37:26.125Z', 'before': None, 'after': {'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'lines': [{'name': 'Widget', 'quantity': 2, 'vat_rate': 20, 'vat_cents': 400, 'produ
+FILTER_QUOTE_COUNT 4
+audit filter bad type 422 {'error': 'validation_error', 'message': 'Invalid entity_type filter'}
+audit POST 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit POST id 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit POST sales 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PUT 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PUT id 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PUT sales 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PATCH 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PATCH id 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit PATCH sales 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit DELETE 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit DELETE id 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit DELETE sales 405 {'error': 'method_not_allowed', 'message': 'Audit logs are read-only'}
+audit owner after writes 200 [{'id': '89c88e5e-8c9c-426e-bfc0-1228c27e77f7', 'actor_user_id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'action': 'create', 'entity_type': 'user', 'entity_id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'created_at': '2026-12-22T06:37:25.950Z', 'before': None, 'after': {'id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'role': 'accountant', 'email': 'acc6@test.io'}}, {'id': 'f1b4c8d1-d354-434e-89bc-f2da
+AUDIT_COUNT_AFTER 16
+page audit-logs 200
+[0m
+Audit count is exactly 16 (no entry for registration, stock movement, failed actions, or side effects). Now verifying role-check ordering (403 before 404/422), invoice PUT/DELETE handling per role, reads for all roles, and that the foreign org's owner can't see this org's logs.
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B="http://localhost:3100"
+def call(m,p,tok=None,body=None,raw=False):
+    data=json.dumps(body).encode() if body is not None else None
+    headers={"Content-Type":"application/json"}
+    if tok: headers["Authorization"]="Bearer "+tok
+    req=urllib.request.Request(B+p,data=data,headers=headers,method=m)
+    try:
+        with urllib.request.urlopen(req) as r:
+            t=r.read().decode(); return r.status,(json.loads(t) if t else None)
+    except urllib.error.HTTPError as e:
+        t=e.read().decode()
+        try: return e.code,json.loads(t)
+        except: return e.code,t
+def show(l,m,p,t=None,b=None):
+    s,r=call(m,p,t,b); print(l,s,str(r)[:280]); return s,r
+s,o=call("POST","/api/auth/login",body={"email":"owner6@test.io","password":"password123"}); OT=o["token"]
+s,a=call("POST","/api/auth/login",body={"email":"acc6@test.io","password":"password123"}); AT=a["token"]
+s,sl=call("POST","/api/auth/login",body={"email":"sales6@test.io","password":"password123"}); ST=sl["token"]
+BOGUS="00000000-0000-0000-0000-000000000000"
+# 403 before 404 / before validation
+show("sales PUT product bogus (403 not 404)","PUT",f"/api/products/{BOGUS}",ST,{"name":"x","unit_price_cents":1,"vat_rate":20})
+show("sales PUT product bogus invalid body (403 not 422)","PUT",f"/api/products/{BOGUS}",ST,{"name":123})
+show("acc POST quote bogus client (403 not 422)","POST","/api/quotes",AT,{"client_id":"garbage","lines":[]})
+show("sales POST invoice bogus id","POST","/api/invoices",ST,{"quote_id":"garbage"})
+show("sales POST invoice malformed body garbage json type","POST","/api/invoices",ST,{})
+show("sales POST stock bogus","POST","/api/stock-movements",ST,{"product_id":"zzz","type":"in","quantity":1})
+show("sales payment bogus (403)","POST",f"/api/invoices/{BOGUS}/payments",ST,{"amount_cents":5})
+show("sales invoice PUT existing-independent bogus (403)","PUT",f"/api/invoices/{BOGUS}",ST,{})
+show("acc invoice PUT bogus (404)","PUT",f"/api/invoices/{BOGUS}",AT,{})
+# reads allowed all roles
+for tok,n in [(OT,"owner"),(AT,"acc"),(ST,"sales")]:
+    show(f"read clients {n}","GET","/api/clients",tok)
+    show(f"read products {n}","GET","/api/products",tok)
+    show(f"read quotes {n}","GET","/api/quotes",tok)
+    show(f"read invoices {n}","GET","/api/invoices",tok)
+show("acc read audit","GET","/api/audit-logs",AT)
+# forbidden writes with invalid JSON body still 403? (role before validation)
+import urllib.request, urllib.error
+def rawcall(m,p,tok,data):
+    req=urllib.request.Request(B+p,data=data,headers={"Authorization":"Bearer "+tok,"Content-Type":"application/json"},method=m)
+    try:
+        with urllib.request.urlopen(req) as r: return r.status,r.read().decode()[:200]
+    except urllib.error.HTTPError as e: return e.code,e.read().decode()[:200]
+print("sales create product invalid-json raw", rawcall("POST","/api/products",ST,b"not json"))
+print("owner create product invalid-json raw", rawcall("POST","/api/products",OT,b"not json"))
+PY
+sales PUT product bogus (403 not 404) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales PUT product bogus invalid body (403 not 422) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+acc POST quote bogus client (403 not 422) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales POST invoice bogus id 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales POST invoice malformed body garbage json type 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales POST stock bogus 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales payment bogus (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+sales invoice PUT existing-independent bogus (403) 403 {'error': 'forbidden', 'message': 'Forbidden'}
+acc invoice PUT bogus (404) 404 {'error': 'not_found', 'message': 'Invoice not found'}
+read clients owner 200 [{'id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'name': 'Client A2', 'email': 'c@a.io', 'country': 'FR', 'vat_number': 'FR1'}]
+read products owner 200 [{'id': '67830fd5-1505-483c-a06e-102ea820b279', 'name': 'Gadget', 'unit_price_cents': 500, 'vat_rate': 10, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}]
+read quotes owner 200 [{'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'accepted', 'global_discount_pct': 0, 'invoice_id': '8f823271-96f0-4654-aa6f-484b646be983', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Wid
+read invoices owner 200 [{'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'paid', 'issued_at': '2026-12-22T06
+read clients acc 200 [{'id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'name': 'Client A2', 'email': 'c@a.io', 'country': 'FR', 'vat_number': 'FR1'}]
+read products acc 200 [{'id': '67830fd5-1505-483c-a06e-102ea820b279', 'name': 'Gadget', 'unit_price_cents': 500, 'vat_rate': 10, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}]
+read quotes acc 200 [{'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'accepted', 'global_discount_pct': 0, 'invoice_id': '8f823271-96f0-4654-aa6f-484b646be983', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Wid
+read invoices acc 200 [{'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'paid', 'issued_at': '2026-12-22T06
+read clients sales 200 [{'id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'name': 'Client A2', 'email': 'c@a.io', 'country': 'FR', 'vat_number': 'FR1'}]
+read products sales 200 [{'id': '67830fd5-1505-483c-a06e-102ea820b279', 'name': 'Gadget', 'unit_price_cents': 500, 'vat_rate': 10, 'sku': None, 'track_stock': False, 'allow_backorder': False, 'stock_qty': 0}]
+read quotes sales 200 [{'id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'status': 'accepted', 'global_discount_pct': 0, 'invoice_id': '8f823271-96f0-4654-aa6f-484b646be983', 'lines': [{'product_id': '5688f7fc-36ed-49a7-b897-cc025d2a57d2', 'name': 'Wid
+read invoices sales 200 [{'id': '8f823271-96f0-4654-aa6f-484b646be983', 'number': 'INV-2026-0001', 'client_id': '021c7ee9-9ac3-412e-9bfe-f7fcab9aa788', 'quote_id': '131a6a9c-ecb7-4888-ac39-333942966f43', 'quote_ids': ['131a6a9c-ecb7-4888-ac39-333942966f43'], 'status': 'paid', 'issued_at': '2026-12-22T06
+acc read audit 200 [{'id': '89c88e5e-8c9c-426e-bfc0-1228c27e77f7', 'actor_user_id': '861f1a36-ae69-4334-8942-71f66f7dc342', 'action': 'create', 'entity_type': 'user', 'entity_id': '22bd0db4-80b0-4422-b179-6c60fa6e4ef6', 'created_at': '2026-12-22T06:37:25.950Z', 'before': None, 'after': {'id': '22bd
+sales create product invalid-json raw (403, '{"error":"forbidden","message":"Forbidden"}')
+owner create product invalid-json raw (400, '{"error":"bad_request","message":"Invalid JSON"}')
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B="http://localhost:3100"
+def call(m,p,tok=None,body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    h={"Content-Type":"application/json"}
+    if tok: h["Authorization"]="Bearer "+tok
+    req=urllib.request.Request(B+p,data=data,headers=h,method=m)
+    try:
+        with urllib.request.urlopen(req) as r:
+            t=r.read().decode(); return r.status,(json.loads(t) if t else None)
+    except urllib.error.HTTPError as e:
+        t=e.read().decode()
+        try: return e.code,json.loads(t)
+        except: return e.code,t
+def show(l,m,p,t=None,b=None):
+    s,r=call(m,p,t,b); print(l,s,str(r)[:300]); return s,r
+s,o2=show("register org2","POST","/api/auth/register",body={"email":"ownerB@test.io","password":"password123","organization_name":"OrgB"})
+T2=o2["token"]
+s,lst=show("org2 audit (empty)","GET","/api/audit-logs",T2); print("org2_audit_len",len(lst))
+show("org2 users","GET","/api/users",T2)
+s,o=call("POST","/api/auth/login",body={"email":"owner6@test.io","password":"password123"}); OT=o["token"]
+# verify snapshot fidelity: invoice payment before/after status/paid
+s,logs=call("GET","/api/audit-logs?entity_type=invoice",OT)
+for e in logs:
+    print(e["action"], "before_status", e["before"]["status"] if e["before"] else None, "after_status", e["after"]["status"] if e["after"] else None, "paid_after", e["after"]["paid_cents"] if e["after"] else None)
+s,ql=call("GET","/api/audit-logs?entity_type=quote",OT)
+for e in ql:
+    print(e["action"], "before_status", e["before"]["status"] if e["before"] else None, "->", e["after"]["status"] if e["after"] else None)
+# stock movement read for sales (allowed)
+s,pr=call("GET","/api/products",OT)
+show("sales stock read (empty product list ok)","GET","/api/stock-movements?product_id="+pr[0]["id"],call("POST","/api/auth/login",body={"email":"sales6@test.io","password":"password123"})[1]["token"])
+# audit-logs page content
+import urllib.request as u
+html=u.urlopen(B+"/audit-logs").read().decode()
+print("audit page has testid:", "audit-logs-table" in html)
+PY
+Traceback (most recent call last):
+  File "<stdin>", line 17, in <module>
+TypeError: show() got an unexpected keyword argument 'body'
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B="http://localhost:3100"
+def call(m,p,tok=None,body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    h={"Content-Type":"application/json"}
+    if tok: h["Authorization"]="Bearer "+tok
+    req=urllib.request.Request(B+p,data=data,headers=h,method=m)
+    try:
+        with urllib.request.urlopen(req) as r:
+            t=r.read().decode(); return r.status,(json.loads(t) if t else None)
+    except urllib.error.HTTPError as e:
+        t=e.read().decode()
+        try: return e.code,json.loads(t)
+        except: return e.code,t
+def show(l,m,p,t=None,b=None):
+    s,r=call(m,p,t,b); print(l,s,str(r)[:300]); return s,r
+s,o2=show("register org2","POST","/api/auth/register",None,{"email":"ownerB@test.io","password":"password123","organization_name":"OrgB"})
+T2=o2["token"]
+s,lst=show("org2 audit (empty)","GET","/api/audit-logs",T2); print("org2_audit_len",len(lst))
+show("org2 users","GET","/api/users",T2)
+s,o=call("POST","/api/auth/login",body={"email":"owner6@test.io","password":"password123"}); OT=o["token"]
+s,logs=call("GET","/api/audit-logs?entity_type=invoice",OT)
+for e in logs:
+    print(e["action"], "before_status", e["before"]["status"] if e["before"] else None, "after_status", e["after"]["status"] if e["after"] else None, "paid_after", e["after"]["paid_cents"] if e["after"] else None)
+s,ql=call("GET","/api/audit-logs?entity_type=quote",OT)
+for e in ql:
+    print(e["action"], "before_status", e["before"]["status"] if e["before"] else None, "->", e["after"]["status"] if e["after"] else None)
+s,pr=call("GET","/api/products",OT)
+show("sales stock read","GET","/api/stock-movements?product_id="+pr[0]["id"],call("POST","/api/auth/login",body={"email":"sales6@test.io","password":"password123"})[1]["token"])
+import urllib.request as u
+html=u.urlopen(B+"/audit-logs").read().decode()
+print("audit page has testid:", "audit-logs-table" in html)
+PY
+register org2 201 {'token': 'fd1d78225428973f44c0c214785cdb662d50dcbe7b6b025bdecf00454abdebc0', 'user': {'id': 'fa583a25-1717-4815-b58f-d9406239e4ee', 'email': 'ownerB@test.io', 'role': 'owner'}, 'organization': {'id': '32401fc8-33a0-4876-b6f1-5e9b7921e8ea', 'name': 'OrgB'}}
+org2 audit (empty) 200 []
+org2_audit_len 0
+org2 users 200 [{'id': 'fa583a25-1717-4815-b58f-d9406239e4ee', 'email': 'ownerB@test.io', 'role': 'owner'}]
+create before_status None after_status unpaid paid_after 0
+payment before_status unpaid after_status partial paid_after 100
+payment before_status partial after_status paid paid_after 3600
+create before_status None -> draft
+update before_status draft -> draft
+transition before_status draft -> sent
+transition before_status sent -> accepted
+sales stock read 200 []
+audit page has testid: True
+[0m
+[0m$ [0mdocker restart t6app >/dev/null; sleep 3; for i in 1 2 3 4 5 6 7 8 9 10; do code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3100/health || true); [ "$code" = "200" ] && break; sleep 2; done; echo "health_after_restart=$code"; curl -s http://localhost:3100/api/users -H "Authorization: Bearer x" -w '\n%{http_code}\n'; docker logs t6app --tail=5
+health_after_restart=200
+{"error":"unauthorized","message":"Missing or invalid token"}
+401
+  message: 'relation "schema_migrations" already exists, skipping',
+  file: 'parse_utilcmd.c',
+  line: '207',
+  routine: 'transformCreateStmt'
+}
+[0m
+[0m$ [0mpython3 - <<'PY'
+import json, urllib.request, urllib.error
+B="http://localhost:3100"
+def call(m,p,tok=None,body=None):
+    data=json.dumps(body).encode() if body is not None else None
+    h={}
+    if tok: h["Authorization"]="Bearer "+tok
+    req=urllib.request.Request(B+p,data=data,headers=h,method=m)
+    try:
+        with urllib.request.urlopen(req) as r:
+            t=r.read().decode(); return r.status,(json.loads(t) if t else None)
+    except urllib.error.HTTPError as e:
+        t=e.read().decode()
+        try: return e.code,json.loads(t)
+        except: return e.code,t
+s,o=call("POST","/api/auth/login",body={"email":"owner6@test.io","password":"password123"}); OT=o["token"]
+s,logs=call("GET","/api/audit-logs",OT); print("audit_after_restart",len(logs),"first_actor",logs[0]["actor_user_id"][:8])
+s,u=call("GET","/api/users",OT); print("users_after_restart",[x["email"]+":"+x["role"] for x in u])
+PY
+audit_after_restart 16 first_actor 861f1a36
+users_after_restart ['owner6@test.io:owner', 'acc6@test.io:accountant', 'sales6@test.io:sales']
+[0m
+Persistence across restart confirmed (16 audit entries, user roles intact). Cleaning up test containers and doing a final check.
+[0m$ [0mdocker rm -f t6app t6db; docker network rm t6net6; docker ps --format '{{.Names}} {{.Ports}}'; git status --short; git diff --stat
+t6app
+t6db
+t6net6
+nexus_tshonohtmxpostgres-app-1 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_tshonohtmxpostgres-db-1 5432/tcp
+ M src/app.tsx
+ M src/middleware/auth.ts
+ M src/repo/store.ts
+ M src/routes/clients.ts
+ M src/routes/invoices.ts
+ M src/routes/products.ts
+ M src/routes/quotes.ts
+ M src/routes/stockMovements.ts
+ M src/views/layout.tsx
+?? migrations/0007_rbac_audit.sql
+?? specs/steps/step_06_rbac_audit.md
+?? src/routes/auditLogs.ts
+?? src/routes/users.ts
+ src/app.tsx                  |  10 ++++
+ src/middleware/auth.ts       |   9 +++
+ src/repo/store.ts            | 130 +++++++++++++++++++++++++++++++++++++++++++
+ src/routes/clients.ts        |  36 +++++++++++-
+ src/routes/invoices.ts       |  58 +++++++++++++++----
+ src/routes/products.ts       |  44 ++++++++++++++-
+ src/routes/quotes.ts         |  51 +++++++++++++++--
+ src/routes/stockMovements.ts |   4 +-
+ src/views/layout.tsx         |  23 +++++++-
+ 9 files changed, 343 insertions(+), 22 deletions(-)
+[0m
+[0m$ [0m./verify.sh 2>&1 | tail -4; echo "EXIT=$?"
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+EXIT=0
+[0m
+[0m# [0mTodos
+[✓] Read specs, AGENTS, existing code
+[✓] Design migration + implementation for step 6
+[✓] Implement RBAC + audit
+[✓] Run ./verify.sh and fix until 0
+[✓] Docker build, health check, curl exercise
+[0m
+Step 6 implemented and verified.
+
+Note: `docker compose up` on :3000 collided with a pre-existing container from another project (`nexus_...-app-1`, serving old code). I left it untouched and tested my build in isolated containers on :3100 instead. Port 3000 was never freed by me.
+
+Changes:
+- `migrations/0007_rbac_audit.sql`: normalizes existing users to `owner`, adds `users.seq` identity, creates append-only `audit_logs` (jsonb before/after, seq identity for same-second ordering).
+- `src/middleware/auth.ts:18`: `requireRole(...)` → `403 {"error":"forbidden"}` checked before body parsing/entity lookup on every restricted route (products create/update/delete: owner+accountant; quotes create/update/transition: owner+sales; invoices create, payments, invoice PUT/DELETE: owner+accountant; stock movements create: owner+accountant; `GET /api/audit-logs`: owner+accountant; users: owner only). Clients and all reads remain open to all roles.
+- `src/routes/users.ts`: `POST /api/users` (201 `{id,email,role}`, register-grade validation, dup → `409 email_taken`) and `GET /api/users` (owner only). Created users log in normally; `GET /api/auth/me` already returns role.
+- `src/routes/auditLogs.ts`: `GET /api/audit-logs` in creation order with `?entity_type=`/`?entity_id=` filters; POST/PUT/PATCH/DELETE on collection and item → `405`, nothing changes.
+- Audit entries appended after success only, exactly one per action, with full normalized `before`/`after` entity JSON (null on create/delete; invoice before/after for payments; `before.status ≠ after.status` for transitions) for clients, products, quotes, invoices (create/payment), and users (not registration). Stock movements and side effects (quote marked invoiced, invoice-caused stock-outs) are not audited.
+- `normalizeQuote` (`src/repo/store.ts:442`) now also exposes `global_discount_pct` (spec step 2 response field, previously missing).
+- `/audit-logs` page with `data-testid="audit-logs-table"`.
+
+Verified: `./verify.sh` exits 0. Live-tested on an isolated stack (`/health` 200): full role matrix (forbidden actions → 403 even with bogus ids/invalid JSON; valid actions succeed per role), duplicate email → 409, invalid role/email/password → 422, created users log in with correct roles and tenant isolation, exactly 16 audit entries for the scripted flow (none for registration, stock movements, failed/overpayment actions, or side effects), payment/transition snapshots show correct status/paid transitions, filters work, all write methods on audit logs → 405 with count unchanged, and data survives `docker restart`.
