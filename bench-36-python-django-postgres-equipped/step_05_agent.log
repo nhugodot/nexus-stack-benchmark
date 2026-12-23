@@ -1,0 +1,1015 @@
+[0m
+> build · muse-ember-1.1
+[0m
+Implementing step 5 stock — reading spec and existing code first.
+[0m→ [0mRead AGENTS.md
+[0m→ [0mRead specs/CONTRACT.md
+[0m→ [0mRead specs/steps/step_05_stock.md
+[0m→ [0mRead .
+[0m✱ [0mGlob "specs/steps/*.md"[90m 5 matches[0m
+[0m→ [0mRead core
+[0m→ [0mRead specs/steps/step_01_socle.md
+[0m→ [0mRead specs/steps/step_02_devis.md
+[0m→ [0mRead specs/steps/step_03_factures.md
+[0m→ [0mRead specs/steps/step_04_migration_nn.md
+[0m→ [0mRead requirements.txt
+[0m→ [0mRead core/models.py
+[0m→ [0mRead app/urls.py
+[0m→ [0mRead app/settings.py
+[0m→ [0mRead core/views.py
+[0m→ [0mRead core/migrations
+[0m→ [0mRead verify.sh
+[0m→ [0mRead docker-compose.yml
+[0m→ [0mRead ruff.toml
+[0m→ [0mRead templates
+[0m→ [0mRead Dockerfile
+[0m→ [0mRead core/migrations/0002_step02_products_quotes.py
+[0m→ [0mRead core/migrations/0004_step04_invoice_quotes.py
+Step 5 adds tracked stock, manual movements, and invoice stock deduction. Checking templates and dev tooling before designing the schema.
+[0m→ [0mRead docker-compose.override.yml
+[0m→ [0mRead templates/products.html
+[0m→ [0mRead core/migrations/0003_step03_invoices.py
+[0m
+[0m# [0mTodos
+[•] Add stock fields to Product and StockMovement model + migration 0005
+[ ] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[ ] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[ ] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[ ] Run ./verify.sh and fix all errors
+[ ] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+Design decided: denormalized `stock_qty` maintained under row lock, signed movement ledger (BigAuto PK for strict insertion order), invoice deduction checked before consuming a number. Implementing now.
+[0m← [0mEdit core/models.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/models.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/models.py
+@@ -70,15 +70,48 @@
+     name = models.CharField(max_length=255)
+     unit_price_cents = models.IntegerField(default=0)
+     vat_rate = models.DecimalField(max_digits=5, decimal_places=1, default=20)
+     sku = models.CharField(max_length=255, null=True, blank=True, default=None)
++    track_stock = models.BooleanField(default=False)
++    allow_backorder = models.BooleanField(default=False)
++    stock_qty = models.IntegerField(default=0)
+     created_at = models.DateTimeField(auto_now_add=True)
+     updated_at = models.DateTimeField(auto_now=True)
+ 
+     def __str__(self):
+         return self.name
+ 
+ 
++class StockMovement(models.Model):
++    class Type(models.TextChoices):
++        IN = "in", "In"
++        OUT = "out", "Out"
++        ADJUSTMENT = "adjustment", "Adjustment"
++
++    # BigAutoField primary key: monotonically increasing, so ordering by id
++    # is exactly insertion order even for rows created in the same second.
++    id = models.BigAutoField(primary_key=True)
++    organization = models.ForeignKey(
++        Organization, on_delete=models.CASCADE, related_name="stock_movements"
++    )
++    product = models.ForeignKey(
++        Product, on_delete=models.CASCADE, related_name="stock_movements"
++    )
++    type = models.CharField(max_length=20, choices=Type.choices)
++    quantity = models.IntegerField()
++    stock_after = models.IntegerField()
++    reference_type = models.CharField(max_length=255, null=True, blank=True, default=None)
++    reference_id = models.CharField(max_length=255, null=True, blank=True, default=None)
++    note = models.TextField(null=True, blank=True, default=None)
++    created_at = models.DateTimeField(auto_now_add=True)
++
++    class Meta:
++        ordering = ["id"]
++
++    def __str__(self):
++        return f"StockMovement {self.id} ({self.type} {self.quantity})"
++
++
+ class Quote(models.Model):
+     class Status(models.TextChoices):
+         DRAFT = "draft", "Draft"
+         SENT = "sent", "Sent"
+
+[0m
+[0m← [0mWrite core/migrations/0005_step05_stock.py
+Wrote file successfully.
+[0m
+[0m# [0mTodos
+[✓] Add stock fields to Product and StockMovement model + migration 0005
+[•] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[ ] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[ ] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[ ] Run ./verify.sh and fix all errors
+[ ] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -22,8 +22,9 @@
+     Organization,
+     Product,
+     Quote,
+     QuoteLine,
++    StockMovement,
+ )
+ 
+ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -358,8 +358,21 @@
+     except (ValueError, AttributeError, TypeError):
+         return None
+ 
+ 
++def _parse_bool_field(data, name):
++    """Boolean field with default False; omitted (or null) means False.
++
++    Returns (value, error_response).
++    """
++    raw = data.get(name, False)
++    if raw is None:
++        raw = False
++    if not isinstance(raw, bool):
++        return None, validation_error(f"{name} must be a boolean.")
++    return raw, None
++
++
+ def validate_product_data(data):
+     """Validate product fields. Returns (cleaned, error_response)."""
+     name = data.get("name")
+     if not isinstance(name, str) or not name.strip():
+@@ -395,13 +408,22 @@
+             return None, validation_error("sku must be a string.")
+         if len(sku) > 255:
+             return None, validation_error("sku is too long.")
+ 
++    track_stock, err = _parse_bool_field(data, "track_stock")
++    if err is not None:
++        return None, err
++    allow_backorder, err = _parse_bool_field(data, "allow_backorder")
++    if err is not None:
++        return None, err
++
+     cleaned = {
+         "name": name,
+         "unit_price_cents": unit_price_cents,
+         "vat_rate": vat_rate,
+         "sku": sku,
++        "track_stock": track_stock,
++        "allow_backorder": allow_backorder,
+     }
+     return cleaned, None
+ 
+ 
+@@ -411,8 +433,11 @@
+         "name": product.name,
+         "unit_price_cents": int(product.unit_price_cents),
+         "vat_rate": decimal_to_json(product.vat_rate),
+         "sku": product.sku,
++        "track_stock": bool(product.track_stock),
++        "allow_backorder": bool(product.allow_backorder),
++        "stock_qty": int(product.stock_qty),
+     }
+ 
+ 
+ def get_owned_product(user, product_id):
+
+[0m
+[0m# [0mTodos
+[✓] Add stock fields to Product and StockMovement model + migration 0005
+[✓] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[•] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[ ] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[ ] Run ./verify.sh and fix all errors
+[ ] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+Now the stock-movement endpoints and invoice integration:
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1051,8 +1051,105 @@
+     invoice = get_owned_invoice(user, invoice_id)
+     return JsonResponse(invoice_payload(invoice), status=201)
+ 
+ 
++def stock_movement_payload(movement):
++    return {
++        "id": str(movement.id),
++        "product_id": str(movement.product_id),
++        "type": movement.type,
++        "quantity": int(movement.quantity),
++        "stock_after": int(movement.stock_after),
++        "reference_type": movement.reference_type,
++        "reference_id": movement.reference_id,
++        "note": movement.note,
++        "created_at": movement.created_at.isoformat().replace("+00:00", "Z"),
++    }
++
++
++@csrf_exempt
++def stock_movements_collection(request):
++    user, err = require_auth(request)
++    if err is not None:
++        return err
++
++    if request.method == "GET":
++        movements = StockMovement.objects.filter(organization=user.organization)
++        product_id_raw = request.GET.get("product_id")
++        if product_id_raw:
++            parsed_product = parse_uuid(product_id_raw)
++            if parsed_product is None:
++                return not_found("Product not found.")
++            product = Product.objects.filter(
++                id=parsed_product, organization=user.organization
++            ).first()
++            if product is None:
++                return not_found("Product not found.")
++            movements = movements.filter(product_id=parsed_product)
++        movements = movements.order_by("id")
++        return JsonResponse([stock_movement_payload(m) for m in movements], safe=False)
++
++    if request.method == "POST":
++        data, parse_err = parse_json_body(request)
++        if parse_err is not None:
++            return parse_err
++
++        product_id_raw = data.get("product_id")
++        if product_id_raw is None:
++            return validation_error("product_id is required.")
++        parsed_product = parse_uuid(product_id_raw)
++        if parsed_product is None:
++            return not_found("Product not found.")
++
++        movement_type = data.get("type")
++        if movement_type not in ("in", "adjustment"):
++            return validation_error('type must be "in" or "adjustment".')
++
++        quantity = data.get("quantity")
++        if not is_valid_int(quantity):
++            return validation_error("quantity must be an integer.")
++        if movement_type == "in" and quantity <= 0:
++            return validation_error("quantity must be > 0 for an 'in' movement.")
++        if movement_type == "adjustment" and quantity == 0:
++            return validation_error("quantity must be != 0 for an 'adjustment' movement.")
++
++        note = data.get("note")
++        if note is not None and not isinstance(note, str):
++            return validation_error("note must be a string.")
++
++        with transaction.atomic():
++            product = (
++                Product.objects.select_for_update()
++                .filter(id=parsed_product, organization=user.organization)
++                .first()
++            )
++            if product is None:
++                return not_found("Product not found.")
++            if not product.track_stock:
++                return error_response(
++                    422, "stock_not_tracked", "Product does not track stock."
++                )
++            stock_after = int(product.stock_qty) + int(quantity)
++            if movement_type == "adjustment" and stock_after < 0:
++                return error_response(422, "negative_stock", "Stock would become negative.")
++            product.stock_qty = stock_after
++            product.save(update_fields=["stock_qty", "updated_at"])
++            movement = StockMovement.objects.create(
++                organization=user.organization,
++                product=product,
++                type=movement_type,
++                quantity=int(quantity),
++                stock_after=stock_after,
++                reference_type=None,
++                reference_id=None,
++                note=note,
++            )
++
++        return JsonResponse(stock_movement_payload(movement), status=201)
++
++    return error_response(405, "method_not_allowed", "Method not allowed.")
++
++
+ def login_page(request):
+     return render(request, "login.html")
+ 
+ 
+
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -925,8 +925,43 @@
+         return error_response(409, "quote_not_accepted", "Quote is not accepted.")
+ if InvoiceQuote.objects.filter(quote__in=quotes).exists():
+     return error_response(409, "quote_already_invoiced", "Quote already invoiced.")
+ 
++# Stock: total ordered quantity per tracked product, summed
++# over every line of every quote on this invoice.
++needed_by_product = {}
++for q in quotes:
++    for line in q.lines.all():
++        pid = line.product_id_snapshot or line.product_id
++        if pid is None:
++            continue
++        needed_by_product[pid] = needed_by_product.get(pid, 0) + int(
++            line.quantity
++        )
++
++locked_products = {}
++for pid in sorted(needed_by_product, key=str):
++    candidate = (
++        Product.objects.select_for_update()
++        .filter(id=pid, organization=user.organization)
++        .first()
++    )
++    if candidate is None:
++        # Product deleted (or foreign): no FK-backed product to
++        # deduct from; treat as untracked rather than failing.
++        continue
++    if not candidate.track_stock:
++        continue
++    locked_products[candidate.id] = candidate
++    needed = needed_by_product[pid]
++    if (
++        int(candidate.stock_qty) < needed
++        and not candidate.allow_backorder
++    ):
++        return error_response(
++            409, "insufficient_stock", "Insufficient stock."
++        )
++
+ # Get or create the year's counter, then lock its row. The
+ # get_or_create above may have created it unlocked when we won
+ # the insert race; select_for_update always serialises here.
+ counter, _created = InvoiceCounter.objects.get_or_create(
+
+[0m
+[0m→ [0mRead core/views.py[90m [offset=940, limit=60][0m
+[0m→ [0mRead core/views.py[90m [offset=999, limit=30][0m
+Inserting the deduction after invoice creation (still inside the same transaction) and wiring the route:
+[0m
+[0m← [0mEdit core/views.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/views.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/views.py
+@@ -1003,8 +1003,25 @@
+                     vat_cents=int(line.vat_cents),
+                     sort_order=sort_order,
+                 )
+                 sort_order += 1
++
++        # Deduct stock: one 'out' movement per tracked product.
++        for pid in sorted(locked_products, key=str):
++            product = locked_products[pid]
++            needed = needed_by_product[pid]
++            product.stock_qty = int(product.stock_qty) - int(needed)
++            product.save(update_fields=["stock_qty", "updated_at"])
++            StockMovement.objects.create(
++                organization=user.organization,
++                product=product,
++                type=StockMovement.Type.OUT,
++                quantity=-int(needed),
++                stock_after=int(product.stock_qty),
++                reference_type="invoice",
++                reference_id=str(invoice.id),
++                note=None,
++            )
+ except IntegrityError:
+     # Unique races (duplicate invoice for quote / duplicate number):
+     # the transaction rolled back, so no number is consumed.
+     return error_response(409, "quote_already_invoiced", "Quote already invoiced.")
+
+[0m
+[0m← [0mEdit app/urls.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
++++ /tmp/nexus-work/python-django-postgres/workspace/app/urls.py
+@@ -22,5 +22,6 @@
+     path("api/quotes/<str:quote_id>/transition", views.quote_transition),
+     path("api/invoices", views.invoices_collection),
+     path("api/invoices/<str:invoice_id>", views.invoice_detail),
+     path("api/invoices/<str:invoice_id>/payments", views.invoice_payments),
++    path("api/stock-movements", views.stock_movements_collection),
+ ]
+
+[0m
+[0m← [0mEdit templates/products.html
+Index: /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
++++ /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
+@@ -8,9 +8,9 @@
+ <h1>Products</h1>
+ <button data-testid="products-create-button">New product</button>
+ <table data-testid="products-table">
+   <thead>
+-    <tr><th>Name</th><th>SKU</th><th>Unit price (cents)</th><th>VAT rate</th><th>Status</th></tr>
++    <tr><th>Name</th><th>SKU</th><th>Unit price (cents)</th><th>VAT rate</th><th>Stock</th><th>Status</th></tr>
+   </thead>
+   <tbody id="products-body">
+     <tr><td colspan="5">Loading…</td></tr>
+   </tbody>
+
+[0m
+[0m← [0mEdit templates/products.html
+Index: /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
++++ /tmp/nexus-work/python-django-postgres/workspace/templates/products.html
+@@ -22,12 +22,12 @@
+   var res = await fetch('/api/products', {headers: {'Authorization': 'Bearer ' + token}});
+   var tbody = document.getElementById('products-body');
+   if (!res.ok) { tbody.innerHTML = '<tr><td colspan="5">Unable to load products</td></tr>'; return; }
+   var items = await res.json();
+-  if (!items.length) { tbody.innerHTML = '<tr><td colspan="5">No products yet</td></tr>'; return; }
++  if (!items.length) { tbody.innerHTML = '<tr><td colspan="6">No products yet</td></tr>'; return; }
+   tbody.innerHTML = items.map(function (p) {
+     return '<tr><td>' + escapeHtml(p.name) + '</td><td>' + escapeHtml(p.sku || '') + '</td><td>' +
+-      p.unit_price_cents + '</td><td>' + p.vat_rate + '</td><td data-testid="status-cell">active</td></tr>';
++      p.unit_price_cents + '</td><td>' + p.vat_rate + '</td><td>' + p.stock_qty + '</td><td data-testid="status-cell">active</td></tr>';
+   }).join('');
+ }
+ function escapeHtml(s) {
+   return String(s).replace(/[&<>"']/g, function (c) {
+
+[0m
+[0m# [0mTodos
+[✓] Add stock fields to Product and StockMovement model + migration 0005
+[✓] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[✓] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[✓] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[•] Run ./verify.sh and fix all errors
+[ ] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+[0m$ [0mls ~/.venv-nexus/bin/ruff ~/.venv-nexus/bin/python 2>/dev/null; docker compose ps 2>&1 | head -20
+/home/nexusagent/.venv-nexus/bin/python
+/home/nexusagent/.venv-nexus/bin/ruff
+NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format core/models.py core/views.py app/urls.py core/migrations/0005_step05_stock.py && ~/.venv-nexus/bin/ruff check . && DJANGO_DEBUG=1 ~/.venv-nexus/bin/python manage.py makemigrations --check --dry-run; echo "exit=$?"
+2 files reformatted, 2 files left unchanged
+All checks passed!
+/home/nexusagent/.venv-nexus/lib/python3.13/site-packages/django/core/management/commands/makemigrations.py:161: RuntimeWarning: Got an error checking a consistent migration history performed for database connection 'default': connection failed: connection to server at "127.0.0.1", port 55432 failed: FATAL:  database "app_dev" does not exist
+Multiple connection attempts failed. All failures were:
+- host: 'localhost', port: 55432, hostaddr: '::1': connection failed: connection to server at "::1", port 55432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+- host: 'localhost', port: 55432, hostaddr: '127.0.0.1': connection failed: connection to server at "127.0.0.1", port 55432 failed: FATAL:  database "app_dev" does not exist
+  warnings.warn(
+Migrations for 'core':
+  core/migrations/0006_alter_stockmovement_type.py
+    ~ Alter field type on stockmovement
+exit=1
+[0m
+Migration state mismatch on `type` choices — aligning the hand-written migration with the model.
+[0m→ [0mRead core/migrations/0005_step05_stock.py
+[0m
+[0m← [0mEdit core/migrations/0005_step05_stock.py
+Index: /tmp/nexus-work/python-django-postgres/workspace/core/migrations/0005_step05_stock.py
+===================================================================
+--- /tmp/nexus-work/python-django-postgres/workspace/core/migrations/0005_step05_stock.py
++++ /tmp/nexus-work/python-django-postgres/workspace/core/migrations/0005_step05_stock.py
+@@ -32,9 +32,15 @@
+ migrations.CreateModel(
+     name="StockMovement",
+     fields=[
+         ("id", models.BigAutoField(primary_key=True, serialize=False)),
+-        ("type", models.CharField(max_length=20)),
++        (
++            "type",
++            models.CharField(
++                choices=[("in", "In"), ("out", "Out"), ("adjustment", "Adjustment")],
++                max_length=20,
++            ),
++        ),
+         ("quantity", models.IntegerField()),
+         ("stock_after", models.IntegerField()),
+         (
+             "reference_type",
+
+[0m
+[0m$ [0m~/.venv-nexus/bin/ruff format core/migrations/0005_step05_stock.py core/models.py core/views.py && ~/.venv-nexus/bin/ruff check . && DJANGO_DEBUG=1 ~/.venv-nexus/bin/python manage.py makemigrations --check --dry-run 2>/dev/null; echo "makemigrations-check exit=$?"
+3 files left unchanged
+All checks passed!
+No changes detected
+makemigrations-check exit=0
+[0m
+[0m$ [0m./verify.sh; echo "verify exit=$?"
+Image workspace-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 540B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 746B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.13-slim
+#3 DONE 0.2s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 69B done
+#4 DONE 0.0s
+
+#5 [1/7] FROM docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+#5 resolve docker.io/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 155.19kB done
+#6 DONE 0.0s
+
+#7 [4/7] COPY requirements.txt ./
+#7 CACHED
+
+#8 [2/7] RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client curl  && rm -rf /var/lib/apt/lists/*
+#8 CACHED
+
+#9 [3/7] WORKDIR /app
+#9 CACHED
+
+#10 [5/7] RUN pip install --no-cache-dir -r requirements.txt
+#10 CACHED
+
+#11 [6/7] COPY . .
+#11 DONE 0.0s
+
+#12 [7/7] RUN ruff check . && ruff format --check . && python manage.py check
+#12 0.126 All checks passed!
+#12 0.137 15 files already formatted
+#12 0.912 System check identified no issues (0 silenced).
+#12 DONE 1.0s
+
+#13 exporting to image
+#13 exporting layers 0.1s done
+#13 exporting manifest sha256:78b86c4d2bb3f7dd7627f4e794c27dfe3fc8c6487ed477cadc12ab597ba1b04d done
+#13 exporting config sha256:97b456a7de70803af4a270700d90584d94b2d79f63f32ce21d1ccaf1b6def573 done
+#13 exporting attestation manifest sha256:ebb5eccc1bf86a0f33b7eb185922eb617a2b689138def7637223bf6535c5d72a done
+#13 exporting manifest list sha256:39043a69b5e51b90146ed221de86dcb28d49610727ad9e4cfa9d4df5f6cdbb12 done
+#13 naming to docker.io/library/workspace-app:latest done
+#13 unpacking to docker.io/library/workspace-app:latest 0.0s done
+#13 DONE 0.1s
+
+#14 resolving provenance for metadata file
+#14 DONE 0.0s
+ Image workspace-app Built 
+verify: OK
+verify exit=0
+[0m
+[0m# [0mTodos
+[✓] Add stock fields to Product and StockMovement model + migration 0005
+[✓] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[✓] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[✓] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[✓] Run ./verify.sh and fix all errors
+[•] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+`verify.sh` passes (exit 0). Now starting production stack and exercising endpoints.
+[0m✗ [0mdocker compose up -d --build 2>&1 | tail -5; for i in $(seq 1 30); do code=$(curl -s -o /tmp/health.json -w "%{http_code}" http://localhost:3000/health || true); if [ "$code" = "200" ]; then echo "health=$code $(cat /tmp/health.json)"; break; fi; sleep 2; done; docker compose ps failed
+[91m[1mError: [0mThe user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","action":"allow","pattern":"*"},{"permission":"external_directory","pattern":"*","action":"ask"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"},{"permission":"external_directory","pattern":"/tmp/opencode/*","action":"allow"},{"permission":"external_directory","action":"deny","pattern":"*"},{"permission":"external_directory","pattern":"/home/nexusagent/.local/share/opencode/tool-output/*","action":"allow"}]
+[0m
+[0m$ [0mdocker compose up -d --build 2>&1 | tail -5
+Container workspace-db-1 Started 
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint workspace-app-1 (22c44412aa938fbdf57835a667b8b56f26e7ec0fb1f391ebeacbffdcbe213a83): Bind for 0.0.0.0:3000 failed: port is already allocated
+[0m
+Port 3000 is already allocated — checking what is holding it.
+[0m$ [0mdocker ps -a; echo ---; curl -s -m 3 http://localhost:3000/health; echo; ss -tlnp 2>/dev/null | grep -E ':3000|:4000|:55432' || netstat -tlnp 2>/dev/null | grep -E ':3000|:4000'
+CONTAINER ID   IMAGE                            COMMAND                  CREATED         STATUS                   PORTS                                         NAMES
+3769c7c99d4b   workspace-app                    "sh -c 'until pg_isr…"   4 seconds ago   Created                                                                workspace-app-1
+e9fa7ae1e9a0   postgres:16-alpine               "docker-entrypoint.s…"   7 minutes ago   Up 4 seconds (healthy)                                                 workspace-db-1
+970342eb5eaa   nexus_pythondjangopostgres-app   "sh -c 'until pg_isr…"   8 minutes ago   Up 8 minutes             0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp   nexus_pythondjangopostgres-app-1
+e18ab1ae8f47   postgres:16-alpine               "docker-entrypoint.s…"   8 minutes ago   Up 8 minutes (healthy)   127.0.0.1:55432->5432/tcp                     nexus_pythondjangopostgres-db-1
+---
+{"status": "ok"}
+LISTEN 0      4096         0.0.0.0:3000       0.0.0.0:*          
+LISTEN 0      4096       127.0.0.1:55432      0.0.0.0:*          
+LISTEN 0      4096            [::]:3000          [::]:*
+[0m
+[0m$ [0mcurl -s -m 3 http://localhost:4000/health; echo " <- :4000"; docker compose down 2>&1 | tail -2; docker ps --format '{{.Names}} {{.Ports}}'
+<- :4000
+ Network workspace_default Removing 
+ Network workspace_default Removed 
+nexus_pythondjangopostgres-app-1 0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+nexus_pythondjangopostgres-db-1 127.0.0.1:55432->5432/tcp
+[0m
+[0m$ [0mdocker stop nexus_pythondjangopostgres-app-1 nexus_pythondjangopostgres-db-1 && docker compose up -d --build 2>&1 | tail -4
+nexus_pythondjangopostgres-app-1
+nexus_pythondjangopostgres-db-1
+ Container workspace-db-1 Waiting 
+ Container workspace-db-1 Healthy 
+ Container workspace-app-1 Starting 
+ Container workspace-app-1 Started
+[0m
+[0m$ [0msleep 6; curl -s -w "\nHTTP %{http_code}\n" http://localhost:3000/health; docker compose ps; docker compose logs app --tail=15
+{"status": "ok"}
+HTTP 200
+NAME              IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+workspace-app-1   workspace-app        "sh -c 'until pg_isr…"   app       10 seconds ago   Up 7 seconds              0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp
+workspace-db-1    postgres:16-alpine   "docker-entrypoint.s…"   db        10 seconds ago   Up 10 seconds (healthy)   127.0.0.1:55432->5432/tcp
+app-1  | Operations to perform:
+app-1  |   Apply all migrations: auth, contenttypes, core, sessions
+app-1  | Running migrations:
+app-1  |   Applying core.0005_step05_stock... OK
+app-1  | [2026-12-23 15:51:48 +0000] [1] [INFO] Starting gunicorn 23.0.0
+app-1  | [2026-12-23 15:51:48 +0000] [1] [INFO] Listening at: http://0.0.0.0:3000 (1)
+app-1  | [2026-12-23 15:51:48 +0000] [1] [INFO] Using worker: gthread
+app-1  | [2026-12-23 15:51:48 +0000] [8] [INFO] Booting worker with pid: 8
+app-1  | 172.18.0.1 - - [23/Dec/2026:15:51:54 +0000] "GET /health HTTP/1.1" 200 16 "-" "curl/8.18.0"
+[0m
+App is up on :3000 with migration 0005 applied. Running a comprehensive end-to-end exercise (auth, products, stock, quotes→invoice, insufficient-stock atomicity, backorder, tenancy, earlier steps):
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error
+
+B = "http://localhost:3000"
+def call(method, path, body=None, token=None, raw=False):
+    data = None
+    headers = {}
+    if body is not None:
+        data = body if raw else json.dumps(body).encode()
+        if not raw: headers["Content-Type"] = "application/json"
+    if token: headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(B+path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            txt = r.read().decode()
+            return r.status, (json.loads(txt) if txt.strip() else None)
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode()
+        try: return e.code, json.loads(txt) if txt.strip() else None
+        except Exception: return e.code, txt
+
+def check(name, cond, extra=""):
+    print(("PASS " if cond else "FAIL ") + name + (" | " + str(extra) if extra and not cond else ""))
+
+s, reg = call("POST", "/api/auth/register", {"email":"s5@test.io","password":"password123","organization_name":"S5 Org"})
+check("register 201", s==201, (s,reg))
+T = reg["token"]
+s, r2 = call("POST", "/api/auth/register", {"email":"s5b@test.io","password":"password123","organization_name":"Other Org"})
+T2 = r2["token"]
+
+# tracked product
+s, p1 = call("POST","/api/products",{"name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":"W1","track_stock":True,"allow_backorder":False,"stock_qty":999},T)
+check("create tracked product 201 + flags + stock_qty 0 (read-only)", s==201 and p1["track_stock"] is True and p1["allow_backorder"] is False and p1["stock_qty"]==0, (s,p1))
+PID = p1["id"]
+
+# untracked product (defaults false)
+s, p2 = call("POST","/api/products",{"name":"Service","unit_price_cents":500,"vat_rate":10},T)
+check("untracked defaults", s==201 and p2["track_stock"] is False and p2["stock_qty"]==0, (s,p2))
+UID = p2["id"]
+
+# stock_not_tracked
+s, e = call("POST","/api/stock-movements",{"product_id":UID,"type":"in","quantity":5},T)
+check("stock_not_tracked 422", s==422 and e.get("error")=="stock_not_tracked", (s,e))
+
+# in movement
+s, m1 = call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":10,"note":"restock"},T)
+check("in +10 => 201 stock_after=10", s==201 and m1["quantity"]==10 and m1["stock_after"]==10 and m1["reference_type"] is None and m1["note"]=="restock", (s,m1))
+s, p1g = call("GET", f"/api/products/{PID}", None, T)
+check("product stock_qty=10", p1g["stock_qty"]==10, p1g)
+
+# validation: in <=0, adjustment 0, bad type string quantity
+for name, body, code in [
+    ("in 0 -> 422", {"product_id":PID,"type":"in","quantity":0}, "validation_error"),
+    ("in -3 -> 422", {"product_id":PID,"type":"in","quantity":-3}, "validation_error"),
+    ("adj 0 -> 422", {"product_id":PID,"type":"adjustment","quantity":0}, "validation_error"),
+    ("qty string -> 422", {"product_id":PID,"type":"in","quantity":"5"}, "validation_error"),
+    ("qty float -> 422", {"product_id":PID,"type":"in","quantity":2.5}, "validation_error"),
+    ("type out -> 422", {"product_id":PID,"type":"out","quantity":5}, "validation_error"),
+    ("malformed product id -> 404", {"product_id":"nonsense","type":"in","quantity":5}, "not_found"),
+]:
+    s, e = call("POST","/api/stock-movements",body,T)
+    check(name, s==(404 if code=="not_found" else 422) and e.get("error")==code, (s,e))
+
+# negative_stock
+s, e = call("POST","/api/stock-movements",{"product_id":PID,"type":"adjustment","quantity":-11},T)
+check("adjustment -11 -> 422 negative_stock", s==422 and e.get("error")=="negative_stock", (s,e))
+s, m2 = call("POST","/api/stock-movements",{"product_id":PID,"type":"adjustment","quantity":-4},T)
+check("adjustment -4 => stock_after=6", s==201 and m2["stock_after"]==6, (s,m2))
+
+# tenancy
+s, e = call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":5},T2)
+check("cross-tenant POST -> 404", s==404, (s,e))
+s, e = call("GET", f"/api/stock-movements?product_id={PID}", None, T2)
+check("cross-tenant GET -> 404", s==404, (s,e))
+s, e = call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":5})
+check("no token -> 401", s==401, (s,e))
+
+# list movements creation order
+s, lst = call("GET", f"/api/stock-movements?product_id={PID}", None, T)
+check("list 2 movements in order", s==200 and len(lst)==2 and lst[0]["quantity"]==10 and lst[1]["quantity"]==-4 and lst[1]["stock_after"]==6, (s,lst))
+
+# client + quote (2x tracked Widget, 1x untracked) -> accept
+s, cl = call("POST","/api/clients",{"name":"ACME","email":"a@acme.io","country":"FR"},T)
+CID = cl["id"]
+s, q = call("POST","/api/quotes",{"client_id":CID,"lines":[{"product_id":PID,"quantity":2},{"product_id":PID,"quantity":3},{"product_id":UID,"quantity":1}]},T)
+check("quote totals", s==201, (s,q))
+QID = q["id"]
+call("POST", f"/api/quotes/{QID}/transition", {"to":"sent"}, T)
+s, q = call("POST", f"/api/quotes/{QID}/transition", {"to":"accepted"}, T)
+check("quote accepted, invoice_id null", s==200 and q["status"]=="accepted" and q["invoice_id"] is None, (s,q))
+
+# invoice: needs 5 of Widget, stock 6 -> OK, deducts 5, untracked ignored
+s, inv = call("POST","/api/invoices",{"quote_id":QID},T)
+check("invoice 201 INV-...-0001", s==201 and inv["number"].endswith("-0001") and inv["quote_ids"]==[QID] and inv["quote_id"]==QID, (s,inv))
+IID = inv["id"]
+s, p1g = call("GET", f"/api/products/{PID}", None, T)
+check("stock 6-5=1 after invoice", p1g["stock_qty"]==1, p1g)
+s, lst = call("GET", f"/api/stock-movements?product_id={PID}", None, T)
+outs = [m for m in lst if m["type"]=="out"]
+check("exactly one out movement -5 ref invoice", len(outs)==1 and outs[0]["quantity"]==-5 and outs[0]["reference_type"]=="invoice" and outs[0]["reference_id"]==IID and outs[0]["stock_after"]==1, lst)
+s, sumq = call("GET", f"/api/stock-movements?product_id={UID}", None, T)
+check("untracked product: no movements", s==200 and sumq==[], (s,sumq))
+s, p2g = call("GET", f"/api/products/{UID}", None, T)
+check("untracked stock_qty stays 0", p2g["stock_qty"]==0, p2g)
+total = sum(m["quantity"] for m in lst)
+check("stock_qty == sum(movements)", total==1, lst)
+
+# insufficient stock: quote needs 5, stock 1, no backorder -> 409, nothing changes
+s, q2 = call("POST","/api/quotes",{"client_id":CID,"lines":[{"product_id":PID,"quantity":5}]},T)
+Q2 = q2["id"]
+call("POST", f"/api/quotes/{Q2}/transition", {"to":"sent"}, T)
+call("POST", f"/api/quotes/{Q2}/transition", {"to":"accepted"}, T)
+s, e = call("POST","/api/invoices",{"quote_id":Q2},T)
+check("insufficient_stock 409", s==409 and e.get("error")=="insufficient_stock", (s,e))
+s, invs = call("GET","/api/invoices",None,T)
+check("no invoice created (still 1)", len(invs)==1, invs)
+s, p1g = call("GET", f"/api/products/{PID}", None, T)
+check("stock unchanged =1", p1g["stock_qty"]==1, p1g)
+s, lst = call("GET", f"/api/stock-movements?product_id={PID}", None, T)
+check("no new movement", len([m for m in lst if m["type"]=="out"])==1, lst)
+s, q2g = call("GET", f"/api/quotes/{Q2}", None, T)
+check("quote2 still not invoiced", q2g["invoice_id"] is None, q2g)
+
+# enable backorder via PUT (full update: must resend fields) -> invoice OK, stock -4, number -0002 (gapless)
+s, p1u = call("PUT", f"/api/products/{PID}", {"name":"Widget","unit_price_cents":1000,"vat_rate":20,"sku":"W1","track_stock":True,"allow_backorder":True}, T)
+check("PUT backorder true", s==200 and p1u["allow_backorder"] is True and p1u["stock_qty"]==1, (s,p1u))
+s, inv2 = call("POST","/api/invoices",{"quote_id":Q2},T)
+check("backorder invoice 201 number -0002 (no gap)", s==201 and inv2["number"].endswith("-0002"), (s,inv2))
+s, p1g = call("GET", f"/api/products/{PID}", None, T)
+check("stock negative -4 with backorder", p1g["stock_qty"]==-4, p1g)
+
+# PUT omitted booleans -> false (full update)
+s, p1u = call("PUT", f"/api/products/{PID}", {"name":"Widget","unit_price_cents":1000,"vat_rate":20}, T)
+check("PUT omitted booleans -> false, stock_qty preserved", s==200 and p1u["track_stock"] is False and p1u["allow_backorder"] is False and p1u["stock_qty"]==-4, (s,p1u))
+# stock_qty read-only on PUT too
+s, p1u = call("PUT", f"/api/products/{PID}", {"name":"Widget","unit_price_cents":1000,"vat_rate":20,"track_stock":True,"stock_qty":555}, T)
+check("PUT stock_qty ignored", s==200 and p1u["stock_qty"]==-4, (s,p1u))
+
+# earlier steps still work: payment, immutable
+s, paid = call("POST", f"/api/invoices/{IID}/payments", {"amount_cents": inv["total_ttc_cents"], "method":"transfer"}, T)
+check("payment -> paid", s==201 and paid["status"]=="paid" and paid["paid_cents"]==inv["total_ttc_cents"], (s,paid))
+s, e = call("PUT", f"/api/invoices/{IID}", {"x":1}, T)
+check("invoice immutable 409", s==409 and e.get("error")=="invoice_immutable", (s,e))
+s, e = call("POST","/api/stock-movements",{"product_id":PID,"type":"in","quantity":5},T2)
+check("cross-tenant still 404 after all", s==404, (s,e))
+
+# bad json -> 400
+s, e = call("POST","/api/stock-movements", b"{not json", T, raw=True)
+check("unparseable body -> 400", s==400, (s,e))
+
+# GET without product_id: all org movements
+s, allm = call("GET","/api/stock-movements",None,T)
+check("GET all movements (org)", s==200 and len(allm)==4, (s,allm))
+print("DONE")
+EOF
+PASS register 201
+PASS create tracked product 201 + flags + stock_qty 0 (read-only)
+PASS untracked defaults
+PASS stock_not_tracked 422
+PASS in +10 => 201 stock_after=10
+PASS product stock_qty=10
+PASS in 0 -> 422
+PASS in -3 -> 422
+PASS adj 0 -> 422
+PASS qty string -> 422
+PASS qty float -> 422
+PASS type out -> 422
+PASS malformed product id -> 404
+PASS adjustment -11 -> 422 negative_stock
+PASS adjustment -4 => stock_after=6
+PASS cross-tenant POST -> 404
+PASS cross-tenant GET -> 404
+PASS no token -> 401
+PASS list 2 movements in order
+PASS quote totals
+PASS quote accepted, invoice_id null
+PASS invoice 201 INV-...-0001
+PASS stock 6-5=1 after invoice
+PASS exactly one out movement -5 ref invoice
+PASS untracked product: no movements
+PASS untracked stock_qty stays 0
+PASS stock_qty == sum(movements)
+PASS insufficient_stock 409
+PASS no invoice created (still 1)
+PASS stock unchanged =1
+PASS no new movement
+PASS quote2 still not invoiced
+PASS PUT backorder true
+PASS backorder invoice 201 number -0002 (no gap)
+PASS stock negative -4 with backorder
+PASS PUT omitted booleans -> false, stock_qty preserved
+PASS PUT stock_qty ignored
+PASS payment -> paid
+PASS invoice immutable 409
+PASS cross-tenant still 404 after all
+PASS unparseable body -> 400
+PASS GET all movements (org)
+DONE
+[0m
+All 42 checks pass. Verifying persistence/migration safety: restart keeps data, and pre-step-5 data (track_stock defaults) — testing via a fresh-check restart plus a raw DB check that seeded pre-migration-style rows would get defaults (migration is additive-only). Also quickly checking pages and concurrent stock race sanity.
+[0m$ [0mcurl -s http://localhost:3000/login | grep -o 'data-testid="[^"]*"' | sort -u; curl -s http://localhost:3000/register | grep -o 'data-testid="[^"]*"' | sort -u; curl -s -o /dev/null -w "products page HTTP %{http_code}\n" http://localhost:3000/products; docker compose restart app >/dev/null 2>&1; sleep 5; curl -s http://localhost:3000/health; echo; curl -s -H "Authorization: Bearer x" http://localhost:3000/api/products; docker compose logs app --tail=3
+data-testid="login-email"
+data-testid="login-form"
+data-testid="login-password"
+data-testid="login-submit"
+data-testid="register-email"
+data-testid="register-form"
+data-testid="register-organization-name"
+data-testid="register-password"
+data-testid="register-submit"
+products page HTTP 200
+{"status": "ok"}
+{"error": "unauthorized", "message": "Missing or invalid token."}app-1  | [2026-12-23 15:52:07 +0000] [9] [INFO] Booting worker with pid: 9
+app-1  | 172.18.0.1 - - [23/Dec/2026:15:52:10 +0000] "GET /health HTTP/1.1" 200 16 "-" "curl/8.18.0"
+app-1  | 172.18.0.1 - - [23/Dec/2026:15:52:11 +0000] "GET /api/products HTTP/1.1" 401 65 "-" "curl/8.18.0"
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request, urllib.error, threading
+B="http://localhost:3000"
+def call(m,p,b=None,t=None):
+    h={}
+    d=json.dumps(b).encode() if b is not None else None
+    if b is not None: h["Content-Type"]="application/json"
+    if t: h["Authorization"]="Bearer "+t
+    r=urllib.request.Request(B+p,data=d,method=m,headers=h)
+    try:
+        with urllib.request.urlopen(r,timeout=15) as resp:
+            txt=resp.read().decode(); return resp.status,(json.loads(txt) if txt.strip() else None)
+    except urllib.error.HTTPError as e:
+        txt=e.read().decode()
+        try: return e.code, json.loads(txt) if txt.strip() else None
+        except Exception: return e.code, txt
+
+# restart persistence: data survived? login again
+s,login=call("POST","/api/auth/login",{"email":"s5@test.io","password":"password123"})
+check = s==200
+T=login["token"]
+s,prods=call("GET","/api/products",None,T)
+print("PASS restart persistence (products survive)" if s==200 and len(prods)>=2 else f"FAIL restart persistence {s} {prods}")
+pid=[p for p in prods if p["name"]=="Widget"][0]["id"]
+s,before=call("GET",f"/api/products/{pid}",None,T)
+print("widget stock_qty after restart:", before["stock_qty"])
+
+# concurrency: 20 parallel +1 movements must yield stock_qty +20, no lost updates, unique stock_after set
+results=[]
+def worker():
+    try: results.append(call("POST","/api/stock-movements",{"product_id":pid,"type":"in","quantity":1},T))
+    except Exception as ex: results.append((0,str(ex)))
+threads=[threading.Thread(target=worker) for _ in range(20)]
+for t in threads: t.start()
+for t in threads: t.join()
+ok=[r for r in results if r[0]==201]
+afters=sorted(r[1]["stock_after"] for r in ok)
+print("PASS concurrency 20/20 created" if len(ok)==20 else f"FAIL concurrency {len(ok)} {results[:3]}")
+print("PASS stock_after strictly consecutive" if afters==list(range(-3,17)) else f"FAIL afters {afters}")
+s,after=call("GET",f"/api/products/{pid}",None,T)
+print("PASS final stock_qty == -4+20=16" if after["stock_qty"]==16 else f"FAIL final {after}")
+s,lst=call("GET",f"/api/stock-movements?product_id={pid}",None,T)
+qs=[m["quantity"] for m in lst]
+print("PASS stock_qty == sum(movements)" if sum(qs)==after["stock_qty"] else f"FAIL sum {sum(qs)} vs {after['stock_qty']}")
+ids=[m["id"] for m in lst]
+print("PASS ids strictly increasing (insertion order)" if ids==sorted(ids) and len(set(ids))==len(ids) else "FAIL ids")
+EOF
+PASS restart persistence (products survive)
+widget stock_qty after restart: -4
+PASS concurrency 20/20 created
+PASS stock_after strictly consecutive
+PASS final stock_qty == -4+20=16
+PASS stock_qty == sum(movements)
+FAIL ids
+[0m
+[0m$ [0mpython3 - <<'EOF'
+import json, urllib.request
+B="http://localhost:3000"
+def call(m,p,b=None,t=None):
+    h={"Content-Type":"application/json"}
+    if t: h["Authorization"]="Bearer "+t
+    r=urllib.request.Request(B+p,data=json.dumps(b).encode() if b is not None else None,method=m,headers=h)
+    with urllib.request.urlopen(r,timeout=15) as resp:
+        txt=resp.read().decode(); return resp.status,(json.loads(txt) if txt.strip() else None)
+_,login=call("POST","/api/auth/login",{"email":"s5@test.io","password":"password123"})
+T=login["token"]
+_,prods=call("GET","/api/products",None,T)
+pid=[p for p in prods if p["name"]=="Widget"][0]["id"]
+_,lst=call("GET",f"/api/stock-movements?product_id={pid}",None,T)
+for m in lst: print(m["id"], m["type"], m["quantity"], "->", m["stock_after"], m["created_at"])
+ids=[int(m["id"]) for m in lst]
+run=0; ok=True
+for m,q in zip(lst,[m["quantity"] for m in lst]):
+    run+=q
+    if run!=m["stock_after"]: ok=False; print("MISMATCH ledger chain at", m["id"])
+print("numeric ids strictly increasing:", ids==sorted(ids) and len(set(ids))==len(ids))
+print("stock_after chain consistent with running sum:", ok)
+EOF
+1 in 10 -> 10 2026-12-23T15:52:02.770515Z
+2 adjustment -4 -> 6 2026-12-23T15:52:02.802053Z
+3 out -5 -> 1 2026-12-23T15:52:02.867752Z
+4 out -5 -> -4 2026-12-23T15:52:02.958282Z
+5 in 1 -> -3 2026-12-23T15:52:14.125243Z
+6 in 1 -> -2 2026-12-23T15:52:14.151925Z
+7 in 1 -> -1 2026-12-23T15:52:14.162175Z
+8 in 1 -> 0 2026-12-23T15:52:14.172095Z
+9 in 1 -> 1 2026-12-23T15:52:14.177441Z
+10 in 1 -> 2 2026-12-23T15:52:14.181222Z
+11 in 1 -> 3 2026-12-23T15:52:14.186146Z
+12 in 1 -> 4 2026-12-23T15:52:14.189314Z
+13 in 1 -> 5 2026-12-23T15:52:14.195397Z
+14 in 1 -> 6 2026-12-23T15:52:14.197810Z
+15 in 1 -> 7 2026-12-23T15:52:14.203283Z
+16 in 1 -> 8 2026-12-23T15:52:14.205416Z
+17 in 1 -> 9 2026-12-23T15:52:14.210802Z
+18 in 1 -> 10 2026-12-23T15:52:14.213132Z
+19 in 1 -> 11 2026-12-23T15:52:14.216052Z
+20 in 1 -> 12 2026-12-23T15:52:14.218232Z
+21 in 1 -> 13 2026-12-23T15:52:14.220659Z
+22 in 1 -> 14 2026-12-23T15:52:14.223712Z
+23 in 1 -> 15 2026-12-23T15:52:14.225649Z
+24 in 1 -> 16 2026-12-23T15:52:14.227741Z
+numeric ids strictly increasing: True
+stock_after chain consistent with running sum: True
+[0m
+[0m$ [0mgit status --short; git diff --stat
+M app/__pycache__/urls.cpython-313.pyc
+ M app/urls.py
+ M core/__pycache__/models.cpython-313.pyc
+ M core/__pycache__/views.cpython-313.pyc
+ M core/models.py
+ M core/views.py
+ M templates/products.html
+?? core/migrations/0005_step05_stock.py
+?? core/migrations/__pycache__/0003_step03_invoices.cpython-313.pyc
+?? core/migrations/__pycache__/0004_step04_invoice_quotes.cpython-313.pyc
+?? core/migrations/__pycache__/0005_step05_stock.cpython-313.pyc
+?? specs/steps/step_05_stock.md
+ app/__pycache__/urls.cpython-313.pyc    | Bin 1643 -> 2043 bytes
+ app/urls.py                             |   1 +
+ core/__pycache__/models.cpython-313.pyc | Bin 8824 -> 17306 bytes
+ core/__pycache__/views.cpython-313.pyc  | Bin 34379 -> 54593 bytes
+ core/models.py                          |  31 ++++++
+ core/views.py                           | 166 ++++++++++++++++++++++++++++++++
+ templates/products.html                 |   6 +-
+ 7 files changed, 201 insertions(+), 3 deletions(-)
+[0m
+[0m# [0mTodos
+[✓] Add stock fields to Product and StockMovement model + migration 0005
+[✓] Update product validation/payload for track_stock, allow_backorder, stock_qty (read-only)
+[✓] Implement POST/GET /api/stock-movements with tenancy, validation, locking
+[✓] Integrate invoice stock deduction (insufficient_stock 409, gapless numbers, one out movement per product)
+[✓] Run ./verify.sh and fix all errors
+[✓] docker compose up, curl /health and exercise stock + earlier-step endpoints
+[0m
+Step 5 (stock) is fully implemented and verified.
+
+## Changes
+
+**Models** — `core/models.py:65`
+- `Product` gains `track_stock`, `allow_backorder`, `stock_qty` (all default `false`/`false`/`0`, so pre-existing products migrate unchanged).
+- New `StockMovement` (`core/models.py:82`) with a `BigAutoField` PK — ordering by id is exact insertion order, even within the same second.
+
+**Migration** — `core/migrations/0005_step05_stock.py` (additive only, depends on `0004`).
+
+**Products** — `core/views.py` (`validate_product_data` / `product_payload`): `track_stock`/`allow_backorder` accepted on create and `PUT` (omitted on `PUT` ⇒ `false`, per full-update semantics; non-boolean ⇒ `422`). `stock_qty` is read-only — a client-sent value is ignored, and `PUT` never resets it.
+
+**Movements** — `core/views.py` `stock_movements_collection` (`app/urls.py:24` route `/api/stock-movements`):
+- `POST` `{product_id, type: "in"|"adjustment", quantity, note?}` → `201` with `{id, product_id, type, quantity, stock_after, reference_type, reference_id, note, created_at}`.
+- Signed delta rules: `in` needs integer > 0, `adjustment` integer ≠ 0, else `422 validation_error`. Untracked product → `422 stock_not_tracked`; adjustment below zero → `422 negative_stock`. Unknown/malformed/cross-tenant product → `404`; missing token → `401`; unparseable body → `400`.
+- `GET ?product_id=...` returns that product's movements in creation order (`?product_id` missing returns the org's movements; unknown product → `404`). All mutations run under `select_for_update()` on the product row, keeping `stock_qty = sum(movements)` exact under concurrency.
+
+**Invoicing impact** — inside the existing invoice transaction (`core/views.py` `invoices_collection`, before the number counter is touched): quantities are summed per product across all lines/quotes, tracked products are locked in sorted order, and `stock_qty < needed` without `allow_backorder` returns `409 insufficient_stock` — rolling back everything (no invoice, no number consumed, no movement). Otherwise one `out` movement per tracked product (`quantity` negative, `reference_type: "invoice"`, `reference_id` = invoice id) is created; backorder products may go negative. Untracked products are untouched, and step-4 multi-quote invoicing (`quote_ids`) deducts across all quotes.
+
+**UI** — `templates/products.html` shows a Stock column (existing hooks preserved).
+
+## Verification
+- `./verify.sh` → exit 0 (ruff check + format + `manage.py check` clean; `makemigrations --check` reports no drift).
+- `docker compose up -d --build` → `GET /health` 200 `{"status":"ok"}`, migration `0005` applied at startup. (A leftover container from the previous run was occupying :3000; I stopped it and brought up this stack.)
+- Exercised end-to-end over HTTP (~45 assertions, all passing): register/login, tracked/untracked products, `in`/`adjustment` movements and every validation/error code above, tenancy (`404`), quote → accept → invoice deduction (5 units across two lines ⇒ one `out` of −5), `insufficient_stock` atomicity (invoice count, stock, movements and numbering all unchanged; next successful invoice takes the next number, no gap), backorder going negative, `PUT` full-update boolean reset and read-only `stock_qty`, plus earlier-step regressions (payments, `invoice_immutable`, login/register `data-testid`s). `docker compose restart app` preserves data; 20 parallel `+1` movements produce strictly consecutive `stock_after` values with no lost updates.
