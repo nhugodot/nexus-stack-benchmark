@@ -1,6 +1,6 @@
 # Outillage déclaré : fsharp-giraffe-postgres, mode équipé
 
-État : **PROPOSÉ, NON FIGÉ** (27-29 déc. 2026). Ce jeu de fichiers sera figé en séance Opus avec Nicolas (règle du gel du 3 déc.) ; ses empreintes iront alors dans `bundles/EQUIPPED.SHA256SUMS`. Modèle : les fiches Django et Clojure du 16 déc.
+État : **FIGÉ** le 29 déc. 2026 (séance Opus, délégation de Nicolas du 29 déc.). Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
 
 | Composante | Outil | Version | Source |
 |---|---|---|---|

@@ -1,6 +1,6 @@
 # Outillage déclaré : python-django-postgres, mode équipé (témoin classique)
 
-État : **FIGÉ** le 16 déc. 2026 (séance Opus, accord de Nicolas du 16 déc., 23 h 53 Tokyo). Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`, contrôlées par le workflow `benchmark` avant tout passage équipé. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
+État : **FIGÉ** le 16 déc. 2026 (séance Opus, accord de Nicolas du 16 déc., 23 h 53 Tokyo). **Modifié et regelé le 29 déc. 2026 (séance Opus, délégation de Nicolas du 29 déc.)** : uv épinglé pris sur GitHub, prioritaire dans le PATH ; versions inchangées. Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`, contrôlées par le workflow `benchmark` avant tout passage équipé. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
 
 | Composante | Outil | Version | Source |
 |---|---|---|---|

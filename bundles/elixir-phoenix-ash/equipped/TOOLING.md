@@ -1,6 +1,6 @@
 # Outillage déclaré : elixir-phoenix-ash, mode équipé
 
-État : **FIGÉ** le 16 déc. 2026 (séance Opus, accord de Nicolas du 16 déc., 23 h 53 Tokyo). Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`, contrôlées par le workflow `benchmark` avant tout passage équipé. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
+État : **FIGÉ** le 16 déc. 2026 (séance Opus, accord de Nicolas du 16 déc., 23 h 53 Tokyo). **Modifié et regelé le 29 déc. 2026 (séance Opus, délégation de Nicolas du 29 déc.)** : Erlang chargeable sur Ubuntu 24.04, `config/test.exs` pointant la base du compose, locale UTF-8 ; versions inchangées. Versions épinglées ; empreintes dans `bundles/EQUIPPED.SHA256SUMS`, contrôlées par le workflow `benchmark` avant tout passage équipé. Toute modification exige un fait nouveau consigné au journal du dépôt Nexus et un nouveau gel.
 Référence : grille de comparaison des piles du dépôt Nexus, §8 (13 nov. 2026) ; audit `reports/2026-12-16-audit-banc-piles-ia-outillage.md`.
 
 | Composante | Outil | Version | Source |
