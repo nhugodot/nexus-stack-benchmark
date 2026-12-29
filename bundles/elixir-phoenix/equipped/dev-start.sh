@@ -2,6 +2,7 @@
 # equipped mode, before each agent session (as the agent user, in the workspace): Postgres from compose,
 # then the app in dev mode on :4000 with Tidewave and the Ash AI dev MCP. Returns once the MCP answers.
 set -uo pipefail
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 docker compose up -d db >/dev/null 2>&1
 for _ in $(seq 60); do docker compose exec -T db pg_isready -U app -q && break; sleep 2; done
 export MIX_ENV=dev PORT=4000
