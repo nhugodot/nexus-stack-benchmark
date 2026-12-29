@@ -5,7 +5,7 @@ Référence : grille de comparaison des piles du dépôt Nexus, §8 (13 nov. 202
 
 | Composante | Outil | Version | Source |
 |---|---|---|---|
-| Chaîne locale | Erlang/OTP + Elixir copiés de l'image `elixir:1.18` (Debian) | image `elixir:1.18.6` (OTP 28) | `setup.sh` |
+| Chaîne locale | Erlang/OTP 28.5.0.11 (build builds.hex.pm pour ubuntu-24.04, sha256 vérifié) + Elixir copié de l'image `elixir:1.18.6` | image `elixir:1.18.6` (OTP 28) | `setup.sh` |
 | Boucle vive | Tidewave (Phoenix), `project_eval`, `get_logs` | 0.9.2 | https://tidewave.ai |
 | Documentation hors web | Tidewave `get_docs`, `usage_rules` (`usage-rules.md` des paquets, `mix usage_rules.docs`) | 1.3.1 | https://ash.hexdocs.pm/working-with-llms.html |
 | Générateurs | `mix ash.codegen`, `ash.gen.*`, Igniter ; MCP de dev d'Ash AI (`list_generators`) | `ash_ai` 1.5.6, `igniter` 0.9.0 | https://ash-ai.hexdocs.pm/readme.html |
