@@ -2,6 +2,7 @@
 # equipped mode, before each agent session (as the agent user, in the workspace): Postgres from compose, a virtualenv
 # in ~/.venv-nexus (outside the workspace and the image), then manage.py runserver on :4000 with DEBUG and Tidewave.
 set -uo pipefail
+export PATH=/usr/local/bin:$PATH
 export UV_PYTHON_INSTALL_DIR=/opt/uv-python DJANGO_DEBUG=1
 V="$HOME/.venv-nexus"
 docker compose up -d db >/dev/null 2>&1
